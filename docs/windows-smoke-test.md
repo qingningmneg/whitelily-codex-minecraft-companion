@@ -11,6 +11,72 @@
 - [ ] 将测试世界“对局域网开放”；核对并确认 WhiteLily 检测到的候选会话只使用本机回环地址 `127.0.0.1`。
 - [ ] 确认名为 `WhiteLily` 的机器人进入测试世界。
 
+## Bridge 与 Avatar 组件验收
+
+- [ ] 使用 PCL2 中当前已验证的 Fabric Loader `>=0.16.14`、Minecraft Java `1.21.5` 实例；不要使用正式存档。
+- [ ] 新安装时确认安装器中的 WhiteLily Bridge 与 WhiteLily Avatar 默认勾选；安装器本身没有启动 PCL2/Minecraft，也没有向实例或世界写文件。
+- [ ] 在 WhiteLily 中对该实例安装 Bridge，或安装 Bridge + Avatar（含固定 Fabric API `0.128.2+1.21.5` 与 GeckoLib `5.1.0`）；写入后确认界面要求重启 Minecraft，且旧世界数据未改变。
+- [ ] 仅安装 Bridge 时确认官方认证 LAN 可连接；安装 Avatar 时确认只有当前会话中经 Bridge 批准的远程 `WhiteLily` 显示基础外观与盔甲主题，本地玩家、错误 UUID、旧会话和计分板/队伍伪装均不触发。
+- [ ] 检查日志、诊断与截图，不得出现 nonce、请求路径、端口、PID、gameDir、哈希、原始踢出文本、真实用户目录或账户数据。
+
+## 安装版动作链路验收
+
+以下证据只记录“通过/失败”、版本和构建提交，不复制用户名、PID、用户目录、原始日志、提示词、租约或凭据。
+
+- [ ] 确认安装程序已自动部署并校验以下三个受管文件，无需用户手工创建或修改：
+  - `%LOCALAPPDATA%\WhiteLily\codex-workspace\AGENTS.md`
+  - `%LOCALAPPDATA%\WhiteLily\codex-workspace\.codex\config.toml`
+  - `%LOCALAPPDATA%\WhiteLily\codex-workspace\workspace-manifest.json`
+- [ ] 启动后核对 `127.0.0.1:32123` 只有本次 WhiteLily 核心进程监听；测试记录只写“端口所有者正确/错误”，不要记录实际 PID。
+- [ ] 在桌面诊断快照中确认动作能力为 `ready`，`workspaceVersion` 与已安装清单一致，`mcpListening = true`，`discoveredToolCount = 15`；任何字段不符都应阻止 Codex 线程和任务启动。
+- [ ] 在可丢弃 LAN 世界中发送 `查看一下你现在的位置`；确认产生 `minecraft_get_state` 调用，任务结束时审计计数满足 `toolCalls >= 1`，不要以自然语言回复措辞代替工具调用证据。
+- [ ] 发送 `走到我身边来`；确认产生 `minecraft_follow_owner`，或目标为主人附近且距离受限的 `minecraft_move_to`。WhiteLily 必须实际移动；预算与审计中的工具调用数、水平移动距离和执行器成功结果必须互相对应。
+- [ ] 完整退出并重启 WhiteLily；再次确认三个受管文件校验通过、端口所有者正确、动作能力恢复为 `ready`，并重复一次位置查询。
+- [ ] 回滚到上一安装版本；确认上一版本可正常启动，原有配置、记忆和世界数据仍在，受管工作区恢复为上一版本清单。不要删除维护脚本保留在外部部署目录中的 previous/failed core 证据；随后重新安装当前版本并再次验证动作能力。
+
+### 维护者：仅替换已验证的 core
+
+此流程仅供维护者在完整桌面候选已打包、但需要验证兼容的已安装运行时时使用；它不是用户更新方式，也不会停止任何进程。候选的 `resources` 根必须同时包含 `app.asar` 和 `core`。先自行退出目标 WhiteLily，并从冷构建阶段独立保留的 core manifest 记录中取得小写 SHA-256、文件数和总字节数。安装时必须传入完整的三个证明值；不得在安装时从仍可移动或被替换的候选目录重新计算这些信任值，否则会破坏冷构建到安装器之间的来源绑定。
+
+以下三个变量必须逐字复制自独立保留的冷构建 manifest 记录：
+
+```powershell
+$coldCoreManifestSha256 = '<64-character-lowercase-sha256>'
+$coldCoreFileCount = <positive-decimal-file-count>
+$coldCoreTotalBytes = <nonnegative-decimal-total-bytes>
+```
+
+然后将已打包候选资源根、已安装 `resources` 根和三个冷构建证明值传给：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-test-core.ps1 `
+  -CandidateResourcesRoot 'E:\WhiteLily\candidate\resources' `
+  -InstalledResourcesRoot "$env:LOCALAPPDATA\Programs\WhiteLily\resources" `
+  -BackupRoot 'E:\WhiteLily\backups' `
+  -ExpectedCoreManifestSha256 $coldCoreManifestSha256 `
+  -ExpectedCoreFileCount $coldCoreFileCount `
+  -ExpectedCoreTotalBytes $coldCoreTotalBytes
+```
+
+默认外部备份根为 `%LOCALAPPDATA%\WhiteLily\updates\core-deployments`；可以用 `-BackupRoot` 指定另一可信绝对目录，也可以在已安装 `resources` 位于 C 盘时把耐久证据保存在 E 盘。保存成功输出中的 `external_deployment_directory`，同时保存本次使用的 `BackupRoot`，回滚时必须原样复用两者。失败时还要原样保存 `retained_deployment`、`retained_previous`、`retained_failed`、`retained_staging`、`retained_local_old`、`retained_local_failed`、rollback 专用的 `retained_restore_staging`、未验证 final 隔离路径 `retained_unverified_evidence`、partial 清理失败路径 `retained_partial` 与 `installed_core_path`，不能根据目录名猜测或重新定位。脚本在写入前分别核对两个 `app.asar` 的字节长度与 SHA-256 摘要：若返回 `DESKTOP_SHELL_MISMATCH_FULL_INSTALL_REQUIRED`，不得 core-only 替换，必须安装完整候选桌面包。它拒绝根路径、路径逃逸、reparse point、程序树内备份和目标安装目录内仍在运行的 `WhiteLily.exe`，且从不终止 WhiteLily、PCL2、Minecraft、Java 或其他进程。
+
+安装时，脚本先把当前 core 逐文件复制到外部备份卷上的唯一 partial 目录，以完整 manifest 重新校验后才在该卷内重命名为 `previous-core`。候选 core 则复制并校验到已安装 `resources` 卷上的唯一 staging；活动 `core` 先在同卷重命名为 local-old，再由 staging 同卷重命名为活动 `core`。这两次重命名分别是原子的，但不是不可分割的目录交换，也没有断电 journal；只有外部 `previous-core` 和新活动树都校验通过后才清理 local-old。正常成功不会在安装卷留下 staging、local-old 或 local-failed。耐久的 `previous-core`、`failed-core` 和 retained staging 可以位于 E 盘；当安装资源位于 C 盘时，C 盘只在交换或恢复期间保存同卷瞬态 staging/local-old/local-failed。若外部证据复制失败，必须保留并按输出路径报告准确的本地残留，不能删除。
+
+只在 WhiteLily 已停止且健康验证失败后才回滚；使用原输出的部署目录。回滚载荷的来源是该目录的 `previous-core`，因此回滚命令必须省略上述三个候选 core 证明参数：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-test-core.ps1 `
+  -Mode Rollback `
+  -CandidateResourcesRoot 'E:\WhiteLily\candidate\resources' `
+  -InstalledResourcesRoot "$env:LOCALAPPDATA\Programs\WhiteLily\resources" `
+  -BackupRoot 'E:\WhiteLily\backups' `
+  -DeploymentDirectory $externalDeploymentDirectory
+```
+
+Keep every external `previous-core`, `failed-core`, and retained staging directory for diagnosis. A repair/full NSIS install may rebuild managed program resources; it must not be used as a substitute for deleting these external deployment records.
+
+回滚先校验外部 `previous-core` 和当前活动 core，再把当前活动树逐文件复制、校验并在外部备份卷内重命名为 `failed-core`。随后它把 `previous-core` 逐文件复制回已安装卷上的唯一 restore staging，重新校验后通过两次同卷重命名恢复活动 `core`，再次校验成功才清理本地 local-failed；外部 `previous-core` 与 `failed-core` 均保留。
+
 ## 自然聊天、任务路由与游戏内零披露
 
 以下检查只能在全新、可丢弃的测试世界中执行，绝不能使用无法替代或尚未验证备份可恢复的存档。
@@ -24,6 +90,20 @@
 7. [ ] 在桌面任务卡片点击 `停止当前任务`；预期当前任务和动作立即停止，但 WhiteLily 桌面应用、Codex 与 Minecraft 仍保持连接。
 8. [ ] 再开始一个任务并在 Minecraft 聊天中发送 `!stop`；预期无需等待意图模型回合便立即停止任务和动作，随后 `!status` 显示没有活动任务。
 9. [ ] 检查本次 Minecraft 聊天以及该测试世界对应的 `latest.log`；以下内部词语均不得出现：`任务披露`、`expectedActions`、`allowedActions`、`maxToolCalls`、`maxBlockChanges`、`maxHorizontalTravel`、`maxDurationMs`、`maxDangerousOperations`、`leaseId`、`stopCondition`。
+
+## AI 动态队列与生活能力验收
+
+只在已验证可恢复备份的可丢弃世界中按顺序执行。桌面控制台可以显示脱敏的动作种类、摘要和逐项状态，但测试记录不得复制队列 ID、坐标、租约、原始提示词或内部计数。食物制作和房屋建造必须根据当时背包、附近方块与地形动态规划；若观察到固定配方宏、固定制作脚本或固定房屋蓝图，直接判定失败。
+
+1. [ ] 发送 `做一条烤鱼`；确认桌面出现私有动态动作队列，白百合根据实时材料决定取得、加工与交付步骤，实际完成后队列逐项进入终态。已有熟鱼时不得钓鱼；有生鱼、燃料和熔炉时不得先制作鱼竿。
+2. [ ] 清空可用小麦但保留可安全种植的小范围地形，发送 `做面包`；确认只自然询问一次是否允许开辟小麦地，等待期间不得耕地、播种或把等待作物作为物理动作入队。
+3. [ ] 对上一步问题保持 30 秒不回复；确认许可项取消，土地没有变化，白百合重新观察并改为寻找或收割现有成熟小麦。
+4. [ ] 重新触发首次种植请求并自然回复 `可以，以后需要时也可以安全地种小麦`；完成一次安全种植后换到远处，再退出当前世界并进入另一个可丢弃世界，确认均不重复询问。随后发送 `以后不要再种小麦了`，确认权限撤销，后续种植动作被取消并重新规划。
+5. [ ] 准备普通安全建材并发送 `造一个小房子`；确认 AI 根据现场生成不超过 256 个方块变化的计划，桌面显示逐项等待、执行和完成/失败状态。结果应是小型封闭住所、安全入口、照明、工作区，以及材料允许时两张床；不得出现固定坐标模板或固定蓝图。
+6. [ ] 在房屋动作执行中发送 `先停下来吧`；确认当前物理动作立即中断，所有等待动作取消，桌面队列清空为无活动项，旧动作此后不再执行。
+7. [ ] 再发送 `做一条烤鱼`，动作执行中发送 `先来帮我一下`；确认当前物理动作立即中断，白百合先来到主人身边并等待。帮助结束后，旧目标仍被保留，但旧动作和坐标不复用；桌面应先显示重新观察和重新规划，再产生新的烤鱼动作。
+8. [ ] 夜晚让白百合进入睡觉动作，随后发送任意主人消息；确认睡觉立即中断并醒来，然后才处理消息。不得等到天亮才响应。
+9. [ ] 回看上述全部 Minecraft 聊天；不得出现队列 ID、坐标、任务/回合租约、动作计数、等待/运行数量、内部规划、工具名或提示词。即使执行模型用自然语言改写这些内容，也不得转发；只允许意图确认和本地固定提示。桌面诊断包与结构化日志仍必须遵守脱敏字段白名单。
 
 ## 主人身份首次设置与在线切换
 

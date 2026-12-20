@@ -7,6 +7,7 @@ export interface LanObservation {
   readonly port: number;
   readonly pid: number;
   readonly processStartedAt: number;
+  readonly listenerFingerprint?: string;
   readonly version: string;
 }
 
@@ -209,7 +210,7 @@ export function isSameLanObservation(left: LanObservation, right: LanObservation
 }
 
 function observationIdentity(observation: LanObservation): string {
-  return `${observation.port}:${observation.pid}:${observation.processStartedAt}`;
+  return `${observation.port}:${observation.pid}:${observation.processStartedAt}:${observation.listenerFingerprint ?? ""}`;
 }
 
 function isLanObservation(value: LanObservation): boolean {
@@ -221,6 +222,9 @@ function isLanObservation(value: LanObservation): boolean {
     value.pid >= 1 &&
     Number.isSafeInteger(value.processStartedAt) &&
     value.processStartedAt >= 1 &&
+    (value.listenerFingerprint === undefined ||
+      (typeof value.listenerFingerprint === "string" &&
+        /^[A-Za-z0-9_-]{43}$/u.test(value.listenerFingerprint))) &&
     (value.version === "1.21.5" || value.version === "unknown")
   );
 }

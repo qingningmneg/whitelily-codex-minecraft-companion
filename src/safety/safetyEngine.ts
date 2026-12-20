@@ -2,10 +2,12 @@ import type { GameAction, SafetyDecision, Vec3 } from "../domain/types.js";
 import { ConfirmationStore } from "./confirmationStore.js";
 import { canonicalMinecraftName, classifyActionRisk } from "./actionRisk.js";
 import type { TaskLease } from "./taskBudget.js";
+import type { ActionPrepaidCosts } from "../actions/actionCosts.js";
 
 export interface SafetyContext {
   spawn?: Vec3;
   owner: Vec3;
+  botPosition?: Vec3;
   estimatedBreakCount?: number;
   estimatedPlaceCount?: number;
   estimatedTravelDistance?: number;
@@ -14,6 +16,15 @@ export interface SafetyContext {
   isValuableItem?: boolean;
   taskLease?: TaskLease;
   reservedHorizontalTravel?: number;
+  wheatFarmingAllowed?: boolean;
+  /** Internal only. Enables stricter item checks and the autonomous consumption cap. */
+  autonomousSurvival?: true;
+  /** Only the local owner delivery controller supplies a second, live dispatch capability. */
+  ownerTransfer?: true;
+  /** Internal proof of costs already charged by queue/MCP admission, never model input. */
+  prepaidActionCosts?: ActionPrepaidCosts;
+  /** Internal captured world generation; never accepted as a model tool argument. */
+  worldGeneration?: number;
 }
 
 export interface SafetyLimits {
@@ -87,6 +98,7 @@ export class SafetyEngine {
       action,
       context.taskLease,
       reservedHorizontalTravel,
+      context.prepaidActionCosts,
     );
     return {
       kind: "confirm",
@@ -98,6 +110,31 @@ export class SafetyEngine {
 
   private permanentDecision(action: GameAction, context: SafetyContext): SafetyDecision | null {
     const risk = classifyActionRisk(action, context);
+    if (
+      action.kind === "transfer_item" &&
+      (!context.ownerTransfer ||
+        context.autonomousSurvival ||
+        !context.taskLease ||
+        !this.isTaskLeaseLive(context.taskLease) ||
+        risk.level === "dangerous" ||
+        !Number.isSafeInteger(action.count) ||
+        action.count < 1 ||
+        [action.chest, action.furnace, action.barrel].filter(Boolean).length > 1 ||
+        action.count > (action.chest || action.furnace || action.barrel ? 64 : 1))
+    )
+      return { kind: "deny", reason: "Unverified inventory transfer" };
+    const changesBlocks =
+      action.kind === "place_block" ||
+      action.kind === "dig_block" ||
+      action.kind === "till_soil" ||
+      action.kind === "plant_crop" ||
+      action.kind === "harvest_crop";
+    if (
+      (action.kind === "till_soil" || action.kind === "plant_crop") &&
+      context.wheatFarmingAllowed !== true
+    ) {
+      return { kind: "deny", reason: "Wheat farming permission is required" };
+    }
     if (action.kind === "place_block" && canonicalMinecraftName(action.blockName) === "tnt") {
       return { kind: "deny", reason: "TNT is permanently forbidden" };
     }
@@ -116,15 +153,12 @@ export class SafetyEngine {
       };
     }
 
-    if (
-      (action.kind === "place_block" || action.kind === "dig_block") &&
-      context.spawn === undefined
-    ) {
+    if (changesBlocks && context.spawn === undefined) {
       return { kind: "deny", reason: "World spawn is unknown; block changes are disabled" };
     }
 
     if (
-      (action.kind === "place_block" || action.kind === "dig_block") &&
+      changesBlocks &&
       context.spawn !== undefined &&
       horizontalDistance(action.position, context.spawn) <= this.limits.spawnProtectionRadius
     ) {

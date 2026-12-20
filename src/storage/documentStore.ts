@@ -1,4 +1,5 @@
 import { resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { z } from "zod";
 import { AtomicJsonFile, AtomicJsonFileError, type AtomicJsonFileIo } from "./atomicJsonFile.js";
 import { createDocumentEnvelopeSchema } from "./schemas.js";
@@ -38,7 +39,13 @@ export interface DocumentStoreOptions<T> {
   defaultValue(): T;
   clock?: () => Date;
   fileIo?: AtomicJsonFileIo;
+  recoverFromBackup?: boolean;
   recoverFrom?: (error: AtomicJsonFileError) => boolean;
+  maxBytes?: number;
+}
+
+export interface DocumentStoreUpdateOptions {
+  readonly beforeCommit?: () => void;
 }
 
 const documentQueues = new Map<string, Promise<unknown>>();
@@ -85,6 +92,10 @@ export class DocumentStore<T> {
       rootDirectory: options.rootDirectory,
       validate: (value) => this.#validateEnvelope(value),
       ...(options.fileIo === undefined ? {} : { io: options.fileIo }),
+      ...(options.maxBytes === undefined ? {} : { maxBytes: options.maxBytes }),
+      ...(options.recoverFromBackup === undefined
+        ? {}
+        : { recoverFromBackup: options.recoverFromBackup }),
       recoverFrom:
         options.recoverFrom ??
         ((error) =>
@@ -115,9 +126,22 @@ export class DocumentStore<T> {
     });
   }
 
+  createGuarded(value: T, options: DocumentStoreUpdateOptions): Promise<DocumentEnvelope<T>> {
+    return this.#coordinate(async () => {
+      if ((await this.#readPersisted()) !== undefined)
+        throw new DocumentStoreError("DOCUMENT_ALREADY_EXISTS", "document already exists");
+      const created = this.#newEnvelope(0, this.#validateValue(value));
+      const winner = await this.#file.writeIfAbsent(created, options.beforeCommit);
+      if (!isDeepStrictEqual(winner, created))
+        throw new DocumentStoreError("DOCUMENT_ALREADY_EXISTS", "another document won creation");
+      return this.#clone(winner);
+    });
+  }
+
   update(
     expectedRevision: number,
     updater: (current: Readonly<T>) => T | Promise<T>,
+    options: DocumentStoreUpdateOptions = {},
   ): Promise<DocumentEnvelope<T>> {
     return this.#coordinate(async () => {
       const current =
@@ -131,7 +155,12 @@ export class DocumentStore<T> {
         );
       }
       const value = this.#validateValue(await updater(this.#clone(current.value)));
-      return this.#clone(await this.#file.write(this.#newEnvelope(current.revision + 1, value)));
+      return this.#clone(
+        await this.#file.write(
+          this.#newEnvelope(current.revision + 1, value),
+          options.beforeCommit,
+        ),
+      );
     });
   }
 

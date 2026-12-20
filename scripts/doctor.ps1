@@ -25,6 +25,26 @@ function Get-WindowsBuildForCheck {
   return $actual
 }
 
+function Get-McpPortForCheck {
+  $actual = 32123
+  $fixtureMarker = Join-Path $repositoryRoot '.whitelily-test-fixture'
+  if (
+    -not [string]::IsNullOrWhiteSpace($env:WHITELILY_TEST_MCP_PORT) -and
+    (Test-Path -LiteralPath $fixtureMarker -PathType Leaf) -and
+    [System.IO.File]::ReadAllText($fixtureMarker) -eq "WhiteLily Windows script fixture v1`n"
+  ) {
+    $simulated = -1
+    if (
+      [int]::TryParse($env:WHITELILY_TEST_MCP_PORT, [ref]$simulated) -and
+      $simulated -ge 0 -and
+      $simulated -le 65535
+    ) {
+      return $simulated
+    }
+  }
+  return $actual
+}
+
 function Write-Check {
   param(
     [Parameter(Mandatory = $true)][ValidateSet('PASS', 'WARN', 'FAIL')][string]$Status,
@@ -193,11 +213,12 @@ else {
   Write-Check -Status WARN -Label 'Minecraft port 25565' -Message 'Open the disposable world to LAN on port 25565.'
 }
 
-if (Test-PortAvailable -Port 32123) {
-  Write-Check -Status PASS -Label 'MCP port 32123' -Message 'Port is available.'
+$mcpPort = Get-McpPortForCheck
+if (Test-PortAvailable -Port $mcpPort) {
+  Write-Check -Status PASS -Label "MCP port $mcpPort" -Message 'Port is available.'
 }
 else {
-  Write-Check -Status FAIL -Label 'MCP port 32123' -Message 'Stop the process using this port and retry.'
+  Write-Check -Status FAIL -Label "MCP port $mcpPort" -Message 'Stop the process using this port and retry.'
 }
 
 foreach ($name in @('data', 'logs')) {

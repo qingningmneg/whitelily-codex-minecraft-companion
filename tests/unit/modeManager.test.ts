@@ -3,6 +3,67 @@ import { ModeManager } from "../../src/mode/modeManager.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
 
 describe("ModeManager", () => {
+  it("distinguishes session authority from task-sensitive manual review", () => {
+    const m = new ModeManager();
+    const session = m.captureSessionAuthorityEpoch(),
+      review = m.captureAuthorityEpoch();
+    m.startTask("temporary");
+    m.completeTask();
+    expect(session()).toBe(true);
+    expect(review()).toBe(false);
+  });
+  it.each(["pause", "resume", "stop", "setMode", "applyProfile", "resetModeFromProfile"] as const)(
+    "revokes a session on %s even without a mode change",
+    (operation) => {
+      const m = new ModeManager();
+      const session = m.captureSessionAuthorityEpoch();
+      if (operation === "setMode") m.setMode(m.getMode());
+      else if (operation === "applyProfile") m.applyProfile(m.getProfile());
+      else m[operation]();
+      expect(session()).toBe(false);
+    },
+  );
+
+  it("an epoch capture cannot revive after pause→resume→pause with identical snapshots", () => {
+    const manager = new ModeManager();
+    manager.pause();
+    const before = manager.snapshot();
+    const current = manager.captureAuthorityEpoch();
+    expect(current()).toBe(true);
+    manager.resume();
+    manager.pause();
+    expect(manager.snapshot()).toEqual(before);
+    expect(current()).toBe(false);
+    expect(manager.captureAuthorityEpoch()()).toBe(true);
+  });
+
+  it("reading detached mode and profile snapshots does not revoke an epoch or mutate state", () => {
+    const manager = new ModeManager();
+    manager.stop();
+    const current = manager.captureAuthorityEpoch();
+    const before = manager.snapshot();
+    manager.getProfile();
+    manager.getModeSettings();
+    manager.getMode();
+    manager.snapshot();
+    expect(current()).toBe(true);
+    expect(manager.snapshot()).toEqual(before);
+  });
+
+  it.each(["startTask", "stop", "completeTask", "setMode", "applyProfile", "resetModeFromProfile"])(
+    "%s revokes a captured manual-review epoch",
+    (operation) => {
+      const manager = new ModeManager();
+      const current = manager.captureAuthorityEpoch();
+      if (operation === "startTask") manager.startTask("new-task");
+      if (operation === "stop") manager.stop();
+      if (operation === "completeTask") manager.completeTask();
+      if (operation === "setMode") manager.setMode("balanced");
+      if (operation === "applyProfile") manager.applyProfile(manager.getProfile());
+      if (operation === "resetModeFromProfile") manager.resetModeFromProfile();
+      expect(current()).toBe(false);
+    },
+  );
   it("always starts safely in friend mode", () => {
     const manager = new ModeManager();
 

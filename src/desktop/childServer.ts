@@ -17,16 +17,21 @@ import {
 } from "./desktopProtocol.js";
 import { parsePrivateChildRequest, type PrivateWorldBindRequest } from "./privateChildProtocol.js";
 import type {
+  CompanionRecoveryState,
   RuntimeAuthorityLoss,
   RuntimeEvent,
   RuntimeSnapshot,
 } from "../runtime/runtimeEvents.js";
-import type { TaskStopReason } from "../safety/taskBudget.js";
+import type { TaskLimits, TaskStopReason } from "../safety/taskBudget.js";
+import type { TaskLimitAdjustment, TaskLimitOverrides } from "../safety/taskLimitPreferences.js";
+import type { Backpack } from "../runtime/backpack.js";
 import type { AccountSnapshot, LoginAttempt } from "../codex/accountService.js";
 import type {
   ModelCatalogSnapshot,
+  ModelCatalogEvent,
   ModelSelection,
   ModelSelectionInput,
+  PreparedModelSelection,
   ResolvedModelSelection,
 } from "../codex/modelCatalog.js";
 import type { ConfirmedRuntimeConnection } from "../config/schema.js";
@@ -40,6 +45,7 @@ import type {
 } from "../memory/scopedMemoryStore.js";
 import { createRedactedMemoryExport } from "../memory/memoryExport.js";
 import type { MemoryMigration, MemoryMigrationPreview } from "../memory/memoryMigration.js";
+import type { MemoryValidationSource } from "../memory/memoryStore.js";
 import { DocumentStoreError, type DocumentEnvelope } from "../storage/documentStore.js";
 import {
   fingerprintConfirmedWorld,
@@ -54,9 +60,28 @@ import type {
 } from "../diagnostics/diagnosticExporter.js";
 import type { DiagnosticPreview } from "../diagnostics/diagnosticManifest.js";
 import { OwnerIdentityError, type OwnerIdentityAccess } from "../identity/ownerIdentity.js";
+import { ActionCapabilityError } from "../app.js";
+import { deriveSaveProfileId } from "../world/saveIdentity.js";
+import { MineflayerBridgeError } from "../minecraft/mineflayerConnection.js";
+import type {
+  SaveIdentityAuthority,
+  TrustedSaveIdentity,
+} from "../minecraft/resourceEvidenceClient.js";
+import {
+  unavailableLegacyMaintenanceReview,
+  type LegacyMaintenancePreviewInput,
+  type LegacyMaintenancePreviewResult,
+  type LegacyMaintenanceCommitInput,
+  type LegacyMaintenanceCommitResult,
+  type LegacyMaintenanceCancelInput,
+} from "../resources/legacyMaintenanceReviewTypes.js";
 
 export interface DesktopChildRuntime {
   start(): Promise<void>;
+  switchModel(
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ): Promise<void>;
   stop(reason: TaskStopReason): Promise<void>;
   stopTask(): Promise<void>;
   snapshot(): RuntimeSnapshot;
@@ -64,10 +89,32 @@ export interface DesktopChildRuntime {
   subscribeAuthorityLoss?(listener: (event: RuntimeAuthorityLoss) => void): () => void;
   applyProfile?(profile: CompanionProfile): void | Promise<void>;
   setMemoryScope?(scope: MemoryContextScope): void | Promise<void>;
+  submitOwnerMessage?(text: string, expectedTaskId?: string): boolean;
+  desktopRecoveryState?(): CompanionRecoveryState | undefined;
+  desktopModelIssue?(): import("../codex/modelIssue.js").ModelIssue | undefined;
+  requestDesktopRecovery?(): boolean;
+  adjustTaskLimits?(input: TaskLimitAdjustment): TaskLimits | Promise<TaskLimits>;
+  readBackpack?(): Backpack | undefined;
+  readTranscript?(): readonly {
+    readonly role: "owner" | "companion";
+    readonly text: string;
+    readonly at: number;
+  }[];
+  previewLegacyMaintenance?(
+    input: LegacyMaintenancePreviewInput,
+  ): Promise<LegacyMaintenancePreviewResult>;
+  commitLegacyMaintenance?(
+    input: LegacyMaintenanceCommitInput,
+  ): Promise<LegacyMaintenanceCommitResult>;
+  cancelLegacyMaintenance?(input: LegacyMaintenanceCancelInput): Promise<void>;
 }
 
 export interface DesktopChildServerOptions {
   runtime?: DesktopChildRuntime;
+  taskLimitPreferences?: {
+    read(): TaskLimitOverrides | Promise<TaskLimitOverrides>;
+    save(limits: TaskLimitOverrides): TaskLimitOverrides | Promise<TaskLimitOverrides>;
+  };
   ownerIdentity: OwnerIdentityAccess;
   createRuntime: (
     connection: ConfirmedRuntimeConnection,
@@ -111,6 +158,11 @@ interface AcceptedConnectionAuthority {
   readonly generation: number;
 }
 
+interface RecoveryConnectionAuthority {
+  readonly connection: ConfirmedRuntimeConnection;
+  readonly explicitModelRecovery: boolean;
+}
+
 interface RuntimeReplacementOperation {
   readonly generation: number;
   retirementReason?: TaskStopReason;
@@ -122,6 +174,7 @@ interface AuthorityInvalidationPolicy {
   publicReason: ConnectionInvalidationReason;
   preserveWorldBinding: boolean;
   preserveConnectionAuthority: boolean;
+  explicitModelRecovery: boolean;
   finalized: boolean;
 }
 
@@ -140,9 +193,12 @@ export interface DesktopChildAccountService {
 
 export interface DesktopChildModelCatalog {
   listModels(): Promise<ModelCatalogSnapshot>;
+  migrateLegacyPreference(candidate: ModelSelectionInput | null): Promise<ModelCatalogSnapshot>;
   selectModel(selection: ModelSelectionInput): Promise<ModelSelection>;
+  prepareSelection(selection: ModelSelectionInput): Promise<PreparedModelSelection>;
+  commitSelection(prepared: PreparedModelSelection): Promise<ModelSelection>;
   resolveRuntimeSelection(options?: { signal?: AbortSignal }): Promise<ResolvedModelSelection>;
-  subscribeInvalidation(listener: () => void): () => void;
+  subscribe(listener: (event: ModelCatalogEvent) => void): () => void;
   stop(): void;
 }
 
@@ -160,6 +216,12 @@ export interface DesktopChildProfileStore {
 }
 
 export interface DesktopChildWorldProfileStore {
+  activateSaveIdentity?(
+    expectedRevision: number,
+    expectedProfileId: string,
+    identity: TrustedSaveIdentity,
+    assertCurrent: () => void,
+  ): Promise<DocumentEnvelope<WorldProfile>>;
   read(): Promise<DocumentEnvelope<WorldProfile | null>>;
   bindConfirmedWorld(
     expectedRevision: number,
@@ -179,12 +241,19 @@ export interface DesktopChildMemoryStore {
     scope: MemoryContextScope,
   ): Promise<Awaited<ReturnType<DesktopChildMemoryStore["export"]>>["records"]>;
   searchExport(query: string, scope: MemoryContextScope): Promise<ScopedMemoryExport>;
-  addAtRevision(expectedRevision: number, input: ScopedMemoryInput): Promise<ScopedMemoryMutation>;
+  addAtRevision(
+    expectedRevision: number,
+    input: ScopedMemoryInput,
+    source?: MemoryValidationSource,
+    assertCurrent?: () => void,
+  ): Promise<ScopedMemoryMutation>;
   updateAtRevision(
     expectedRevision: number,
     id: number,
     recordRevision: number,
     patch: ScopedMemoryPatch,
+    source?: MemoryValidationSource,
+    assertCurrent?: () => void,
   ): Promise<ScopedMemoryMutation>;
   forgetAtRevision(
     expectedRevision: number,
@@ -200,7 +269,10 @@ export interface DesktopChildMemoryStore {
 }
 
 export interface DesktopChildDiagnostics {
-  preview(): Promise<DiagnosticPreview>;
+  preview(
+    actions: RuntimeSnapshot["actions"],
+    lastError: RuntimeSnapshot["lastError"],
+  ): Promise<DiagnosticPreview>;
   createArchive(exportId: string): Promise<PreparedDiagnosticArchive>;
   dispose(): Promise<void>;
 }
@@ -231,6 +303,13 @@ type RetainedMemoryMigration =
 type DesktopErrorCode =
   | "INVALID_REQUEST"
   | "RUNTIME_START_FAILED"
+  | "MINECRAFT_BRIDGE_REQUIRED"
+  | "MINECRAFT_BRIDGE_REJECTED"
+  | "MINECRAFT_RECONNECT_EXHAUSTED"
+  | "MINECRAFT_TRANSPORT_FENCE_FAILED"
+  | "MCP_PORT_UNAVAILABLE"
+  | "MCP_TOOL_CATALOG_INVALID"
+  | "MCP_READINESS_TIMEOUT"
   | "RUNTIME_STOP_FAILED"
   | "EMERGENCY_STOP_FAILED"
   | "ACCOUNT_OPERATION_FAILED"
@@ -256,6 +335,13 @@ class ProfileRuntimeContainmentError extends Error {
 const errorMessages = {
   INVALID_REQUEST: "Invalid desktop request",
   RUNTIME_START_FAILED: "Runtime failed to start",
+  MINECRAFT_BRIDGE_REQUIRED: "Minecraft Bridge is required",
+  MINECRAFT_BRIDGE_REJECTED: "Minecraft Bridge rejected the connection",
+  MINECRAFT_RECONNECT_EXHAUSTED: "Minecraft reconnect attempts were exhausted",
+  MINECRAFT_TRANSPORT_FENCE_FAILED: "Minecraft transport could not be safely isolated",
+  MCP_PORT_UNAVAILABLE: "Minecraft action port is unavailable",
+  MCP_TOOL_CATALOG_INVALID: "Minecraft action tool catalog is invalid",
+  MCP_READINESS_TIMEOUT: "Minecraft action readiness timed out",
   RUNTIME_STOP_FAILED: "Runtime failed to stop",
   EMERGENCY_STOP_FAILED: "Emergency stop failed",
   ACCOUNT_OPERATION_FAILED: "Account operation failed",
@@ -276,6 +362,7 @@ const MEMORY_MIGRATION_TTL_MS = 5 * 60_000;
 
 export class DesktopChildServer {
   #runtime: DesktopChildRuntime | undefined;
+  readonly #taskLimitPreferences: DesktopChildServerOptions["taskLimitPreferences"];
   readonly #ownerIdentity: OwnerIdentityAccess;
   readonly #createRuntime: (
     connection: ConfirmedRuntimeConnection,
@@ -309,18 +396,23 @@ export class DesktopChildServer {
   ) => ReturnType<typeof setTimeout>;
   readonly #clearModelValidationTimer: (timer: ReturnType<typeof setTimeout>) => void;
   #acceptedConnectionAuthority: AcceptedConnectionAuthority | undefined;
+  #activeRuntimeConnection: ConfirmedRuntimeConnection | undefined;
+  #recoveryConnectionAuthority: RecoveryConnectionAuthority | undefined;
   #currentConfirmedConnectionProof: ConfirmedConnectionProof | undefined;
   #activeWorldBinding: ConfirmedWorldBinding | undefined;
   #authorityContained = true;
   readonly #usedProofNonces = new Map<string, number>();
   readonly #usedWorldBindingProofNonces = new Map<string, number>();
   #needsFreshRuntime = false;
+  #activeSaveIdentity: { profileId: string; isCurrent(): boolean } | undefined;
   #lastSafeRuntimeSnapshot: RuntimeSnapshot | undefined;
   #shutdownRequested = false;
   #interruptGeneration = 0;
   #started = false;
   #stopping: Promise<void> | undefined;
   #replacementOperation: RuntimeReplacementOperation | undefined;
+  #runtimeStartInFlight: DesktopChildRuntime | undefined;
+  #actionFailureDuringRuntimeStart: DesktopChildRuntime | undefined;
   #authorityInvalidationOperation: AuthorityInvalidationOperation | undefined;
   #runtimeSelection: ResolvedModelSelection | undefined;
   #modelValidationGeneration = 0;
@@ -337,10 +429,12 @@ export class DesktopChildServer {
   #lineBytes = 0;
   #discardingOversizedLine = false;
   #requestTail: Promise<void> = Promise.resolve();
+  #modelSelectionTail: Promise<void> = Promise.resolve();
   #outputTail: Promise<void> = Promise.resolve();
 
   constructor(options: DesktopChildServerOptions) {
     this.#runtime = options.runtime;
+    this.#taskLimitPreferences = options.taskLimitPreferences;
     this.#ownerIdentity = options.ownerIdentity;
     this.#createRuntime = options.createRuntime;
     this.#account = options.account;
@@ -422,7 +516,13 @@ export class DesktopChildServer {
     });
     this.#unsubscribeAccount = this.#account.subscribe((account) => {
       if (account.status !== "signed_in") {
-        void this.#invalidateDesktopAuthority("model_unavailable", "account_lost");
+        void this.#invalidateDesktopAuthority(
+          "model_unavailable",
+          "account_lost",
+          true,
+          true,
+          true,
+        );
       }
       const envelope: DesktopEvent = {
         version: DESKTOP_PROTOCOL_VERSION,
@@ -434,8 +534,9 @@ export class DesktopChildServer {
         // Account state never bypasses the strict desktop event schema.
       }
     });
-    this.#unsubscribeModelInvalidation = this.#models.subscribeInvalidation(() => {
-      void this.#invalidateDesktopAuthority("model_unavailable", "model_unavailable");
+    this.#unsubscribeModelInvalidation = this.#models.subscribe((event) => {
+      if (event.kind !== "selection_invalidated") return;
+      void this.#invalidateDesktopAuthority("model_unavailable", event.reason, true, true, true);
     });
     this.#input.on("data", this.#onData);
     this.#input.once("end", this.#onEnd);
@@ -455,19 +556,37 @@ export class DesktopChildServer {
         return;
       }
       this.#publicRuntimeRevision = event.revision;
-      if (isConnectionInvalidatingRuntimeEvent(event)) {
+      if (
+        runtime === this.#runtimeStartInFlight &&
+        event.kind === "error" &&
+        isActionRecoveryRuntimeError(event.error.code)
+      ) {
+        this.#actionFailureDuringRuntimeStart = runtime;
+      }
+      if (
+        isConnectionInvalidatingRuntimeEvent(event) &&
+        !(
+          runtime === this.#runtimeStartInFlight &&
+          runtime === this.#actionFailureDuringRuntimeStart
+        )
+      ) {
+        const runtimeFailed = runtime.snapshot().lifecycle === "failed";
         this.#beginRuntimeInvalidation(
           runtime,
           event.kind === "minecraft"
-            ? event.state.state === "disconnected"
-              ? "world_changed"
-              : "disconnect"
+            ? runtimeFailed
+              ? "process_exit"
+              : event.state.state === "disconnected"
+                ? "world_changed"
+                : "disconnect"
             : "process_exit",
           true,
           event.kind === "minecraft"
-            ? event.state.state === "disconnected"
-              ? "world_changed"
-              : "minecraft_disconnect"
+            ? runtimeFailed
+              ? "runtime_failed"
+              : event.state.state === "disconnected"
+                ? "world_changed"
+                : "minecraft_disconnect"
             : "runtime_failed",
         );
       }
@@ -490,6 +609,22 @@ export class DesktopChildServer {
           true,
           "model_unavailable",
           true,
+          true,
+          true,
+          true,
+        ).catch(() => undefined);
+        return;
+      }
+      if (event.reason === "action_unavailable") {
+        void this.#beginRuntimeInvalidation(
+          runtime,
+          "process_exit",
+          true,
+          "action_unavailable",
+          true,
+          true,
+          true,
+          false,
         ).catch(() => undefined);
       }
     });
@@ -657,6 +792,17 @@ export class DesktopChildServer {
       return;
     }
 
+    if (
+      request.command.kind === "preview_legacy_maintenance" ||
+      request.command.kind === "cancel_legacy_maintenance"
+    ) {
+      // These only revoke/read the private capability. They must reach its guard
+      // while an ordinary commit is suspended, without stopping any task.
+      this.#trackUrgentOperation(
+        this.#dispatchOrdinary(request, this.#interruptGeneration, undefined),
+      );
+      return;
+    }
     if (request.command.kind === "emergency_stop") {
       this.#queueEmergency(request);
       return;
@@ -733,6 +879,42 @@ export class DesktopChildServer {
     let terminalResponseCommitted = false;
     try {
       switch (request.command.kind) {
+        case "preview_legacy_maintenance": {
+          const runtime = this.#runtime;
+          let result = parseDesktopCommandResult(
+            request.command,
+            this.#runtimeCurrent(runtime, interruptGeneration) && runtime?.previewLegacyMaintenance
+              ? await runtime.previewLegacyMaintenance(request.command.input)
+              : await unavailableLegacyMaintenanceReview.preview(request.command.input),
+          );
+          if (runtime && !this.#runtimeCurrent(runtime, interruptGeneration)) {
+            if (result.status === "ready")
+              await runtime
+                .cancelLegacyMaintenance?.({ previewId: result.previewId })
+                .catch(() => undefined);
+            result = { status: "unavailable", reason: "LEGACY_REVIEW_STALE" };
+          }
+          await this.#writeCommandResult(request, result);
+          return;
+        }
+        case "commit_legacy_maintenance": {
+          const runtime = this.#runtime;
+          let result = parseDesktopCommandResult(
+            request.command,
+            this.#runtimeCurrent(runtime, interruptGeneration) && runtime?.commitLegacyMaintenance
+              ? await runtime.commitLegacyMaintenance(request.command.input)
+              : await unavailableLegacyMaintenanceReview.commit(request.command.input),
+          );
+          if (!this.#runtimeCurrent(runtime, interruptGeneration) && result.status === "applied")
+            result = { ...result, status: "committed_stale" };
+          await this.#writeCommandResult(request, result);
+          return;
+        }
+        case "cancel_legacy_maintenance": {
+          await this.#runtime?.cancelLegacyMaintenance?.(request.command.input);
+          await this.#writeCommandResult(request, { cancelled: true });
+          return;
+        }
         case "read_owner_identity":
           await this.#writeCommandResult(request, this.#ownerIdentity.snapshot());
           return;
@@ -767,8 +949,11 @@ export class DesktopChildServer {
             current.snapshot().lifecycle === "running";
           let selection = this.#runtimeSelection;
           if (!alreadyRunning) {
+            let connection = this.#acceptedConnectionAuthority
+              ? this.#consumeConnectionAuthority(interruptGeneration)
+              : undefined;
             selection = await this.#models.resolveRuntimeSelection();
-            const connection = this.#consumeConnectionAuthority(interruptGeneration);
+            connection ??= this.#consumeConnectionAuthority(interruptGeneration);
             if (!this.#runtime || this.#needsFreshRuntime) {
               await this.#replaceRuntime(
                 interruptGeneration,
@@ -780,7 +965,16 @@ export class DesktopChildServer {
           }
           if (!selection) throw new Error("Runtime model selection is unavailable");
           const runtime = this.#requireRuntime();
-          await runtime.start();
+          this.#runtimeStartInFlight = runtime;
+          this.#actionFailureDuringRuntimeStart = undefined;
+          try {
+            await runtime.start();
+          } finally {
+            if (this.#runtimeStartInFlight === runtime) this.#runtimeStartInFlight = undefined;
+            if (this.#actionFailureDuringRuntimeStart === runtime) {
+              this.#actionFailureDuringRuntimeStart = undefined;
+            }
+          }
           if (
             this.#shutdownRequested ||
             interruptGeneration !== this.#interruptGeneration ||
@@ -822,10 +1016,16 @@ export class DesktopChildServer {
         case "list_models":
           await this.#writeCommandResult(request, await this.#models.listModels());
           return;
+        case "migrate_model_preference":
+          await this.#writeCommandResult(
+            request,
+            await this.#models.migrateLegacyPreference(request.command.candidate),
+          );
+          return;
         case "select_model":
           await this.#writeCommandResult(
             request,
-            await this.#models.selectModel(request.command.selection),
+            await this.#selectModel(request.command.selection, interruptGeneration),
           );
           return;
         case "read_profile":
@@ -842,7 +1042,7 @@ export class DesktopChildServer {
           this.#assertPrivateBindingAuthority(interruptGeneration, binding);
           await this.#beginAuthorityInvalidation(
             "world_changed",
-            "world_changed",
+            "world_rebinding",
             true,
             true,
             true,
@@ -867,7 +1067,7 @@ export class DesktopChildServer {
           if (!before.value) throw new Error("world profile is not bound");
           await this.#beginAuthorityInvalidation(
             "world_changed",
-            "world_changed",
+            "world_rebinding",
             true,
             true,
             true,
@@ -907,9 +1107,72 @@ export class DesktopChildServer {
           await this.#writeCommandResult(request, this.#snapshot());
           return;
         }
+        case "submit_owner_message": {
+          const runtime = this.#requireRuntime();
+          if (!runtime.submitOwnerMessage) {
+            throw new Error("Owner messages are unavailable");
+          }
+          const accepted = runtime.submitOwnerMessage(
+            request.command.text,
+            request.command.expectedTaskId,
+          );
+          await this.#writeCommandResult(request, { accepted });
+          return;
+        }
+        case "read_task_limit_preferences":
+        case "save_task_limit_preferences": {
+          const store = this.#taskLimitPreferences;
+          if (!store) throw new Error("Task limit preferences are unavailable");
+          const taskLimitPreferences =
+            request.command.kind === "read_task_limit_preferences"
+              ? await store.read()
+              : await store.save(request.command.input);
+          await this.#writeCommandResult(request, { taskLimitPreferences });
+          return;
+        }
+        case "adjust_task_limits": {
+          await precedingEmergencies;
+          const runtime = this.#requireRuntime();
+          const input = request.command.input;
+          const isCurrent = () =>
+            !this.#shutdownRequested &&
+            this.#runtimeCurrent(runtime, interruptGeneration) &&
+            runtime.snapshot().task?.id === input.taskId;
+          if (!runtime.adjustTaskLimits || !isCurrent()) throw new Error("Task is unavailable");
+          const adjustedTaskLimits = await runtime.adjustTaskLimits(input);
+          if (!isCurrent()) throw new Error("Task changed");
+          await this.#writeCommandResult(request, { adjustedTaskLimits });
+          return;
+        }
+        case "read_companion_transcript": {
+          const entries = this.#runtime?.readTranscript?.() ?? [];
+          const recovery = this.#runtime?.desktopRecoveryState?.();
+          const modelIssue = this.#runtime?.desktopModelIssue?.();
+          const backpack = this.#runtime?.readBackpack?.();
+          await this.#writeCommandResult(request, {
+            entries: [...entries],
+            ...(recovery ? { recovery } : {}),
+            ...(modelIssue ? { modelIssue } : {}),
+            ...(backpack ? { backpack } : {}),
+          });
+          return;
+        }
+        case "request_companion_recovery": {
+          const runtime = this.#requireRuntime();
+          const accepted =
+            !this.#shutdownRequested &&
+            interruptGeneration === this.#interruptGeneration &&
+            runtime.snapshot().revision === request.command.expectedRevision &&
+            runtime.requestDesktopRecovery?.() === true;
+          await this.#writeCommandResult(request, { accepted });
+          return;
+        }
         case "read_memories":
         case "export_memories":
-          await this.#writeCommandResult(request, await this.#requireMemories().export());
+          await this.#writeCommandResult(
+            request,
+            this.#memoryView(await this.#requireMemories().export()),
+          );
           return;
         case "export_redacted_memories":
           await this.#writeCommandResult(
@@ -917,9 +1180,14 @@ export class DesktopChildServer {
             createRedactedMemoryExport(await this.#requireMemories().export()),
           );
           return;
-        case "preview_diagnostics":
-          await this.#writeCommandResult(request, await this.#requireDiagnostics().preview());
+        case "preview_diagnostics": {
+          const snapshot = this.#snapshot();
+          await this.#writeCommandResult(
+            request,
+            await this.#requireDiagnostics().preview(snapshot.actions, snapshot.lastError),
+          );
           return;
+        }
         case "prepare_diagnostic_archive": {
           const prepared = await this.#requireDiagnostics().createArchive(request.command.exportId);
           await this.#writeCommandResult(request, {
@@ -1024,51 +1292,78 @@ export class DesktopChildServer {
         case "search_memories": {
           await this.#writeCommandResult(
             request,
-            await this.#requireMemories().searchExport(
-              request.command.query,
-              request.command.scope,
+            this.#memoryView(
+              await this.#requireMemories().searchExport(
+                request.command.query,
+                request.command.scope,
+              ),
             ),
           );
           return;
         }
-        case "add_memory":
-          await this.#writeCommandResult(
-            request,
-            await this.#requireMemories().addAtRevision(
-              request.command.expectedRevision,
-              await this.#resolveMemoryInput(request.command.memory),
-            ),
-          );
+        case "add_memory": {
+          const guard =
+            request.command.memory.scope === "world" ? this.#currentWorldMemoryGuard() : undefined;
+          const input = await this.#resolveMemoryInput(request.command.memory);
+          guard?.();
+          const result = guard
+            ? await this.#requireMemories().addAtRevision(
+                request.command.expectedRevision,
+                input,
+                {},
+                guard,
+              )
+            : await this.#requireMemories().addAtRevision(request.command.expectedRevision, input);
+          guard?.();
+          await this.#writeCommandResult(request, this.#memoryMutationView(result), guard);
           return;
-        case "update_memory":
-          await this.#writeCommandResult(
-            request,
-            await this.#requireMemories().updateAtRevision(
-              request.command.expectedRevision,
-              request.command.id,
-              request.command.recordRevision,
-              await this.#resolveMemoryPatch(request.command.patch),
-            ),
-          );
+        }
+        case "update_memory": {
+          const guard =
+            request.command.patch.scope === "world" ? this.#currentWorldMemoryGuard() : undefined;
+          const patch = await this.#resolveMemoryPatch(request.command.patch);
+          guard?.();
+          const result = guard
+            ? await this.#requireMemories().updateAtRevision(
+                request.command.expectedRevision,
+                request.command.id,
+                request.command.recordRevision,
+                patch,
+                {},
+                guard,
+              )
+            : await this.#requireMemories().updateAtRevision(
+                request.command.expectedRevision,
+                request.command.id,
+                request.command.recordRevision,
+                patch,
+              );
+          guard?.();
+          await this.#writeCommandResult(request, this.#memoryMutationView(result), guard);
           return;
+        }
         case "forget_memory":
           await this.#writeCommandResult(
             request,
-            await this.#requireMemories().forgetAtRevision(
-              request.command.expectedRevision,
-              request.command.id,
-              request.command.recordRevision,
+            this.#memoryMutationView(
+              await this.#requireMemories().forgetAtRevision(
+                request.command.expectedRevision,
+                request.command.id,
+                request.command.recordRevision,
+              ),
             ),
           );
           return;
         case "pin_memory":
           await this.#writeCommandResult(
             request,
-            await this.#requireMemories().pinAtRevision(
-              request.command.expectedRevision,
-              request.command.id,
-              request.command.recordRevision,
-              request.command.pinned,
+            this.#memoryMutationView(
+              await this.#requireMemories().pinAtRevision(
+                request.command.expectedRevision,
+                request.command.id,
+                request.command.recordRevision,
+                request.command.pinned,
+              ),
             ),
           );
           return;
@@ -1086,7 +1381,11 @@ export class DesktopChildServer {
           if (lifecycle !== undefined && lifecycle !== "idle" && lifecycle !== "stopped") {
             throw new ConnectionOperationError("runtime must stop before connection changes");
           }
-          const authority = this.#acceptConnectionProof(request.command.proof, interruptGeneration);
+          const authority = this.#acceptConnectionProof(
+            request.command.proof,
+            interruptGeneration,
+            request.command.lanSessionFingerprint,
+          );
           this.#assertConnectionGeneration(interruptGeneration);
           if (
             !this.#currentConfirmedConnectionProof ||
@@ -1097,6 +1396,8 @@ export class DesktopChildServer {
           this.#currentConfirmedConnectionProof = Object.freeze(
             structuredClone(request.command.proof),
           );
+          this.#activeRuntimeConnection = undefined;
+          this.#recoveryConnectionAuthority = undefined;
           this.#acceptedConnectionAuthority = authority;
           this.#authorityContained = false;
           this.#needsFreshRuntime = true;
@@ -1117,22 +1418,48 @@ export class DesktopChildServer {
         await this.#writeProfileRuntimeContainmentError(request.id, error.committed);
         return;
       }
+      const actionRecoveryError =
+        request.command.kind === "start_runtime" ? actionRecoveryDesktopError(error) : undefined;
+      const bridgeError =
+        request.command.kind === "start_runtime" ? minecraftBridgeDesktopError(error) : undefined;
+      const preserveModelRecovery =
+        request.command.kind === "start_runtime" &&
+        this.#currentConfirmedConnectionProof !== undefined &&
+        this.#recoveryConnectionAuthority?.explicitModelRecovery === true;
+      const preserveTrustedInitialRecovery =
+        request.command.kind === "start_runtime" &&
+        this.#currentConfirmedConnectionProof === undefined &&
+        this.#activeRuntimeConnection !== undefined;
       if (
         (request.command.kind === "start_runtime" || request.command.kind === "stop_runtime") &&
         !(error instanceof OwnerIdentityError)
       ) {
         this.#needsFreshRuntime = true;
-        this.#invalidateConnectionAuthority();
+        const preserveActionRecovery =
+          request.command.kind === "start_runtime" &&
+          this.#currentConfirmedConnectionProof !== undefined &&
+          actionRecoveryError !== undefined;
+        const preserveRecovery =
+          preserveModelRecovery || preserveActionRecovery || preserveTrustedInitialRecovery;
+        this.#invalidateConnectionAuthority(
+          preserveRecovery,
+          preserveRecovery,
+          preserveModelRecovery,
+        );
       }
       await this.#writeError(
         request.id,
         error instanceof OwnerIdentityError
           ? error.code
-          : error instanceof DocumentStoreError && error.code === "DOCUMENT_CONFLICT"
-            ? "DOCUMENT_CONFLICT"
-            : error instanceof ConnectionOperationError
-              ? "CONNECTION_OPERATION_FAILED"
-              : errorCodeFor(request.command.kind),
+          : (bridgeError ??
+              actionRecoveryError ??
+              (request.command.kind === "select_model"
+                ? "MODEL_OPERATION_FAILED"
+                : error instanceof DocumentStoreError && error.code === "DOCUMENT_CONFLICT"
+                  ? "DOCUMENT_CONFLICT"
+                  : error instanceof ConnectionOperationError
+                    ? "CONNECTION_OPERATION_FAILED"
+                    : errorCodeFor(request.command.kind))),
       );
     }
   }
@@ -1154,7 +1481,7 @@ export class DesktopChildServer {
       this.#assertPrivateBindingAuthority(interruptGeneration, binding);
       this.#assertWorldRevision(before.revision, request.privateCommand.expectedRevision);
       this.#activeWorldBinding = undefined;
-      await this.#beginAuthorityInvalidation("world_changed", "world_changed", true, true, true);
+      await this.#beginAuthorityInvalidation("world_changed", "world_rebinding", true, true, true);
       this.#assertPrivateBindingAuthority(interruptGeneration + 1, binding);
       const release = await this.#activatePrivateWorldBinding?.(binding);
       try {
@@ -1223,6 +1550,71 @@ export class DesktopChildServer {
     }
   }
 
+  #selectModel(
+    selection: ModelSelectionInput,
+    replacementGeneration: number,
+  ): Promise<ModelSelection> {
+    const operation = this.#modelSelectionTail
+      .catch(() => undefined)
+      .then(() => this.#performModelSelection(selection, replacementGeneration));
+    this.#modelSelectionTail = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    return operation;
+  }
+
+  async #performModelSelection(
+    selection: ModelSelectionInput,
+    replacementGeneration: number,
+  ): Promise<ModelSelection> {
+    this.#assertModelSelectionGeneration(replacementGeneration);
+    const prepared = await this.#models.prepareSelection(selection);
+    this.#assertModelSelectionGeneration(replacementGeneration);
+    const runtime = this.#runtime;
+    const lifecycle = runtime?.snapshot().lifecycle;
+    if (runtime && !this.#needsFreshRuntime && lifecycle === "running") {
+      let committed: ModelSelection | undefined;
+      await runtime.switchModel(prepared.resolved, async () => {
+        if (committed !== undefined) throw new Error("Model preference was already committed");
+        committed = await this.#models.commitSelection(prepared);
+      });
+      this.#assertModelSelectionGeneration(replacementGeneration, runtime);
+      const snapshot = runtime.snapshot();
+      if (
+        snapshot.lifecycle !== "running" ||
+        snapshot.codex.state !== "ready" ||
+        snapshot.codex.model !== prepared.resolved.modelId ||
+        committed === undefined
+      ) {
+        throw new Error("Runtime model switch did not publish the prepared selection");
+      }
+      this.#runtimeSelection = prepared.resolved;
+      this.#startModelValidation(runtime, prepared.resolved);
+      return committed;
+    }
+    if (runtime && lifecycle !== "idle" && lifecycle !== "stopped" && lifecycle !== "failed") {
+      throw new Error("Runtime model switching is unavailable");
+    }
+    const committed = await this.#models.commitSelection(prepared);
+    this.#assertModelSelectionGeneration(replacementGeneration);
+    this.#runtimeSelection = prepared.resolved;
+    return committed;
+  }
+
+  #assertModelSelectionGeneration(
+    replacementGeneration: number,
+    runtime?: DesktopChildRuntime,
+  ): void {
+    if (
+      this.#shutdownRequested ||
+      replacementGeneration !== this.#interruptGeneration ||
+      (runtime !== undefined && runtime !== this.#runtime)
+    ) {
+      throw new Error("Model selection was interrupted");
+    }
+  }
+
   async #dispatchAuthorityControl(
     request: DesktopRequest,
     invalidation: Promise<void>,
@@ -1243,13 +1635,23 @@ export class DesktopChildServer {
 
   #beginRuntimeInvalidation(
     runtime: DesktopChildRuntime,
-    reason: Exclude<TaskStopReason, "owner_changed">,
+    reason: Exclude<TaskStopReason, "owner_changed" | "model_changed">,
     _interrupt: boolean,
     publicReason: ConnectionInvalidationReason = connectionInvalidationReason(reason),
     synchronousRuntimeStop = false,
+    preserveWorldBinding = false,
+    preserveConnectionAuthority = false,
+    explicitModelRecovery = false,
   ): Promise<void> {
     if (runtime !== this.#runtime) return Promise.resolve();
-    return this.#beginAuthorityInvalidation(reason, publicReason, synchronousRuntimeStop);
+    return this.#beginAuthorityInvalidation(
+      reason,
+      publicReason,
+      synchronousRuntimeStop,
+      preserveWorldBinding,
+      preserveConnectionAuthority,
+      explicitModelRecovery,
+    );
   }
 
   #beginAuthorityInvalidation(
@@ -1258,25 +1660,46 @@ export class DesktopChildServer {
     synchronousRuntimeStop = true,
     preserveWorldBinding = false,
     preserveConnectionAuthority = false,
+    explicitModelRecovery = false,
   ): Promise<void> {
+    this.#activeSaveIdentity = undefined;
     const existing = this.#authorityInvalidationOperation;
     if (existing) {
       const policy = existing.policy;
       const tightenedWorldBinding = policy.preserveWorldBinding && preserveWorldBinding;
       const tightenedConnectionAuthority =
         policy.preserveConnectionAuthority && preserveConnectionAuthority;
+      const upgradedExplicitModelRecovery =
+        tightenedConnectionAuthority && explicitModelRecovery && !policy.explicitModelRecovery;
+      const validatedAcceptedModelRecovery = upgradedExplicitModelRecovery
+        ? this.#validAcceptedConnectionForRecovery(this.#interruptGeneration)
+        : undefined;
       if (
         tightenedWorldBinding !== policy.preserveWorldBinding ||
-        tightenedConnectionAuthority !== policy.preserveConnectionAuthority
+        tightenedConnectionAuthority !== policy.preserveConnectionAuthority ||
+        upgradedExplicitModelRecovery
       ) {
-        this.#interruptGeneration += 1;
-        this.#invalidateConnectionAuthority(tightenedWorldBinding, tightenedConnectionAuthority);
+        if (
+          tightenedWorldBinding !== policy.preserveWorldBinding ||
+          tightenedConnectionAuthority !== policy.preserveConnectionAuthority
+        ) {
+          this.#interruptGeneration += 1;
+        }
+        const effectiveExplicitModelRecovery =
+          tightenedConnectionAuthority && (policy.explicitModelRecovery || explicitModelRecovery);
+        this.#invalidateConnectionAuthority(
+          tightenedWorldBinding,
+          tightenedConnectionAuthority,
+          effectiveExplicitModelRecovery,
+          validatedAcceptedModelRecovery,
+        );
         this.#rebasePreservedConnectionAuthority(tightenedConnectionAuthority);
         if (policy.finalized) {
           const followUpPolicy: AuthorityInvalidationPolicy = {
             publicReason,
             preserveWorldBinding: tightenedWorldBinding,
             preserveConnectionAuthority: tightenedConnectionAuthority,
+            explicitModelRecovery: effectiveExplicitModelRecovery,
             finalized: false,
           };
           const followUp = existing.operation.then(async () => {
@@ -1284,6 +1707,7 @@ export class DesktopChildServer {
             this.#invalidateConnectionAuthority(
               followUpPolicy.preserveWorldBinding,
               followUpPolicy.preserveConnectionAuthority,
+              followUpPolicy.explicitModelRecovery,
             );
             this.#rebasePreservedConnectionAuthority(followUpPolicy.preserveConnectionAuthority);
             await this.#publishConnectionInvalidated(followUpPolicy.publicReason);
@@ -1291,9 +1715,12 @@ export class DesktopChildServer {
           });
           return this.#trackAuthorityInvalidationOperation(followUpPolicy, followUp);
         }
-        policy.publicReason = publicReason;
+        if (policy.publicReason !== "model_unavailable" && policy.publicReason !== "account_lost") {
+          policy.publicReason = publicReason;
+        }
         policy.preserveWorldBinding = tightenedWorldBinding;
         policy.preserveConnectionAuthority = tightenedConnectionAuthority;
+        policy.explicitModelRecovery = effectiveExplicitModelRecovery;
       }
       return existing.operation;
     }
@@ -1301,15 +1728,20 @@ export class DesktopChildServer {
       publicReason,
       preserveWorldBinding,
       preserveConnectionAuthority,
+      explicitModelRecovery: preserveConnectionAuthority && explicitModelRecovery,
       finalized: false,
     };
+    const validatedAcceptedModelRecovery = policy.explicitModelRecovery
+      ? this.#validAcceptedConnectionForRecovery(this.#interruptGeneration)
+      : undefined;
     const runtime = this.#runtime;
     const replacement = this.#replacementOperation;
     if (
       this.#authorityContained &&
       !runtime &&
       !replacement &&
-      !this.#acceptedConnectionAuthority
+      !this.#acceptedConnectionAuthority &&
+      !this.#activeRuntimeConnection
     ) {
       this.#needsFreshRuntime = true;
       this.#stopModelValidation();
@@ -1317,6 +1749,8 @@ export class DesktopChildServer {
       this.#invalidateConnectionAuthority(
         policy.preserveWorldBinding,
         policy.preserveConnectionAuthority,
+        policy.explicitModelRecovery,
+        validatedAcceptedModelRecovery,
       );
       this.#rebasePreservedConnectionAuthority(policy.preserveConnectionAuthority);
       return Promise.resolve();
@@ -1327,6 +1761,8 @@ export class DesktopChildServer {
     this.#invalidateConnectionAuthority(
       policy.preserveWorldBinding,
       policy.preserveConnectionAuthority,
+      policy.explicitModelRecovery,
+      validatedAcceptedModelRecovery,
     );
     this.#rebasePreservedConnectionAuthority(policy.preserveConnectionAuthority);
     if (replacement && replacement.retirementReason === undefined) {
@@ -1365,6 +1801,7 @@ export class DesktopChildServer {
       this.#invalidateConnectionAuthority(
         policy.preserveWorldBinding,
         policy.preserveConnectionAuthority,
+        policy.explicitModelRecovery,
       );
       this.#rebasePreservedConnectionAuthority(policy.preserveConnectionAuthority);
       await this.#publishConnectionInvalidated(policy.publicReason, safeSnapshot);
@@ -1396,10 +1833,20 @@ export class DesktopChildServer {
   }
 
   #invalidateDesktopAuthority(
-    reason: Exclude<TaskStopReason, "owner_changed">,
+    reason: Exclude<TaskStopReason, "owner_changed" | "model_changed">,
     publicReason: ConnectionInvalidationReason = connectionInvalidationReason(reason),
+    preserveWorldBinding = false,
+    preserveConnectionAuthority = false,
+    explicitModelRecovery = false,
   ): Promise<void> {
-    return this.#beginAuthorityInvalidation(reason, publicReason);
+    return this.#beginAuthorityInvalidation(
+      reason,
+      publicReason,
+      true,
+      preserveWorldBinding,
+      preserveConnectionAuthority,
+      explicitModelRecovery,
+    );
   }
 
   #readContainedSnapshot(runtime: DesktopChildRuntime): RuntimeSnapshot {
@@ -1412,6 +1859,7 @@ export class DesktopChildServer {
       snapshot.minecraft.sessionId !== null ||
       (snapshot.codex.state !== "stopped" && snapshot.codex.state !== "failed") ||
       snapshot.codex.model !== null ||
+      snapshot.actions !== null ||
       snapshot.task !== null
     ) {
       throw new Error("Runtime invalidation cleanup did not reach a safe state");
@@ -1497,7 +1945,13 @@ export class DesktopChildServer {
       return;
     }
     if (!valid) {
-      await this.#invalidateDesktopAuthority("model_unavailable");
+      await this.#invalidateDesktopAuthority(
+        "model_unavailable",
+        "model_unavailable",
+        true,
+        true,
+        true,
+      );
       return;
     }
     scheduleNext();
@@ -1632,6 +2086,7 @@ export class DesktopChildServer {
   #acceptConnectionProof(
     proof: ConfirmedConnectionProof,
     generation: number,
+    lanSessionFingerprint?: string,
   ): AcceptedConnectionAuthority {
     const now = this.#now();
     if (!Number.isSafeInteger(now) || now < 0) throw new ConnectionOperationError("invalid clock");
@@ -1652,7 +2107,11 @@ export class DesktopChildServer {
     }
     this.#usedProofNonces.set(proof.nonce, proof.expiresAt);
     return Object.freeze({
-      connection: Object.freeze({ host: "127.0.0.1", port: proof.port }),
+      connection: Object.freeze({
+        host: "127.0.0.1",
+        port: proof.port,
+        ...(lanSessionFingerprint === undefined ? {} : { lanSessionFingerprint }),
+      }),
       nonce: proof.nonce,
       issuedAt: proof.issuedAt,
       expiresAt: proof.expiresAt,
@@ -1664,18 +2123,28 @@ export class DesktopChildServer {
     const authority = this.#acceptedConnectionAuthority;
     this.#acceptedConnectionAuthority = undefined;
     const now = this.#now();
-    if (
-      !authority ||
-      !Number.isSafeInteger(now) ||
-      now < authority.issuedAt ||
-      now >= authority.expiresAt ||
-      authority.generation !== generation ||
-      generation !== this.#interruptGeneration ||
-      this.#shutdownRequested
-    ) {
+    if (generation !== this.#interruptGeneration || this.#shutdownRequested) {
       throw new ConnectionOperationError("Minecraft connection is not confirmed");
     }
-    return authority.connection;
+    if (authority) {
+      if (
+        !Number.isSafeInteger(now) ||
+        now < authority.issuedAt ||
+        now >= authority.expiresAt ||
+        authority.generation !== generation
+      ) {
+        throw new ConnectionOperationError("Minecraft connection is not confirmed");
+      }
+      this.#activeRuntimeConnection = authority.connection;
+      return authority.connection;
+    }
+    const recovery = this.#recoveryConnectionAuthority;
+    this.#recoveryConnectionAuthority = undefined;
+    if (!recovery) {
+      throw new ConnectionOperationError("Minecraft connection is not confirmed");
+    }
+    this.#activeRuntimeConnection = recovery.connection;
+    return recovery.connection;
   }
 
   #assertConnectionGeneration(generation: number): void {
@@ -1684,11 +2153,49 @@ export class DesktopChildServer {
     }
   }
 
+  #validAcceptedConnectionForRecovery(generation: number): ConfirmedRuntimeConnection | undefined {
+    const authority = this.#acceptedConnectionAuthority;
+    const now = this.#now();
+    if (
+      !authority ||
+      !Number.isSafeInteger(now) ||
+      now < authority.issuedAt ||
+      now >= authority.expiresAt ||
+      authority.generation !== generation
+    ) {
+      return undefined;
+    }
+    return authority.connection;
+  }
+
   #invalidateConnectionAuthority(
     preserveWorldBinding = false,
     preserveConnectionAuthority = false,
+    explicitModelRecovery = false,
+    validatedAcceptedModelRecovery?: ConfirmedRuntimeConnection,
   ): void {
-    if (!preserveConnectionAuthority) this.#acceptedConnectionAuthority = undefined;
+    this.#activeSaveIdentity = undefined;
+    if (preserveConnectionAuthority) {
+      const existing = this.#recoveryConnectionAuthority;
+      const connection =
+        existing?.connection ??
+        this.#activeRuntimeConnection ??
+        (explicitModelRecovery ? validatedAcceptedModelRecovery : undefined);
+      if (connection) {
+        this.#recoveryConnectionAuthority = Object.freeze({
+          connection,
+          explicitModelRecovery: existing?.explicitModelRecovery === true || explicitModelRecovery,
+        });
+      }
+      if (explicitModelRecovery) {
+        this.#acceptedConnectionAuthority = undefined;
+        this.#activeRuntimeConnection = undefined;
+      }
+    } else {
+      this.#acceptedConnectionAuthority = undefined;
+      this.#activeRuntimeConnection = undefined;
+      this.#recoveryConnectionAuthority = undefined;
+    }
     if (!preserveWorldBinding) {
       this.#currentConfirmedConnectionProof = undefined;
       this.#activeWorldBinding = undefined;
@@ -1785,6 +2292,16 @@ export class DesktopChildServer {
     return this.#runtime;
   }
 
+  #runtimeCurrent(runtime: DesktopChildRuntime | undefined, generation: number): boolean {
+    return (
+      runtime !== undefined &&
+      runtime === this.#runtime &&
+      generation === this.#interruptGeneration &&
+      !this.#needsFreshRuntime &&
+      this.#stopping === undefined
+    );
+  }
+
   #requireProfiles(): DesktopChildProfileStore {
     if (!this.#profiles) throw new Error("Profile store is unavailable");
     return this.#profiles;
@@ -1867,7 +2384,8 @@ export class DesktopChildServer {
 
   async #worldSafetyConfiguration(): Promise<RuntimeSafetyConfiguration> {
     try {
-      const profile = (await this.#requireWorldProfiles().read()).value;
+      const envelope = await this.#requireWorldProfiles().read();
+      const profile = envelope.value;
       const binding = this.#activeWorldBinding;
       const current = this.#currentConfirmedConnectionProof;
       if (!profile || !binding || !current || !sameConfirmedProof(current, binding.proof)) {
@@ -1880,13 +2398,70 @@ export class DesktopChildServer {
       if (profile.instanceFingerprint !== fingerprint) {
         return { compatibilityVerified: false };
       }
+      const worlds = this.#requireWorldProfiles();
+      const generation = this.#interruptGeneration;
+      let installed: DocumentEnvelope<WorldProfile> | undefined;
       return {
         requestedPreset: profile.safetyPreset,
         compatibilityVerified: binding.javaSession.version === "1.21.5",
+        ...(binding.javaSession.version === "1.21.5" ? { resourceWorldId: profile.id } : {}),
+        ...(worlds.activateSaveIdentity
+          ? {
+              activateSaveIdentity: async (authority: SaveIdentityAuthority) => {
+                const isCurrent = () => {
+                  try {
+                    this.#assertConnectionGeneration(generation);
+                    return (
+                      this.#activeWorldBinding === binding &&
+                      this.#currentConfirmedConnectionProof === current &&
+                      authority.isSessionCurrent()
+                    );
+                  } catch {
+                    return false;
+                  }
+                };
+                const assertFresh = () => {
+                  if (!isCurrent()) throw new Error("SAVE_IDENTITY_STALE");
+                  authority.assertFresh();
+                };
+                assertFresh();
+                if (!worlds.activateSaveIdentity) throw new Error("SAVE_IDENTITY_UNAVAILABLE");
+                // A respawn must prove the same save and actor under this exact LAN binding.
+                if (installed && deriveSaveProfileId(authority.identity) !== installed.value.id)
+                  throw new Error("SAVE_IDENTITY_STALE");
+                this.#activeSaveIdentity = undefined;
+                const activated = await worlds.activateSaveIdentity(
+                  installed?.revision ?? envelope.revision,
+                  installed?.value.id ?? profile.id,
+                  authority.identity,
+                  assertFresh,
+                );
+                assertFresh();
+                installed = activated;
+                this.#activeSaveIdentity = { profileId: activated.value.id, isCurrent };
+                return activated.value.id;
+              },
+            }
+          : {}),
       };
     } catch {
       return { compatibilityVerified: false };
     }
+  }
+
+  // Retain the user-facing summary and revision without exposing internal owner keys or provenance.
+  #memoryView(source: ScopedMemoryExport): ScopedMemoryExport {
+    return {
+      ...source,
+      records: source.records.map(({ preference: _private, ...record }) => record),
+    };
+  }
+  #memoryMutationView(source: ScopedMemoryMutation): ScopedMemoryMutation {
+    const { preference: _private, ...record } = source.record ?? {};
+    return {
+      envelope: this.#memoryView(source.envelope),
+      ...(source.record ? { record: record as NonNullable<ScopedMemoryMutation["record"]> } : {}),
+    };
   }
 
   #requireMemories(): DesktopChildMemoryStore {
@@ -1914,9 +2489,32 @@ export class DesktopChildServer {
   }
 
   async #authoritativeWorldId(): Promise<string> {
+    const active = this.#activeSaveIdentity;
+    if (!active?.isCurrent()) throw new Error("Authoritative world profile is unavailable");
     const world = (await this.#requireWorldProfiles().read()).value;
-    if (!world) throw new Error("Authoritative world profile is unavailable");
+    if (
+      !world ||
+      world.id !== active.profileId ||
+      this.#activeSaveIdentity !== active ||
+      !active.isCurrent()
+    )
+      throw new Error("Authoritative world profile is unavailable");
     return world.id;
+  }
+  #currentWorldMemoryGuard(): () => void {
+    const active = this.#activeSaveIdentity;
+    const generation = this.#interruptGeneration;
+    const assertCurrent = () => {
+      if (
+        !active ||
+        generation !== this.#interruptGeneration ||
+        this.#activeSaveIdentity !== active ||
+        !active.isCurrent()
+      )
+        throw new Error("SAVE_IDENTITY_STALE");
+    };
+    assertCurrent();
+    return assertCurrent;
   }
 
   #activeMemoryMigration(): RetainedMemoryMigration | undefined {
@@ -1981,17 +2579,50 @@ export class DesktopChildServer {
   }
 }
 
+function actionRecoveryDesktopError(error: unknown): DesktopErrorCode | undefined {
+  if (!(error instanceof ActionCapabilityError)) return undefined;
+  switch (error.code) {
+    case "port_conflict":
+    case "server_start_failed":
+      return "MCP_PORT_UNAVAILABLE";
+    case "missing_tools":
+    case "extra_tools":
+    case "duplicate_tools":
+    case "invalid_tool_name":
+      return "MCP_TOOL_CATALOG_INVALID";
+    case "invalid_url":
+    case "invalid_timeout":
+    case "connection_failed":
+    case "timeout":
+    case "aborted":
+    case "server_closed":
+    case "startup_stopped":
+      return "MCP_READINESS_TIMEOUT";
+  }
+}
+
+function minecraftBridgeDesktopError(error: unknown): DesktopErrorCode | undefined {
+  return error instanceof MineflayerBridgeError ? error.code : undefined;
+}
+
+function isActionRecoveryRuntimeError(errorCode: string): boolean {
+  return (
+    errorCode === "MCP_PORT_UNAVAILABLE" ||
+    errorCode === "MCP_TOOL_CATALOG_INVALID" ||
+    errorCode === "MCP_READINESS_TIMEOUT"
+  );
+}
+
 function isConnectionInvalidatingRuntimeEvent(event: RuntimeEvent): boolean {
   return (
-    (event.kind === "minecraft" &&
-      (event.state.state === "disconnected" || event.state.state === "reconnecting")) ||
+    (event.kind === "minecraft" && event.state.state === "disconnected") ||
     (event.kind === "lifecycle" && (event.state === "failed" || event.state === "stopped")) ||
     event.kind === "error"
   );
 }
 
 function connectionInvalidationReason(
-  reason: Exclude<TaskStopReason, "owner_changed">,
+  reason: Exclude<TaskStopReason, "owner_changed" | "model_changed">,
 ): ConnectionInvalidationReason {
   switch (reason) {
     case "owner_stop":
@@ -2089,12 +2720,16 @@ function errorCodeFor(kind: DesktopRequest["command"]["kind"]): DesktopErrorCode
     case "emergency_stop":
       return "EMERGENCY_STOP_FAILED";
     case "get_status":
+    case "preview_legacy_maintenance":
+    case "commit_legacy_maintenance":
+    case "cancel_legacy_maintenance":
       return "INTERNAL_ERROR";
     case "get_account":
     case "start_chatgpt_login":
     case "cancel_chatgpt_login":
       return "ACCOUNT_OPERATION_FAILED";
     case "list_models":
+    case "migrate_model_preference":
     case "select_model":
       return "MODEL_OPERATION_FAILED";
     case "set_confirmed_connection":
@@ -2108,6 +2743,14 @@ function errorCodeFor(kind: DesktopRequest["command"]["kind"]): DesktopErrorCode
     case "set_behavior_mode":
       return "PROFILE_OPERATION_FAILED";
     case "set_memory_scope":
+      return "INTERNAL_ERROR";
+    case "submit_owner_message":
+    case "request_companion_recovery":
+      return "INTERNAL_ERROR";
+    case "read_task_limit_preferences":
+    case "save_task_limit_preferences":
+    case "adjust_task_limits":
+    case "read_companion_transcript":
       return "INTERNAL_ERROR";
     case "read_memories":
     case "search_memories":
@@ -2131,6 +2774,8 @@ const idleRuntimeSnapshot: RuntimeSnapshot = {
   lifecycle: "idle",
   minecraft: { state: "disconnected", sessionId: null },
   codex: { state: "stopped", model: null },
+  actions: null,
   task: null,
+  actionQueue: { goal: null, items: [] },
   lastError: null,
 };

@@ -17,7 +17,9 @@ const idleSnapshot: RuntimeSnapshot = {
   lifecycle: "idle",
   minecraft: { state: "disconnected", sessionId: null },
   codex: { state: "stopped", model: null },
+  actions: null,
   task: null,
+  actionQueue: { goal: null, items: [] },
   lastError: null,
 };
 
@@ -136,6 +138,39 @@ afterEach(() => {
 });
 
 describe("ApplicationLifecycle", () => {
+  it("queues exactly one relaunch only after the running child confirms shutdown", async () => {
+    const stopped = deferred();
+    const app = { quit: vi.fn(), relaunch: vi.fn() };
+    const supervisor = { shutdown: () => stopped.promise, forceTerminate: vi.fn() };
+    const lifecycle = new ApplicationLifecycle({ app, supervisor, cleanup: vi.fn() });
+    const restart = lifecycle.restart();
+    expect(lifecycle.restart()).toBe(restart);
+    expect(app.relaunch).not.toHaveBeenCalled();
+    stopped.resolve();
+    await restart;
+    expect(app.relaunch).toHaveBeenCalledTimes(1);
+    expect(app.relaunch.mock.invocationCallOrder[0]).toBeLessThan(
+      app.quit.mock.invocationCallOrder[0]!,
+    );
+    expect(supervisor.forceTerminate).not.toHaveBeenCalled();
+  });
+
+  it("does not relaunch if shutdown cannot contain the child", async () => {
+    const fail = async () => {
+      throw new Error("shutdown failed");
+    };
+    const app = { quit: vi.fn(), relaunch: vi.fn() };
+    const lifecycle = new ApplicationLifecycle({
+      app,
+      supervisor: { shutdown: fail, forceTerminate: fail },
+      cleanup: vi.fn(),
+    });
+    await expect(lifecycle.restart()).rejects.toThrow("shutdown failed");
+    expect(app.relaunch).not.toHaveBeenCalled();
+    expect(app.quit).not.toHaveBeenCalled();
+    expect(lifecycle.isQuitting).toBe(false);
+  });
+
   it("does not clean up or call app.quit until safe shutdown confirms child exit", async () => {
     const shutdown = deferred();
     const { app, cleanup, lifecycle, order, supervisor } = createHarness(() => shutdown.promise);

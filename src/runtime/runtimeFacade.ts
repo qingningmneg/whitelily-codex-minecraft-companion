@@ -1,15 +1,38 @@
 import { randomUUID } from "node:crypto";
+import {
+  taskLimitAdjustmentSchema,
+  type TaskLimitAdjustment,
+} from "../safety/taskLimitPreferences.js";
+import { appendFile, mkdir } from "node:fs/promises";
+import { join } from "node:path";
+import type { ResolvedModelSelection } from "../codex/modelCatalog.js";
+import { isModelId } from "../codex/modelId.js";
 import type { ActiveTask, TaskDisclosure } from "../companion/taskController.js";
+import type { CompanionTranscriptEntry } from "../companion/transcript.js";
 import { redactPublicText } from "../memory/redaction.js";
+import { resourceGoalSchema } from "../resources/resourceTypes.js";
 import type { MinecraftEvent } from "../minecraft/minecraftPort.js";
+import { summarizeBackpack, type Backpack } from "./backpack.js";
+import { MineflayerBridgeError } from "../minecraft/mineflayerConnection.js";
 import type { TaskBudgetSnapshot, TaskLimits, TaskStopReason } from "../safety/taskBudget.js";
 import type { CompanionProfile } from "../profile/profileSchema.js";
 import type { MemoryContextScope } from "../memory/scopedMemoryStore.js";
+import {
+  unavailableLegacyMaintenanceReview,
+  type LegacyMaintenanceReviewPort,
+  type LegacyMaintenancePreviewInput,
+  type LegacyMaintenanceCommitInput,
+  type LegacyMaintenanceCancelInput,
+} from "../resources/legacyMaintenanceReviewTypes.js";
 import type {
   PublicTaskSnapshot,
+  CompanionRecoveryState,
+  ActionCapabilitySnapshot,
   RuntimeEvent,
   RuntimeEventPayload,
   RuntimeAuthorityLoss,
+  RuntimeActionQueueProjection,
+  RuntimeActionQueueStatus,
   RuntimeSnapshot,
 } from "./runtimeEvents.js";
 
@@ -29,14 +52,21 @@ export interface RuntimeTaskProjection {
 interface RuntimeTaskAccess extends Omit<RuntimeTaskProjection, "status" | "subscribe"> {
   status?(): "running" | "waiting_confirmation";
   failClosed?(): void;
+  adjustLimits?(privateId: string, limits: Partial<TaskLimits>): TaskLimits;
   subscribe?(listener: () => void): () => void;
 }
 
 export interface RuntimeFacadeDependencies {
   lifecycle: RuntimeLifecycle;
+  legacyMaintenanceReview?: LegacyMaintenanceReviewPort;
+  switchModel?: (
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ) => Promise<void>;
   task?: RuntimeTaskAccess;
   minecraft?: {
     subscribe(listener: (event: MinecraftEvent) => void): () => void;
+    desktopInventory?(): Backpack | undefined;
   };
   codex?: {
     model(): string | null;
@@ -44,11 +74,31 @@ export interface RuntimeFacadeDependencies {
   authority?: {
     subscribe(listener: (event: RuntimeAuthorityLoss) => void): () => void;
   };
+  actions?: {
+    snapshot(): ActionCapabilitySnapshot | null;
+    subscribe(listener: (snapshot: ActionCapabilitySnapshot | null) => void): () => void;
+  };
+  actionQueue?: {
+    snapshot(): unknown;
+    subscribe(listener: () => void): () => void;
+  };
   profile?: {
     apply(profile: CompanionProfile): void;
   };
   memory?: {
     setScope(scope: MemoryContextScope): void;
+  };
+  ownerMessage?: {
+    submit(text: string): boolean;
+    confirm?(command: string): boolean;
+  };
+  recovery?: {
+    state(): CompanionRecoveryState | undefined;
+    issue?(): import("../codex/modelIssue.js").ModelIssue | undefined;
+    request(): boolean;
+  };
+  transcript?: {
+    read(): readonly CompanionTranscriptEntry[];
   };
   createPublicTaskId?: () => string;
   initialRevision?: number;
@@ -79,12 +129,24 @@ const taskStopReasons = new Set<TaskStopReason>([
   "world_changed",
   "owner_changed",
   "model_unavailable",
+  "model_changed",
   "process_exit",
 ]);
 
 const taskKeys = ["id", "lease", "disclosure", "startedAt"] as const;
+const constrainedTaskKeys = [...taskKeys, "constraints"] as const;
+const taskConstraintKeys = [
+  "goalId",
+  "sourceTurn",
+  "walkOnly",
+  "noHarvest",
+  "expiresAt",
+  "remaining",
+] as const;
 const leaseKeys = ["id", "startedAt"] as const;
 const disclosureKeys = ["goal", "expectedActions", "limits", "stopCondition"] as const;
+const optionalDisclosureKeys = ["goalMode", "resourceGoal"] as const;
+const resourceGoalKeys = ["itemName", "count", "origin", "maintenance"] as const;
 const publicTaskIdPattern = /^task_[a-z0-9_-]+$/u;
 const limitKeys = [
   "maxToolCalls",
@@ -113,13 +175,17 @@ export class RuntimeFacade {
   #unsubscribeTask: (() => void) | undefined;
   #unsubscribeMinecraft: (() => void) | undefined;
   #unsubscribeAuthority: (() => void) | undefined;
+  #unsubscribeActions: (() => void) | undefined;
+  #unsubscribeActionQueue: (() => void) | undefined;
   #taskEventsFenced = false;
   #snapshot: RuntimeSnapshot = {
     revision: 0,
     lifecycle: "idle",
     minecraft: { state: "disconnected", sessionId: null },
     codex: { state: "stopped", model: null },
+    actions: null,
     task: null,
+    actionQueue: { goal: null, items: [] },
     lastError: null,
   };
   #startPromise: Promise<void> | undefined;
@@ -138,12 +204,54 @@ export class RuntimeFacade {
     this.#refreshTask(false);
     if (this.#terminal) return;
     try {
+      this.#unsubscribeActions = dependencies.actions?.subscribe((snapshot) => {
+        if (this.#terminal) return;
+        if (this.#snapshot.lifecycle === "idle" && snapshot !== null) return;
+        if (
+          this.#snapshot.lifecycle === "starting" &&
+          this.#snapshot.actions?.state === "failed" &&
+          snapshot === null
+        ) {
+          return;
+        }
+        try {
+          this.#setActions(snapshot, true);
+        } catch {
+          this.#failOperationalState(
+            "ACTION_STATE_UNKNOWN",
+            "Minecraft action state is unavailable",
+            true,
+          );
+        }
+      });
+    } catch {
+      this.#failOperationalState(
+        "ACTION_STATE_UNKNOWN",
+        "Minecraft action state is unavailable",
+        false,
+      );
+    }
+    if (this.#terminal) return;
+    try {
       this.#unsubscribeTask = dependencies.task?.subscribe?.(() => {
         if (this.#taskEventsFenced) return;
         this.#refreshTask(true);
       });
     } catch {
       this.#failTaskState(false);
+    }
+    if (this.#terminal) return;
+    try {
+      this.#unsubscribeActionQueue = dependencies.actionQueue?.subscribe(() => {
+        if (this.#terminal) return;
+        this.#refreshActionQueue(true);
+      });
+    } catch {
+      this.#failOperationalState(
+        "ACTION_QUEUE_STATE_UNKNOWN",
+        "AI action queue state is unavailable",
+        false,
+      );
     }
     if (this.#terminal) return;
     try {
@@ -232,6 +340,7 @@ export class RuntimeFacade {
       this.#setLifecycle("stopping");
       this.#setMinecraft("disconnected");
       this.#setCodex("stopped", null);
+      this.#setActions(null, true);
     } catch (error) {
       beginOperation({ run: false, error });
       return operation;
@@ -250,6 +359,22 @@ export class RuntimeFacade {
     return () => this.#authorityLossListeners.delete(listener);
   }
 
+  previewLegacyMaintenance(input: LegacyMaintenancePreviewInput) {
+    return (
+      this.#dependencies.legacyMaintenanceReview ?? unavailableLegacyMaintenanceReview
+    ).preview(input);
+  }
+  commitLegacyMaintenance(input: LegacyMaintenanceCommitInput) {
+    return (
+      this.#dependencies.legacyMaintenanceReview ?? unavailableLegacyMaintenanceReview
+    ).commit(input);
+  }
+  cancelLegacyMaintenance(input: LegacyMaintenanceCancelInput): Promise<void> {
+    return (
+      this.#dependencies.legacyMaintenanceReview ?? unavailableLegacyMaintenanceReview
+    ).cancel(input);
+  }
+
   snapshot(): RuntimeSnapshot {
     if (
       !this.#taskEventsFenced &&
@@ -258,7 +383,35 @@ export class RuntimeFacade {
     ) {
       this.#refreshTask(false);
     }
+    this.#refreshActionQueue(false);
     return cloneRuntimeSnapshot(this.#snapshot);
+  }
+
+  adjustTaskLimits(input: TaskLimitAdjustment): TaskLimits {
+    const { taskId, limits } = taskLimitAdjustmentSchema.parse(input);
+    const task = this.#dependencies.task;
+    if (
+      this.#terminal ||
+      this.#taskEventsFenced ||
+      this.#snapshot.lifecycle !== "running" ||
+      this.#awaitingMinecraft() ||
+      !task?.adjustLimits ||
+      this.#publicTaskId !== taskId
+    )
+      throw new Error("Task unavailable");
+    // Only a matching, still-live projected task can resolve to its private lease.
+    // Do not await anything between resolving the identity and committing the edit.
+    const active = this.#inspectTask();
+    if (
+      active.kind !== "active" ||
+      active.identity !== this.#privateTaskIdentity ||
+      this.#readTaskStatus() !== "running"
+    )
+      throw new Error("Task changed");
+    const next = task.adjustLimits(active.leaseId, limits);
+    if (this.#snapshot.task && !limitsEqual(this.#snapshot.task.effectiveLimits, next))
+      this.#refreshTask(true);
+    return cloneLimits(next);
   }
 
   stopTask(): Promise<void> {
@@ -287,6 +440,27 @@ export class RuntimeFacade {
     });
   }
 
+  switchModel(
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ): Promise<void> {
+    return Promise.resolve().then(async () => {
+      if (this.#terminal || this.#snapshot.lifecycle !== "running") {
+        throw new Error("Runtime is not running");
+      }
+      if (this.#snapshot.actions?.state !== "ready") {
+        throw new Error("Minecraft actions are unavailable");
+      }
+      const switchModel = this.#dependencies.switchModel;
+      if (!switchModel) throw new Error("Runtime model switching is unavailable");
+      await switchModel(selection, commitPreference);
+      if (this.#terminal || this.#snapshot.lifecycle !== "running") {
+        throw new Error("Runtime model switch was interrupted");
+      }
+      this.#setCodex("ready", selection.modelId);
+    });
+  }
+
   applyProfile(profile: CompanionProfile): void {
     if (this.#terminal) throw new Error("Runtime is terminal; create a new runtime instance");
     this.#dependencies.profile?.apply(profile);
@@ -297,17 +471,83 @@ export class RuntimeFacade {
     this.#dependencies.memory?.setScope(scope);
   }
 
+  // A live child process can outlast its authenticated Minecraft session.
+  // Keep user input outside the gap between an outage and verified admission.
+  #awaitingMinecraft(): boolean {
+    const state = this.#snapshot.minecraft.state;
+    return !!this.#dependencies.minecraft && (state === "reconnecting" || state === "disconnected");
+  }
+
+  /** Owner text typed in the desktop app; it joins the same owner-message path as game chat. */
+  submitOwnerMessage(text: string, expectedTaskId?: string): boolean {
+    if (this.#terminal || this.#snapshot.lifecycle !== "running") return false;
+    if (this.#awaitingMinecraft()) return false;
+    // Confirmation numbers can be reused after restart. The displayed task must still own it.
+    if (/^!(?:allow|deny)\b/iu.test(text.trimStart())) {
+      if (!/^!(?:allow|deny)[ \t]+\d+$/iu.test(text) || !expectedTaskId) return false;
+      this.#refreshTask(false);
+      const task = this.#snapshot.task;
+      if (task?.id !== expectedTaskId || task.status !== "waiting_confirmation") return false;
+      return this.#dependencies.ownerMessage?.confirm?.(text) ?? false;
+    }
+    return this.#dependencies.ownerMessage?.submit(text) ?? false;
+  }
+
+  desktopModelIssue(): import("../codex/modelIssue.js").ModelIssue | undefined {
+    if (this.#terminal || this.#snapshot.lifecycle !== "running" || this.#awaitingMinecraft())
+      return undefined;
+    return this.#dependencies.recovery?.issue?.();
+  }
+
+  desktopRecoveryState(): CompanionRecoveryState | undefined {
+    if (this.#terminal || this.#snapshot.lifecycle !== "running") return undefined;
+    if (this.#awaitingMinecraft()) return undefined;
+    return this.#dependencies.recovery?.state();
+  }
+
+  requestDesktopRecovery(): boolean {
+    const state = this.desktopRecoveryState();
+    if (state !== "required" && state !== "failed") return false;
+    return this.#dependencies.recovery?.request() ?? false;
+  }
+
+  /** Recent owner/companion lines for the desktop transcript view. */
+  readTranscript(): readonly CompanionTranscriptEntry[] {
+    return this.#dependencies.transcript?.read() ?? [];
+  }
+
+  readBackpack(): Backpack | undefined {
+    if (
+      this.#terminal ||
+      this.#snapshot.lifecycle !== "running" ||
+      this.#snapshot.minecraft.state !== "connected"
+    )
+      return undefined;
+    try {
+      return summarizeBackpack(this.#dependencies.minecraft?.desktopInventory?.());
+    } catch {
+      // A window transition or lost session must not take down the chat poll.
+      return undefined;
+    }
+  }
+
   async #startInternal(): Promise<void> {
     if (this.#terminal || this.#snapshot.lifecycle !== "starting") return;
     try {
       await this.#dependencies.lifecycle.start();
+      if (this.#terminal || this.#snapshot.lifecycle !== "starting") return;
+      if (this.#snapshot.actions === null) {
+        const actions = this.#dependencies.actions?.snapshot() ?? null;
+        if (actions !== null) this.#setActions(actions, true);
+      }
       if (this.#terminal || this.#snapshot.lifecycle !== "starting") return;
       const model = this.#readCodexModel();
       if (this.#terminal || this.#snapshot.lifecycle !== "starting") return;
       this.#setCodex("ready", model);
       if (this.#terminal || this.#snapshot.lifecycle !== "starting") return;
       this.#setLifecycle("running");
-    } catch {
+    } catch (error) {
+      await recordStartFailureDiagnostic(error);
       if (this.#terminal) throw new Error("Runtime startup was stopped");
       this.#terminal = true;
       try {
@@ -318,11 +558,21 @@ export class RuntimeFacade {
       this.#taskEventsFenced = true;
       this.#clearTask(false);
       await this.#dependencies.lifecycle.stop().catch(() => undefined);
+      const actionErrorCode = boundedActionRuntimeErrorCode(error);
+      const bridgeError = error instanceof MineflayerBridgeError ? error : undefined;
+      if (actionErrorCode !== undefined) {
+        this.#recordError(actionErrorCode, "Minecraft action capability is unavailable");
+      } else if (bridgeError !== undefined) {
+        this.#recordError(bridgeError.code, bridgeError.message);
+      }
       this.#setMinecraft("disconnected");
       this.#setCodex("failed", null);
-      this.#recordError("RUNTIME_START_FAILED", "Runtime failed to start");
+      if (actionErrorCode === undefined && bridgeError === undefined) {
+        this.#recordError("RUNTIME_START_FAILED", "Runtime failed to start");
+      }
       this.#setLifecycle("failed");
       this.#teardownObservers();
+      if (isBoundedActionCapabilityError(error) || bridgeError !== undefined) throw error;
       throw new Error("Runtime failed to start");
     }
   }
@@ -377,15 +627,15 @@ export class RuntimeFacade {
     this.#publish({ kind: "codex", state: codex });
   }
 
+  #setActions(snapshot: ActionCapabilitySnapshot | null, publish: boolean): void {
+    const actions = cloneActionCapabilitySnapshot(snapshot);
+    this.#snapshot = { ...this.#snapshot, actions };
+    if (publish) this.#publish({ kind: "actions", state: actions });
+  }
+
   #readCodexModel(): string | null {
     const model = this.#dependencies.codex?.model() ?? null;
-    if (
-      model !== null &&
-      (typeof model !== "string" ||
-        model.length === 0 ||
-        model.length > 128 ||
-        !/^[A-Za-z0-9._-]+$/.test(model))
-    ) {
+    if (model !== null && !isModelId(model)) {
       throw new Error("Codex model state is unavailable");
     }
     return model;
@@ -414,11 +664,33 @@ export class RuntimeFacade {
               : "disconnected",
           );
           return;
+        case "bridge_failed": {
+          if (event.kind !== "bridge_failed") {
+            this.#failMinecraftState();
+            return;
+          }
+          const bridgeError = new MineflayerBridgeError(event.code);
+          this.#failOperationalState(bridgeError.code, bridgeError.message, true);
+          return;
+        }
+        case "connection_failed": {
+          if (event.kind !== "connection_failed") {
+            this.#failMinecraftState();
+            return;
+          }
+          this.#failOperationalState(
+            event.code,
+            terminalConnectionFailureMessage(event.code),
+            true,
+          );
+          return;
+        }
         case "chat":
         case "owner_online":
         case "owner_offline":
         case "death":
         case "hostile_nearby":
+        case "hostile_close":
           return;
         case "world_changed":
           try {
@@ -545,7 +817,9 @@ export class RuntimeFacade {
       lifecycle: "failed",
       minecraft: { state: "disconnected", sessionId: null },
       codex: { state: "stopped", model: null },
+      actions: null,
       task: null,
+      actionQueue: { goal: null, items: cloneActionQueue(this.#snapshot.actionQueue).items },
       lastError: error,
     };
     const cleanup = Promise.resolve()
@@ -587,6 +861,35 @@ export class RuntimeFacade {
         task: safeTask === null ? null : clonePublicTask(safeTask),
       });
     }
+    this.#refreshActionQueue(publish);
+  }
+
+  #refreshActionQueue(publish: boolean): void {
+    const source = this.#dependencies.actionQueue;
+    if (!source) return;
+    try {
+      const actionQueue = projectActionQueue(source.snapshot(), this.#snapshot.task?.goal ?? null);
+      if (sameActionQueue(this.#snapshot.actionQueue, actionQueue)) return;
+      this.#setActionQueue(actionQueue, publish);
+    } catch {
+      if (this.#terminal) {
+        this.#snapshot = { ...this.#snapshot, actionQueue: { goal: null, items: [] } };
+        return;
+      }
+      this.#failOperationalState(
+        "ACTION_QUEUE_STATE_UNKNOWN",
+        "AI action queue state is unavailable",
+        publish,
+      );
+    }
+  }
+
+  #setActionQueue(actionQueue: RuntimeActionQueueProjection, publish: boolean): void {
+    const safe = cloneActionQueue(actionQueue);
+    this.#snapshot = { ...this.#snapshot, actionQueue: safe };
+    if (publish) {
+      this.#publish({ kind: "action_queue", actionQueue: cloneActionQueue(safe) });
+    }
   }
 
   #recordError(code: string, message: string, publish = true): void {
@@ -622,9 +925,21 @@ export class RuntimeFacade {
     } catch {
       // Authority observer teardown cannot affect lifecycle cleanup.
     }
+    try {
+      this.#unsubscribeActions?.();
+    } catch {
+      // Action observer teardown cannot affect lifecycle cleanup.
+    }
+    try {
+      this.#unsubscribeActionQueue?.();
+    } catch {
+      // Queue observer teardown cannot affect lifecycle cleanup.
+    }
     this.#unsubscribeTask = undefined;
     this.#unsubscribeMinecraft = undefined;
     this.#unsubscribeAuthority = undefined;
+    this.#unsubscribeActions = undefined;
+    this.#unsubscribeActionQueue = undefined;
     this.#authorityLossListeners.clear();
   }
 
@@ -665,7 +980,9 @@ export class RuntimeFacade {
       lifecycle: "failed",
       minecraft: { state: "disconnected", sessionId: null },
       codex: { state: "stopped", model: null },
+      actions: null,
       task: null,
+      actionQueue: { goal: null, items: cloneActionQueue(this.#snapshot.actionQueue).items },
       lastError: {
         code: "RUNTIME_REVISION_EXHAUSTED",
         message: "Runtime revision is exhausted",
@@ -688,6 +1005,49 @@ export class RuntimeFacade {
       .then(() => this.#dependencies.lifecycle.stop())
       .catch(() => undefined);
     this.#teardownObservers();
+  }
+}
+
+function isBoundedActionCapabilityError(
+  error: unknown,
+): error is Error & { readonly code: string } {
+  if (!(error instanceof Error) || error.name !== "ActionCapabilityError") return false;
+  const code = (error as Error & { readonly code?: unknown }).code;
+  return (
+    typeof code === "string" &&
+    [
+      "invalid_url",
+      "invalid_timeout",
+      "connection_failed",
+      "timeout",
+      "aborted",
+      "missing_tools",
+      "extra_tools",
+      "duplicate_tools",
+      "invalid_tool_name",
+      "port_conflict",
+      "server_start_failed",
+      "server_closed",
+      "startup_stopped",
+    ].includes(code)
+  );
+}
+
+function boundedActionRuntimeErrorCode(
+  error: unknown,
+): "MCP_PORT_UNAVAILABLE" | "MCP_TOOL_CATALOG_INVALID" | "MCP_READINESS_TIMEOUT" | undefined {
+  if (!isBoundedActionCapabilityError(error)) return undefined;
+  switch (error.code) {
+    case "port_conflict":
+    case "server_start_failed":
+      return "MCP_PORT_UNAVAILABLE";
+    case "missing_tools":
+    case "extra_tools":
+    case "duplicate_tools":
+    case "invalid_tool_name":
+      return "MCP_TOOL_CATALOG_INVALID";
+    default:
+      return "MCP_READINESS_TIMEOUT";
   }
 }
 
@@ -716,6 +1076,17 @@ function validateMinecraftEvent(value: unknown): MinecraftEvent["kind"] | null {
       if (!isExactRecord(value, hasReason ? ["kind", "reason"] : ["kind"])) return null;
       return !hasReason || isBoundedMinecraftString(value.reason, 256, true) ? kind : null;
     }
+    case "bridge_failed":
+      return isExactRecord(value, ["kind", "code"]) &&
+        (value.code === "MINECRAFT_BRIDGE_REQUIRED" || value.code === "MINECRAFT_BRIDGE_REJECTED")
+        ? kind
+        : null;
+    case "connection_failed":
+      return isExactRecord(value, ["kind", "code"]) &&
+        (value.code === "MINECRAFT_RECONNECT_EXHAUSTED" ||
+          value.code === "MINECRAFT_TRANSPORT_FENCE_FAILED")
+        ? kind
+        : null;
     case "world_changed":
     case "death":
       return isExactRecord(value, ["kind"]) ? kind : null;
@@ -732,6 +1103,7 @@ function validateMinecraftEvent(value: unknown): MinecraftEvent["kind"] | null {
         ? kind
         : null;
     case "hostile_nearby":
+    case "hostile_close":
       return isExactRecord(value, ["kind", "entityId", "entityKind", "position"]) &&
         typeof value.entityId === "number" &&
         Number.isSafeInteger(value.entityId) &&
@@ -742,6 +1114,14 @@ function validateMinecraftEvent(value: unknown): MinecraftEvent["kind"] | null {
     default:
       return null;
   }
+}
+
+function terminalConnectionFailureMessage(
+  code: "MINECRAFT_RECONNECT_EXHAUSTED" | "MINECRAFT_TRANSPORT_FENCE_FAILED",
+): string {
+  return code === "MINECRAFT_RECONNECT_EXHAUSTED"
+    ? "Minecraft reconnect attempts were exhausted"
+    : "Minecraft transport could not be safely isolated";
 }
 
 function isBoundedMinecraftString(
@@ -770,12 +1150,70 @@ function isExactFiniteVec3(value: unknown): boolean {
   );
 }
 
+function isTaskDisclosureRecord(
+  value: unknown,
+): value is Record<(typeof disclosureKeys)[number], unknown> {
+  if (typeof value !== "object" || value === null) return false;
+  const optionalKeys = optionalDisclosureKeys.filter((key) => Object.hasOwn(value, key));
+  if (!isExactRecord(value, [...disclosureKeys, ...optionalKeys])) return false;
+  if (optionalKeys.includes("goalMode")) {
+    const mode = Object.getOwnPropertyDescriptor(value, "goalMode")?.value;
+    if (mode !== "normal_harvest" && mode !== "clear_plot") return false;
+  }
+  if (optionalKeys.includes("resourceGoal")) {
+    const goal = Object.getOwnPropertyDescriptor(value, "resourceGoal")?.value;
+    if (!isExactRecord(goal, resourceGoalKeys)) return false;
+    // Parse captured data values, never read nested getters or publish private metadata.
+    const data = Object.fromEntries(
+      resourceGoalKeys.map((key) => [key, Object.getOwnPropertyDescriptor(goal, key)?.value]),
+    );
+    if (!resourceGoalSchema.safeParse(data).success) return false;
+  }
+  return true;
+}
+
+// The controller retains the original (private) goal identity across interruptions.
+// Inspect constraints as data only. They are never part of a public task or event.
+function isTaskConstraintRecord(value: unknown, startedAt: number, limits: TaskLimits): boolean {
+  const hasDestination =
+    typeof value === "object" && value !== null && Object.hasOwn(value, "walkDestination");
+  if (
+    !isExactRecord(
+      value,
+      hasDestination ? ([...taskConstraintKeys, "walkDestination"] as const) : taskConstraintKeys,
+    )
+  )
+    return false;
+  if (
+    hasDestination &&
+    !isExactFiniteVec3(Object.getOwnPropertyDescriptor(value, "walkDestination")?.value)
+  )
+    return false;
+  const remaining = parseLimits(value.remaining);
+  return (
+    typeof value.goalId === "string" &&
+    value.goalId.trim().length > 0 &&
+    value.goalId.length <= 4096 &&
+    finiteNonnegativeInteger(value.sourceTurn) &&
+    typeof value.walkOnly === "boolean" &&
+    typeof value.noHarvest === "boolean" &&
+    finiteNonnegative(value.expiresAt) &&
+    value.expiresAt >= startedAt &&
+    value.expiresAt <= startedAt + limits.maxDurationMs &&
+    remaining !== null &&
+    limitKeys.every((key) => remaining[key] <= limits[key])
+  );
+}
+
 function parseActiveTask(value: unknown, budget: TaskBudgetSnapshot): InspectedTaskState {
-  if (!isExactRecord(value, taskKeys)) return { kind: "unknown" };
+  const constrained =
+    typeof value === "object" && value !== null && Object.hasOwn(value, "constraints");
+  if (!isExactRecord(value, constrained ? constrainedTaskKeys : taskKeys))
+    return { kind: "unknown" };
   const lease = value.lease;
   if (!isExactRecord(lease, leaseKeys)) return { kind: "unknown" };
   const disclosure = value.disclosure;
-  if (!isExactRecord(disclosure, disclosureKeys)) return { kind: "unknown" };
+  if (!isTaskDisclosureRecord(disclosure)) return { kind: "unknown" };
 
   const id = value.id;
   const leaseId = lease.id;
@@ -810,7 +1248,8 @@ function parseActiveTask(value: unknown, budget: TaskBudgetSnapshot): InspectedT
     stopCondition.trim().length === 0 ||
     !expectedActions ||
     !limits ||
-    !limitsEqual(limits, budget.limits)
+    !limitsEqual(limits, budget.limits) ||
+    (constrained && !isTaskConstraintRecord(value.constraints, leaseStartedAt, limits))
   ) {
     return { kind: "unknown" };
   }
@@ -1096,11 +1535,23 @@ function cloneRuntimeEvent(event: RuntimeEvent): RuntimeEvent {
           model: event.state.model,
         },
       };
+    case "actions":
+      return {
+        kind: "actions",
+        revision: event.revision,
+        state: cloneActionCapabilitySnapshot(event.state),
+      };
     case "task":
       return {
         kind: "task",
         revision: event.revision,
         task: event.task === null ? null : clonePublicTask(event.task),
+      };
+    case "action_queue":
+      return {
+        kind: "action_queue",
+        revision: event.revision,
+        actionQueue: cloneActionQueue(event.actionQueue),
       };
     case "error":
       return {
@@ -1116,6 +1567,111 @@ function cloneRuntimeEvent(event: RuntimeEvent): RuntimeEvent {
   }
 }
 
+const queueStatuses = new Set<RuntimeActionQueueStatus>([
+  "waiting",
+  "running",
+  "suspended",
+  "waiting_permission",
+  "completed",
+  "failed",
+  "cancelled",
+]);
+
+function projectActionQueue(value: unknown, goal: string | null): RuntimeActionQueueProjection {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("AI action queue state is invalid");
+  }
+  const items = Reflect.get(value, "items");
+  if (!Array.isArray(items) || items.length > 256) {
+    throw new Error("AI action queue state is invalid");
+  }
+  return {
+    goal: goal === null ? null : serializePublicString(goal, 160, []),
+    items: items.map((item) => projectActionQueueItem(item)),
+  };
+}
+
+function projectActionQueueItem(value: unknown): RuntimeActionQueueProjection["items"][number] {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error("AI action queue item is invalid");
+  }
+  const index = Reflect.get(value, "index");
+  const kindValue = Reflect.get(value, "kind");
+  const summaryValue = Reflect.get(value, "summary");
+  const status = Reflect.get(value, "status");
+  const retryCount = Reflect.get(value, "retryCount");
+  const enqueuedAt = Reflect.get(value, "enqueuedAt");
+  const startedAt = Reflect.get(value, "startedAt");
+  const endedAt = Reflect.get(value, "endedAt");
+  const reasonValue = Reflect.get(value, "reason");
+  const kind = typeof kindValue === "string" ? serializePublicString(kindValue, 64, []) : null;
+  const summary =
+    typeof summaryValue === "string" ? serializePublicString(summaryValue, 160, []) : null;
+  const reason =
+    reasonValue === undefined
+      ? undefined
+      : typeof reasonValue === "string"
+        ? serializePublicString(reasonValue, 240, [])
+        : null;
+  if (
+    !Number.isSafeInteger(index) ||
+    (index as number) <= 0 ||
+    kind === null ||
+    summary === null ||
+    typeof status !== "string" ||
+    !queueStatuses.has(status as RuntimeActionQueueStatus) ||
+    !Number.isSafeInteger(retryCount) ||
+    (retryCount as number) < 0 ||
+    !isCanonicalIsoTime(enqueuedAt) ||
+    (startedAt !== undefined && !isCanonicalIsoTime(startedAt)) ||
+    (endedAt !== undefined && !isCanonicalIsoTime(endedAt)) ||
+    reason === null
+  ) {
+    throw new Error("AI action queue item is invalid");
+  }
+  return {
+    index: index as number,
+    kind,
+    summary,
+    status: status as RuntimeActionQueueStatus,
+    retryCount: retryCount as number,
+    enqueuedAt,
+    ...(startedAt === undefined ? {} : { startedAt }),
+    ...(endedAt === undefined ? {} : { endedAt }),
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function isCanonicalIsoTime(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 64) return false;
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
+}
+
+function cloneActionQueue(value: RuntimeActionQueueProjection): RuntimeActionQueueProjection {
+  return {
+    goal: value.goal,
+    items: value.items.map((item) => ({
+      index: item.index,
+      kind: item.kind,
+      summary: item.summary,
+      status: item.status,
+      retryCount: item.retryCount,
+      enqueuedAt: item.enqueuedAt,
+      ...(item.startedAt === undefined ? {} : { startedAt: item.startedAt }),
+      ...(item.endedAt === undefined ? {} : { endedAt: item.endedAt }),
+      ...(item.reason === undefined ? {} : { reason: item.reason }),
+    })),
+  };
+}
+
+function sameActionQueue(
+  left: RuntimeActionQueueProjection,
+  right: RuntimeActionQueueProjection,
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 function cloneRuntimeSnapshot(snapshot: RuntimeSnapshot): RuntimeSnapshot {
   return deepFreeze({
     revision: snapshot.revision,
@@ -1128,7 +1684,9 @@ function cloneRuntimeSnapshot(snapshot: RuntimeSnapshot): RuntimeSnapshot {
       state: snapshot.codex.state,
       model: snapshot.codex.model,
     },
+    actions: cloneActionCapabilitySnapshot(snapshot.actions),
     task: snapshot.task === null ? null : clonePublicTask(snapshot.task),
+    actionQueue: cloneActionQueue(snapshot.actionQueue),
     lastError:
       snapshot.lastError === null
         ? null
@@ -1137,6 +1695,54 @@ function cloneRuntimeSnapshot(snapshot: RuntimeSnapshot): RuntimeSnapshot {
             message: snapshot.lastError.message,
           },
   });
+}
+
+function cloneActionCapabilitySnapshot(
+  snapshot: ActionCapabilitySnapshot | null,
+): ActionCapabilitySnapshot | null {
+  if (snapshot === null) return null;
+  if (snapshot.state === "starting") {
+    if (!validWorkspaceVersion(snapshot.workspaceVersion)) {
+      throw new Error("Action capability state is invalid");
+    }
+    return { state: "starting", workspaceVersion: snapshot.workspaceVersion };
+  }
+  if (
+    (snapshot.state === "ready"
+      ? !validWorkspaceVersion(snapshot.workspaceVersion)
+      : snapshot.workspaceVersion !== null && !validWorkspaceVersion(snapshot.workspaceVersion)) ||
+    !Number.isSafeInteger(snapshot.discoveredToolCount) ||
+    snapshot.discoveredToolCount < 0
+  ) {
+    throw new Error("Action capability state is invalid");
+  }
+  if (snapshot.state === "ready") {
+    if (snapshot.mcpListening !== true) throw new Error("Action capability state is invalid");
+    return {
+      state: "ready",
+      workspaceVersion: snapshot.workspaceVersion,
+      mcpListening: true,
+      discoveredToolCount: snapshot.discoveredToolCount,
+    };
+  }
+  if (
+    snapshot.state !== "failed" ||
+    typeof snapshot.mcpListening !== "boolean" ||
+    !/^[a-z][a-z0-9_]{0,63}$/u.test(snapshot.errorCode)
+  ) {
+    throw new Error("Action capability state is invalid");
+  }
+  return {
+    state: "failed",
+    workspaceVersion: snapshot.workspaceVersion,
+    mcpListening: snapshot.mcpListening,
+    discoveredToolCount: snapshot.discoveredToolCount,
+    errorCode: snapshot.errorCode,
+  };
+}
+
+function validWorkspaceVersion(value: string | null): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u.test(value);
 }
 
 function assertNever(value: never): never {
@@ -1149,4 +1755,30 @@ function deepFreeze<T>(value: T): T {
   }
   for (const nested of Object.values(value)) deepFreeze(nested);
   return Object.freeze(value);
+}
+
+/**
+ * Opt-in start-failure diagnostic. The product deliberately reports bounded error
+ * codes, which by design hides why a start failed; setting
+ * WHITELILY_DIAGNOSTIC_START=1 appends the underlying error name and a truncated
+ * message to `<dataRoot>/logs/runtime-start-failure.jsonl`. It never changes the
+ * public state and never throws.
+ */
+async function recordStartFailureDiagnostic(error: unknown): Promise<void> {
+  if (process.env.WHITELILY_DIAGNOSTIC_START !== "1") return;
+  const root = process.env.WHITELILY_DATA_ROOT;
+  if (root === undefined || root === "") return;
+  const message = error instanceof Error ? error.message : String(error);
+  const line = JSON.stringify({
+    at: new Date().toISOString(),
+    name: error instanceof Error ? error.name : "unknown",
+    message: message.slice(0, 600),
+  });
+  try {
+    const directory = join(root, "logs");
+    await mkdir(directory, { recursive: true });
+    await appendFile(join(directory, "runtime-start-failure.jsonl"), `${line}\n`, "utf8");
+  } catch {
+    // A diagnostic must never turn a contained startup failure into an unhandled one.
+  }
 }

@@ -100,6 +100,28 @@ describe("safe memory export destination", () => {
     expect(await readFile(existing, "utf8")).toBe("old");
   });
 
+  it("requests a lossless file ID from the open handle even for a normal export", async () => {
+    const destination = join(await directory(), "precise.json");
+    const statOptions = vi.fn();
+    await expect(
+      exportSerializedJson({
+        chooseDestination: async () => ({ canceled: false, filePath: destination }),
+        serialized: "{}",
+        openFile: async (...args) => {
+          const handle = await open(...args);
+          const stat = handle.stat.bind(handle);
+          return Object.assign(handle, {
+            stat: (options?: { bigint?: boolean }) => {
+              statOptions(options);
+              return stat(options);
+            },
+          });
+        },
+      }),
+    ).resolves.toEqual({ status: "saved" });
+    expect(statOptions).toHaveBeenCalledWith({ bigint: true });
+  });
+
   it("fails closed when the selected path changes identity during the write", async () => {
     const root = await directory();
     const destination = join(root, "memories.json");
@@ -115,6 +137,7 @@ describe("safe memory export destination", () => {
         },
       }),
     ).rejects.toThrow("changed during export");
+    expect(await readFile(destination, "utf8")).toBe("swapped");
   });
 
   it("rejects a parent whose real path is redirected through a reparse point", async () => {

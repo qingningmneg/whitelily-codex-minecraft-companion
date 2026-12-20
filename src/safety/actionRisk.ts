@@ -26,7 +26,7 @@ function isDangerousItemAction(action: GameAction): boolean {
   const itemName =
     action.kind === "place_block" || action.kind === "dig_block"
       ? action.blockName
-      : action.kind === "equip_item"
+      : action.kind === "equip_item" || action.kind === "transfer_item"
         ? action.itemName
         : undefined;
   return itemName !== undefined && permanentlyDangerousItems.has(canonicalMinecraftName(itemName));
@@ -34,6 +34,8 @@ function isDangerousItemAction(action: GameAction): boolean {
 
 export function classifyActionRisk(action: GameAction, context: SafetyContext): ActionRisk {
   if (
+    action.kind === "till_soil" ||
+    action.kind === "attack_food_fish" ||
     isDangerousItemAction(action) ||
     (action.kind === "attack_hostile" && context.protectedTarget !== undefined)
   ) {

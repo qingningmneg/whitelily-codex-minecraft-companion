@@ -6,6 +6,7 @@ import type {
 } from "../../../../src/codex/modelCatalog";
 import type { Locale } from "../i18n/messageKeys";
 import { translate } from "../i18n/translator";
+import { fixedMode, modelDisplayName, ModelSelect } from "./ModelGuide.js";
 
 interface ModelPickerProps {
   locale: Locale;
@@ -73,36 +74,23 @@ export function ModelPicker({
 
   return (
     <div className="model-picker">
-      <label>
-        <span>{translate(locale, "onboarding.model.label")}</span>
-        <select
-          aria-label={translate(locale, "onboarding.model.label")}
-          value={draft.modelId}
-          onChange={(event) => {
-            const modelId = event.currentTarget.value;
-            if (modelId === "automatic") {
-              applyIntent({ mode: "automatic" }, { modelId: "automatic", reasoningEffort: "" });
-              return;
-            }
-            const model = catalog.models.find((candidate) => candidate.id === modelId);
-            const reasoningEffort = model?.supportedReasoningEfforts[0];
-            if (!model || !reasoningEffort) return;
-            applyIntent(
-              { mode: "explicit", modelId, reasoningEffort },
-              { modelId, reasoningEffort },
-            );
-          }}
-        >
-          <option value="automatic">{translate(locale, "onboarding.model.automatic")}</option>
-          {catalog.models.map((model) => (
-            <option value={model.id} key={model.id}>
-              {model.displayName}
-            </option>
-          ))}
-        </select>
-      </label>
+      <ModelSelect
+        locale={locale}
+        models={catalog.models}
+        value={draft.modelId}
+        onChange={(modelId) => {
+          if (modelId === "automatic") {
+            applyIntent({ mode: "automatic" }, { modelId: "automatic", reasoningEffort: "" });
+            return;
+          }
+          const model = catalog.models.find((candidate) => candidate.id === modelId);
+          const reasoningEffort = model?.supportedReasoningEfforts[0];
+          if (!model || !reasoningEffort) return;
+          applyIntent({ mode: "explicit", modelId, reasoningEffort }, { modelId, reasoningEffort });
+        }}
+      />
 
-      {selectedModel ? (
+      {selectedModel && !fixedMode(selectedModel.id) ? (
         <label>
           <span>{translate(locale, "onboarding.model.effort")}</span>
           <select
@@ -173,6 +161,11 @@ function selectionLabel(
   const displayName =
     catalog.models.find((candidate) => candidate.id === selection.modelId)?.displayName ??
     translate(locale, "onboarding.model.unavailable");
+  if (fixedMode(selection.modelId)) {
+    return translate(locale, "model.selectedMode", {
+      model: modelDisplayName(locale, selection.modelId, displayName),
+    });
+  }
   return translate(locale, "onboarding.model.selectedExplicit", {
     model: displayName,
     effort: selection.reasoningEffort,

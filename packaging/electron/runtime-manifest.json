@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "productVersion": "0.2.0-beta.1",
+  "productVersion": "0.2.0-beta.3",
   "target": {
     "platform": "win32",
     "arch": "x64"
   },
   "versions": {
-    "electron": "43.2.0",
+    "electron": "43.8.1",
     "electronBuilder": "26.15.3",
     "codex": "0.145.0",
     "codexNative": "0.145.0-win32-x64"
@@ -16,7 +16,14 @@
     "codexPackage": "codex/package",
     "codexNativePackage": "codex/native",
     "codexExecutable": "codex/native/vendor/x86_64-pc-windows-msvc/bin/codex.exe",
-    "licenses": "licenses"
+    "licenses": "licenses",
+    "minecraftComponents": "minecraft-components"
+  },
+  "managedWorkspace": {
+    "root": "codex-workspace",
+    "manifest": "codex-workspace/workspace-manifest.json",
+    "payloads": [".codex/config.toml", "AGENTS.md"],
+    "mcpUrl": "http://127.0.0.1:32123/mcp"
   },
   "allowlist": {
     "generatedRoots": [
@@ -52,14 +59,26 @@
       {
         "source": "package-lock.json",
         "target": null,
-        "bytes": 327602,
-        "sha256": "c8d3f3480aeffbc416770889cd1f46879485b411681dc610c9783cc4da18bec8"
+        "bytes": 329860,
+        "sha256": "4254beaa054fa86ed25f4331548b16ed960b71b4ca2cb04d818c09f9aecb7b02"
+      },
+      {
+        "source": "apps/desktop/resources/avatar/builtin/whitelily/skin/base.png",
+        "target": "avatar/builtin/whitelily/skin/base.png",
+        "bytes": 515,
+        "sha256": "a9d54dd1d7792525388e9c9d26b9e6241fe61427b114317fabbd48a2c93c35ec"
+      },
+      {
+        "source": "subprojects/whitelily-avatar/assets/bloom/white-lily.png",
+        "target": "avatar/builtin/whitelily/portrait.png",
+        "bytes": 1711704,
+        "sha256": "8b81c6f23af2fcb1d75d9393d4b3e878700ec97270e1671f36269c74f8ac8117"
       },
       {
         "source": "node_modules/electron/package.json",
         "target": null,
         "bytes": 744,
-        "sha256": "02d60dd9473e05f9e5c3d23d3397e24c77cf283f086bb20be283e4536aaf1923"
+        "sha256": "5de7765dce6d6ff148122239c6a14ad0ef37ce3f13aea4072ee378e6a42e22de"
       },
       {
         "source": "node_modules/electron-builder/package.json",
@@ -142,8 +161,50 @@
       {
         "source": "NOTICE",
         "target": "licenses/WhiteLily-NOTICE.txt",
-        "bytes": 459,
-        "sha256": "d14e84981ee7c7c43cb8ae0e3b22eea184c1f23cc05d68d73659dd8bf616a05c"
+        "bytes": 2038,
+        "sha256": "4691f7da0c91eaa086d48c6822547a27cefd5d910712a11bb19b1aa66c10828e"
+      },
+      {
+        "source": "build/minecraft-components/fabric-api-0.128.2+1.21.5.jar",
+        "target": "minecraft-components/fabric-api-0.128.2+1.21.5.jar",
+        "bytes": 2248994,
+        "sha256": "a82fd00827206e911936ed1e0ceaec6eb55d061ca5d3c5d63c7f0031426d29ae"
+      },
+      {
+        "source": "build/minecraft-components/Fabric-API-LICENSE.txt",
+        "target": "minecraft-components/Fabric-API-LICENSE.txt",
+        "bytes": 11357,
+        "sha256": "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"
+      },
+      {
+        "source": "build/minecraft-components/minecraft-components-manifest.json",
+        "target": "minecraft-components/minecraft-components-manifest.json",
+        "bytes": 2428,
+        "sha256": "9fd164020630c5454e9a2c234d90c0977049be519976f7514cd7197a7f92839a"
+      },
+      {
+        "source": "build/minecraft-components/whitelily-avatar-fabric-1.21.5-0.1.1.jar",
+        "target": "minecraft-components/whitelily-avatar-fabric-1.21.5-0.1.1.jar",
+        "bytes": 257936,
+        "sha256": "11a4375fada69928a4d1e0d8f6d330bc35ba23ab99c8b8e4c444eaa69f3a9271"
+      },
+      {
+        "source": "build/minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+        "target": "minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+        "bytes": 159812,
+        "sha256": "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c"
+      },
+      {
+        "source": "build/minecraft-components/WhiteLily-LICENSE.txt",
+        "target": "minecraft-components/WhiteLily-LICENSE.txt",
+        "bytes": 11123,
+        "sha256": "226d0e41f61309952c27fcc11a5140c4e735115f702ff0484ff0c25cfbbeee16"
+      },
+      {
+        "source": "build/minecraft-components/WhiteLily-NOTICE.txt",
+        "target": "minecraft-components/WhiteLily-NOTICE.txt",
+        "bytes": 2038,
+        "sha256": "4691f7da0c91eaa086d48c6822547a27cefd5d910712a11bb19b1aa66c10828e"
       }
     ],
     "generatedFiles": [
@@ -152,6 +213,11 @@
       "licenses/OpenAI-Codex-NOTICE.txt"
     ],
     "requiredFiles": [
+      "avatar/builtin/whitelily/skin/base.png",
+      "avatar/builtin/whitelily/portrait.png",
+      "codex-workspace/.codex/config.toml",
+      "codex-workspace/AGENTS.md",
+      "codex-workspace/workspace-manifest.json",
       "core/childMain.js",
       "desktop/main/main.js",
       "desktop/preload/preload.cjs",
@@ -163,7 +229,14 @@
       "codex/native/vendor/x86_64-pc-windows-msvc/codex-resources/codex-windows-sandbox-setup.exe",
       "licenses/WhiteLily-LICENSE.txt",
       "licenses/WhiteLily-NOTICE.txt",
-      "licenses/OpenAI-Codex-NOTICE.txt"
+      "licenses/OpenAI-Codex-NOTICE.txt",
+      "minecraft-components/fabric-api-0.128.2+1.21.5.jar",
+      "minecraft-components/Fabric-API-LICENSE.txt",
+      "minecraft-components/minecraft-components-manifest.json",
+      "minecraft-components/whitelily-avatar-fabric-1.21.5-0.1.1.jar",
+      "minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+      "minecraft-components/WhiteLily-LICENSE.txt",
+      "minecraft-components/WhiteLily-NOTICE.txt"
     ],
     "executableFiles": [
       "codex/native/vendor/x86_64-pc-windows-msvc/bin/codex.exe",

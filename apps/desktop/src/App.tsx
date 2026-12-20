@@ -1,6 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isAuthorityFreeTerminalRuntimeSnapshot } from "../../../src/desktop/desktopProtocol";
 import type { OwnerIdentitySnapshot } from "../../../src/identity/ownerIdentity";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
+import { ApplicationExitButton } from "./components/ApplicationExitButton";
+import { ModelProviderSession } from "./components/ModelProviderSettings";
 import type {
   OwnerIdentityAuthoritySnapshot,
   WhiteLilyAppApi,
@@ -11,6 +14,7 @@ import { HomePage } from "./pages/HomePage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { MemoryPage } from "./pages/MemoryPage";
 import { ModelPage } from "./pages/ModelPage";
+import { AvatarModelPage } from "./pages/AvatarModelPage";
 import {
   OnboardingPage,
   persistOnboardingLocale,
@@ -27,6 +31,9 @@ interface AppProps {
 function App({ api }: AppProps) {
   const [locale, setLocale] = useState<Locale>(() => readOnboardingLocale());
   const [phase, setPhase] = useState<"checking" | "onboarding" | "main">("checking");
+  const [setupDeferred, setSetupDeferred] = useState(false);
+  const [automaticConnectionAllowed, setAutomaticConnectionAllowed] = useState(true);
+  const [connectionGeneration, setConnectionGeneration] = useState(0);
   const [route, setRoute] = useState<AppRoute>("home");
   const [activeNavigation, setActiveNavigation] = useState<MessageKey>("nav.home");
   const [ownerIdentity, setOwnerIdentity] = useState<OwnerIdentityAuthoritySnapshot | null>(null);
@@ -36,6 +43,14 @@ function App({ api }: AppProps) {
   const ownerRevisionHighWater = useRef(-1);
   const ownerReadRequest = useRef(0);
   const ownerStateUnknownRef = useRef(false);
+  /**
+   * Only the very first authoritative snapshot decides whether the wizard is
+   * required. HomePage reports a snapshot on every mount, and a stopped runtime
+   * there must not drag a user who already finished setup back into onboarding.
+   */
+  const startupDecided = useRef(false);
+  const connectionGenerationRef = useRef(0);
+  const runtimeRevisionHighWater = useRef(0);
   const desktopApi = api ?? window.whiteLily;
   const task5Api = desktopApi as WhiteLilyAppApi;
 
@@ -51,15 +66,32 @@ function App({ api }: AppProps) {
   }, []);
   const handleInitialSnapshot = useCallback(
     (snapshot: Awaited<ReturnType<typeof desktopApi.status>>) => {
+      runtimeRevisionHighWater.current = Math.max(
+        runtimeRevisionHighWater.current,
+        snapshot.revision,
+      );
       if (snapshot.lifecycle === "running") {
+        startupDecided.current = true;
         setPhase("main");
-      } else {
-        enterOnboarding();
+        return;
       }
+      if (startupDecided.current) return;
+      startupDecided.current = true;
+      enterOnboarding();
     },
     [enterOnboarding],
   );
-  const handleConnectionInvalidated = enterOnboarding;
+  const handleConnectionInvalidated = useCallback(() => {
+    // A saved startup preference must never undo an explicit stop or authority loss.
+    setAutomaticConnectionAllowed(false);
+    enterOnboarding();
+  }, [enterOnboarding]);
+  const connectionIsCurrent = useCallback(
+    (revision?: number) =>
+      connectionGenerationRef.current === connectionGeneration &&
+      (revision === undefined || revision >= runtimeRevisionHighWater.current),
+    [connectionGeneration],
+  );
   const applyOwnerAuthority = useCallback(
     (
       snapshot: OwnerIdentityAuthoritySnapshot,
@@ -121,12 +153,24 @@ function App({ api }: AppProps) {
   }, [applyOwnerAuthority, desktopApi, phase]);
 
   useEffect(() => {
-    // Home owns the full runtime stream while mounted. Other pages need only
-    // the authority-revocation signal so an invalid connection cannot leave
-    // settings visible as if the session were still live.
-    if (phase !== "main" || route === "home") return;
+    // Home fences its own stream. Onboarding must also observe revocation so
+    // pending startup replies cannot silently reconnect after a stop.
+    if (phase === "checking" || (phase === "main" && route === "home")) return;
     return desktopApi.subscribeRuntime((event) => {
-      if (event.kind === "connection_invalidated") handleConnectionInvalidated();
+      if (
+        event.kind === "connection_invalidated" &&
+        !isAuthorityFreeTerminalRuntimeSnapshot(event.snapshot)
+      )
+        return;
+      if (event.revision <= runtimeRevisionHighWater.current) return;
+      runtimeRevisionHighWater.current = event.revision;
+      if (event.kind !== "connection_invalidated") return;
+      // Only explicit configuration operations use world_rebinding; genuine
+      // world_changed/disconnection must still revoke a pending startup.
+      if (phase === "onboarding" && event.reason === "world_rebinding") return;
+      connectionGenerationRef.current += 1;
+      setConnectionGeneration(connectionGenerationRef.current);
+      handleConnectionInvalidated();
     });
   }, [desktopApi, handleConnectionInvalidated, phase, route]);
 
@@ -148,21 +192,37 @@ function App({ api }: AppProps) {
               <p className="brand-edition">Public Beta</p>
             </div>
           </div>
-          <button
-            className="locale-button onboarding-locale-button"
-            type="button"
-            onClick={() => updateLocale(locale === "zh-CN" ? "en" : "zh-CN")}
-          >
-            <span aria-hidden="true">↔</span>
-            {locale === "zh-CN" ? "English" : "中文"}
-          </button>
+          <div className="onboarding-topbar-actions">
+            <ApplicationExitButton api={desktopApi} locale={locale} />
+            <button
+              className="locale-button onboarding-locale-button"
+              type="button"
+              onClick={() => updateLocale(locale === "zh-CN" ? "en" : "zh-CN")}
+            >
+              <span aria-hidden="true">↔</span>
+              {locale === "zh-CN" ? "English" : "中文"}
+            </button>
+          </div>
         </header>
         <OnboardingPage
+          key={connectionGeneration}
           api={desktopApi}
           locale={locale}
           active
-          onReady={(snapshot) => {
-            if (snapshot.lifecycle === "running") {
+          automaticConnectionAllowed={automaticConnectionAllowed}
+          connectionIsCurrent={connectionIsCurrent}
+          onReady={(snapshot, allowStopped) => {
+            if (!connectionIsCurrent()) return;
+            if (
+              allowStopped &&
+              (!connectionIsCurrent(snapshot.revision) ||
+                !isAuthorityFreeTerminalRuntimeSnapshot(snapshot))
+            )
+              return;
+            startupDecided.current = true;
+            if (allowStopped === true || snapshot.lifecycle === "running") {
+              setSetupDeferred(allowStopped === true);
+              if (allowStopped) setAutomaticConnectionAllowed(false);
               setRoute("home");
               setActiveNavigation("nav.home");
               setPhase("main");
@@ -178,6 +238,7 @@ function App({ api }: AppProps) {
   return (
     <div className="app-shell" lang={locale}>
       <Sidebar
+        exitControl={<ApplicationExitButton api={desktopApi} locale={locale} />}
         locale={locale}
         activeItem={activeNavigation}
         blocked={ownerDialogOpen}
@@ -195,6 +256,7 @@ function App({ api }: AppProps) {
           api={desktopApi}
           locale={locale}
           ownerIdentity={ownerIdentity}
+          setupDeferred={setupDeferred}
           onInitialSnapshot={handleInitialSnapshot}
           onConnectionInvalidated={handleConnectionInvalidated}
         />
@@ -206,6 +268,8 @@ function App({ api }: AppProps) {
         <WorldSafetyPage api={task5Api} locale={locale} ownerIdentity={ownerIdentity} />
       ) : route === "model" ? (
         <ModelPage api={desktopApi} locale={locale} />
+      ) : route === "avatarModels" ? (
+        <AvatarModelPage api={task5Api} locale={locale} />
       ) : route === "diagnostics" ? (
         <DiagnosticsPage api={task5Api} locale={locale} />
       ) : (
@@ -224,4 +288,10 @@ function App({ api }: AppProps) {
   );
 }
 
-export default App;
+export default function WhiteLilyApp(props: AppProps) {
+  return (
+    <ModelProviderSession>
+      <App {...props} />
+    </ModelProviderSession>
+  );
+}

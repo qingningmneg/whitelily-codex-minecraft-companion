@@ -22,13 +22,24 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
       - run: npm ci
+      - run: node node_modules/electron/install.js
       - run: npm run format:check
       - run: npm run typecheck
+      - name: Resolve Fabric dependencies on a clean runner
+        working-directory: subprojects/whitelily-avatar
+        run: .\gradlew.bat :bridge-fabric:jar :stageMinecraftComponents --no-daemon --max-workers=1
+      - run: npm run minecraft-components:prepare
       - run: npm run desktop:prepare
       - run: npm test -- --no-file-parallelism
+        shell: powershell
       - run: npm run build
-      - shell: pwsh
+      - shell: powershell
         run: ./scripts/release-check.ps1 -SkipInstall
       - shell: pwsh
         run: ./scripts/package-installer.ps1 -Version ($env:GITHUB_REF_NAME.Substring(1))

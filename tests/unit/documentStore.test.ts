@@ -96,6 +96,96 @@ describe("DocumentStore", () => {
     await expect(store.create()).rejects.toEqual(expectCode("DOCUMENT_ALREADY_EXISTS"));
   });
 
+  it("guarded creation checks authority at the final no-clobber publication", async () => {
+    const { path, rootDirectory } = await fixture();
+    let current = true;
+    let links = 0;
+    const guarded = createStore(path, rootDirectory, {
+      fileIo: {
+        ...nodeAtomicJsonFileIo,
+        realpath: async (candidate) => {
+          const canonical = await nodeAtomicJsonFileIo.realpath(candidate);
+          if (candidate.endsWith(".tmp")) current = false;
+          return canonical;
+        },
+        link: async (source, destination) => {
+          links++;
+          await nodeAtomicJsonFileIo.link!(source, destination);
+        },
+      },
+    });
+    await expect(
+      guarded.createGuarded(
+        { label: "never-published", nested: { count: 1 } },
+        {
+          beforeCommit: () => {
+            if (!current) throw new Error("guarded create authority lost");
+          },
+        },
+      ),
+    ).rejects.toThrow("guarded create authority lost");
+    expect(links).toBe(0);
+    await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("guarded creation refuses a different race winner instead of certifying or overwriting it", async () => {
+    const { path, rootDirectory } = await fixture();
+    const winner = {
+      schemaVersion: 1,
+      revision: 0,
+      updatedAt: "2026-07-29T01:02:03.004Z",
+      value: { label: "other-activation", nested: { count: 7 } },
+    };
+    const original = JSON.stringify(winner);
+    const guarded = createStore(path, rootDirectory, {
+      fileIo: {
+        ...nodeAtomicJsonFileIo,
+        link: async (source, destination) => {
+          await writeFile(destination, original, { flag: "wx" });
+          await nodeAtomicJsonFileIo.link!(source, destination);
+        },
+      },
+    });
+    await expect(
+      guarded.createGuarded({ label: "our-activation", nested: { count: 1 } }, {}),
+    ).rejects.toEqual(expectCode("DOCUMENT_ALREADY_EXISTS"));
+    await expect(readFile(path, "utf8")).resolves.toBe(original);
+  });
+
+  it("guarded creation publishes revision zero and never overwrites an existing document", async () => {
+    const { path, rootDirectory } = await fixture();
+    const guarded = createStore(path, rootDirectory);
+    await expect(
+      guarded.createGuarded({ label: "created", nested: { count: 1 } }, {}),
+    ).resolves.toMatchObject({ revision: 0, value: { label: "created" } });
+    await expect(
+      guarded.createGuarded({ label: "created", nested: { count: 1 } }, {}),
+    ).rejects.toEqual(expectCode("DOCUMENT_ALREADY_EXISTS"));
+    await expect(guarded.read()).resolves.toMatchObject({
+      revision: 0,
+      value: { label: "created", nested: { count: 1 } },
+    });
+  });
+
+  it("applies the configured byte limit to guarded creates and persisted reads", async () => {
+    const { path, rootDirectory } = await fixture();
+    const small = new DocumentStore({
+      path,
+      rootDirectory,
+      schemaVersion: 1,
+      valueSchema,
+      defaultValue: () => ({ label: "default", nested: { count: 0 } }),
+      maxBytes: 8,
+      recoverFromBackup: false,
+    });
+    await expect(
+      small.createGuarded({ label: "too-large", nested: { count: 1 } }, {}),
+    ).rejects.toMatchObject({ code: "ATOMIC_JSON_INVALID" });
+    await expect(access(path)).rejects.toMatchObject({ code: "ENOENT" });
+    await createStore(path, rootDirectory).create({ label: "too-large", nested: { count: 1 } });
+    await expect(small.read()).rejects.toMatchObject({ code: "ATOMIC_JSON_INVALID" });
+  });
+
   it("reads a valid envelope and isolates every returned nested value", async () => {
     const { store } = await fixture();
     const created = await store.create({ label: "created", nested: { count: 2 } });

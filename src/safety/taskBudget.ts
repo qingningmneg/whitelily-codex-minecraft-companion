@@ -1,4 +1,9 @@
 import { randomBytes } from "node:crypto";
+import {
+  TASK_LIMIT_CAPS,
+  completeTaskLimitsSchema,
+  taskLimitOverridesSchema,
+} from "./taskLimitPreferences.js";
 
 export interface TaskLimits {
   maxToolCalls: number;
@@ -8,13 +13,7 @@ export interface TaskLimits {
   maxDangerousOperations: number;
 }
 
-export const HARD_TASK_LIMITS: Readonly<TaskLimits> = Object.freeze({
-  maxToolCalls: 64,
-  maxBlockChanges: 256,
-  maxHorizontalTravel: 1_024,
-  maxDurationMs: 10 * 60 * 1_000,
-  maxDangerousOperations: 8,
-});
+export const HARD_TASK_LIMITS: Readonly<TaskLimits> = TASK_LIMIT_CAPS;
 
 export type TaskStopReason =
   | "completed"
@@ -27,6 +26,7 @@ export type TaskStopReason =
   | "world_changed"
   | "owner_changed"
   | "model_unavailable"
+  | "model_changed"
   | "process_exit";
 
 export interface TaskLease {
@@ -86,14 +86,17 @@ export class TaskControllerBudget {
   private toolCalls = 0;
   private blockChanges = 0;
   private horizontalTravel = 0;
+  private confirmedHorizontalTravel = 0;
   private dangerousOperations = 0;
   private activeLease: TaskLease | undefined;
+  private lastChargeOrAdjustmentAt = 0;
   private readonly invalidationListeners = new Set<TaskBudgetInvalidationListener>();
 
   constructor(
     private readonly dependencies: {
       now?: () => number;
       randomId?: () => string;
+      onConsumed?: () => void;
     } = {},
   ) {}
 
@@ -108,12 +111,101 @@ export class TaskControllerBudget {
     this.toolCalls = 0;
     this.blockChanges = 0;
     this.horizontalTravel = 0;
+    this.confirmedHorizontalTravel = 0;
     this.dangerousOperations = 0;
+    this.lastChargeOrAdjustmentAt = startedAt;
     this.activeLease = Object.freeze({ id: this.randomId(), startedAt });
     return { ...this.activeLease };
   }
 
+  /** Replace totals in place. The turn lease and all outstanding reservations survive. */
+  adjustLimits(
+    lease: TaskLease,
+    changes: Partial<TaskLimits>,
+    allowIncrease = true,
+  ): { limits: TaskLimits; remainingMs: number } {
+    const patch = taskLimitOverridesSchema.parse(changes);
+    if (!this.isLeaseActive(lease)) throw new Error("task lease is invalid");
+    if (Object.keys(patch).length === 0) throw new Error("task limits are empty");
+    const now = this.currentTime();
+    const elapsed = now - lease.startedAt;
+    if (
+      !Number.isFinite(now) ||
+      now < this.lastChargeOrAdjustmentAt ||
+      elapsed >= this.limits.maxDurationMs
+    ) {
+      this.invalidate("timeout");
+      throw new Error("task duration exhausted");
+    }
+    const next = { ...this.limits };
+    for (const key of Object.keys(patch) as (keyof TaskLimits)[]) {
+      const value = patch[key];
+      if (value === undefined || (!allowIncrease && value > this.limits[key]))
+        throw new Error("task limit change is invalid");
+      next[key] = value;
+    }
+    completeTaskLimitsSchema.parse(next);
+    if (
+      next.maxDurationMs <= elapsed ||
+      next.maxToolCalls < this.toolCalls ||
+      next.maxBlockChanges < this.blockChanges ||
+      next.maxHorizontalTravel < this.horizontalTravel ||
+      next.maxDangerousOperations < this.dangerousOperations
+    )
+      throw new Error("task limits below usage");
+    this.limits = next;
+    this.lastChargeOrAdjustmentAt = now;
+    return { limits: { ...next }, remainingMs: next.maxDurationMs - elapsed };
+  }
+
   consume(input: TaskConsumption): TaskBudgetDecision {
+    return this.evaluateConsumption(input, true);
+  }
+
+  preflight(input: TaskConsumption): TaskBudgetDecision {
+    return this.evaluateConsumption(input, false);
+  }
+
+  /**
+   * Releases resource consumption reserved for work that was cancelled before it began.
+   * Tool calls remain charged, and a refund can never take a counter below zero.
+   */
+  refund(input: TaskConsumption): TaskBudgetDecision {
+    if (!isTaskConsumptionShape(input)) return { ok: false, reason: "task lease is invalid" };
+    const activeLease = this.activeLease;
+    if (
+      !this.active ||
+      activeLease === undefined ||
+      input.lease.id !== activeLease.id ||
+      input.lease.startedAt !== activeLease.startedAt
+    ) {
+      return { ok: false, reason: "task lease is invalid" };
+    }
+    const blockChanges = consumptionValue(input.blockChanges);
+    const horizontalTravel = consumptionValue(input.horizontalTravel);
+    const dangerousOperations = consumptionValue(input.dangerousOperations);
+    if (
+      blockChanges === undefined ||
+      horizontalTravel === undefined ||
+      dangerousOperations === undefined ||
+      blockChanges > this.blockChanges ||
+      dangerousOperations > this.dangerousOperations ||
+      horizontalTravel > this.horizontalTravel + 1e-9
+    ) {
+      return { ok: false, reason: "task budget exhausted" };
+    }
+    this.blockChanges -= blockChanges;
+    this.horizontalTravel = Math.max(0, this.horizontalTravel - horizontalTravel);
+    this.confirmedHorizontalTravel = Math.min(
+      this.confirmedHorizontalTravel,
+      this.horizontalTravel,
+    );
+    this.dangerousOperations -= dangerousOperations;
+    this.notifyConsumed();
+    return { ok: true, snapshot: this.snapshot() };
+  }
+
+  private evaluateConsumption(input: TaskConsumption, commit: boolean): TaskBudgetDecision {
     if (!isTaskConsumptionShape(input)) return { ok: false, reason: "task lease is invalid" };
     const activeLease = this.activeLease;
     if (
@@ -125,11 +217,11 @@ export class TaskControllerBudget {
       return { ok: false, reason: "task lease is invalid" };
     }
     if (!Number.isFinite(input.now) || input.now < activeLease.startedAt) {
-      this.invalidate("timeout");
+      if (commit) this.invalidate("timeout");
       return { ok: false, reason: "task duration exhausted" };
     }
     if (input.now - activeLease.startedAt >= this.limits.maxDurationMs) {
-      this.invalidate("timeout");
+      if (commit) this.invalidate("timeout");
       return { ok: false, reason: "task duration exhausted" };
     }
 
@@ -145,21 +237,32 @@ export class TaskControllerBudget {
       this.horizontalTravel + horizontalTravel > this.limits.maxHorizontalTravel ||
       this.dangerousOperations + dangerousOperations > this.limits.maxDangerousOperations
     ) {
-      this.invalidate("budget_exhausted");
+      if (commit) this.invalidate("budget_exhausted");
       return { ok: false, reason: "task budget exhausted" };
     }
 
-    this.toolCalls += 1;
-    this.blockChanges += blockChanges;
-    this.horizontalTravel += horizontalTravel;
-    this.dangerousOperations += dangerousOperations;
+    if (commit) {
+      this.lastChargeOrAdjustmentAt = Math.max(this.lastChargeOrAdjustmentAt, input.now);
+      this.toolCalls += 1;
+      this.blockChanges += blockChanges;
+      this.horizontalTravel += horizontalTravel;
+      this.dangerousOperations += dangerousOperations;
+      this.notifyConsumed();
+    }
     return { ok: true, snapshot: this.snapshot() };
+  }
+
+  // The approval threshold follows the task through replans. A confirmed
+  // segment starts a new window but does not replenish the hard task budget.
+  unconfirmedTravel(): number {
+    return this.horizontalTravel - this.confirmedHorizontalTravel;
   }
 
   consumeAdditionalTravel(
     lease: TaskLease,
     now: number,
     horizontalTravel: number,
+    source: "confirmation" | "queued" = "confirmation",
   ): TaskBudgetDecision {
     if (!this.isLeaseActive(lease)) return { ok: false, reason: "task lease is invalid" };
     const activeLease = this.activeLease!;
@@ -176,10 +279,14 @@ export class TaskControllerBudget {
       additionalTravel === undefined ||
       this.horizontalTravel + additionalTravel > this.limits.maxHorizontalTravel
     ) {
-      this.invalidate("budget_exhausted");
+      // The runner can still refund an undispatched reservation and replan.
+      if (source === "confirmation") this.invalidate("budget_exhausted");
       return { ok: false, reason: "task budget exhausted" };
     }
+    this.lastChargeOrAdjustmentAt = Math.max(this.lastChargeOrAdjustmentAt, now);
     this.horizontalTravel += additionalTravel;
+    if (source === "confirmation") this.confirmedHorizontalTravel = this.horizontalTravel;
+    if (additionalTravel > 0) this.notifyConsumed();
     return { ok: true, snapshot: this.snapshot() };
   }
 
@@ -231,6 +338,14 @@ export class TaskControllerBudget {
 
   private randomId(): string {
     return (this.dependencies.randomId ?? (() => randomBytes(32).toString("base64url")))();
+  }
+
+  private notifyConsumed(): void {
+    try {
+      this.dependencies.onConsumed?.();
+    } catch {
+      // Budget accounting cannot depend on runtime projection observers.
+    }
   }
 }
 

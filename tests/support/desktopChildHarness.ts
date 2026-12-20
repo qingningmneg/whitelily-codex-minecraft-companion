@@ -9,8 +9,10 @@ import { parseDesktopEvent, parseDesktopResponse } from "../../src/desktop/deskt
 import type { AccountSnapshot, LoginAttempt } from "../../src/codex/accountService.js";
 import type {
   ModelCatalogSnapshot,
+  ModelCatalogEvent,
   ModelSelection,
   ModelSelectionInput,
+  PreparedModelSelection,
   ResolvedModelSelection,
 } from "../../src/codex/modelCatalog.js";
 import { RuntimeFacade } from "../../src/runtime/runtimeFacade.js";
@@ -28,6 +30,7 @@ import {
 import { DocumentStoreError, type DocumentEnvelope } from "../../src/storage/documentStore.js";
 import type {
   DesktopChildDiagnostics,
+  DesktopChildServerOptions,
   DesktopChildMemoryStore,
   DesktopChildWorldProfileStore,
 } from "../../src/desktop/childServer.js";
@@ -41,6 +44,10 @@ import {
 
 export interface DesktopRuntime {
   start(): Promise<void>;
+  switchModel?(
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ): Promise<void>;
   stop(reason: TaskStopReason): Promise<void>;
   stopTask(): Promise<void>;
   snapshot(): RuntimeSnapshot;
@@ -90,9 +97,12 @@ export function createDesktopChildHarness(
     lazyRuntime?: boolean;
     models?: Partial<{
       listModels(): Promise<ModelCatalogSnapshot>;
+      migrateLegacyPreference(candidate: ModelSelectionInput | null): Promise<ModelCatalogSnapshot>;
       selectModel(selection: ModelSelectionInput): Promise<ModelSelection>;
+      prepareSelection(selection: ModelSelectionInput): Promise<PreparedModelSelection>;
+      commitSelection(prepared: PreparedModelSelection): Promise<ModelSelection>;
       resolveRuntimeSelection(options?: { signal?: AbortSignal }): Promise<ResolvedModelSelection>;
-      subscribeInvalidation(listener: () => void): () => void;
+      subscribe(listener: (event: ModelCatalogEvent) => void): () => void;
       stop(): void;
     }>;
     profiles?: Partial<{
@@ -110,6 +120,7 @@ export function createDesktopChildHarness(
     memories?: DesktopChildMemoryStore;
     memoryMigration?: Pick<MemoryMigration, "preview" | "commit" | "rollback" | "release">;
     diagnostics?: DesktopChildDiagnostics;
+    taskLimitPreferences?: DesktopChildServerOptions["taskLimitPreferences"];
     createMemoryMigrationId?: () => string;
     memoryMigrationTtlMs?: number;
     worldProfiles?: DesktopChildWorldProfileStore;
@@ -236,14 +247,35 @@ export function createDesktopChildHarness(
     listModels: async (): Promise<ModelCatalogSnapshot> => ({
       models: [],
       selection: { mode: "automatic" },
+      legacyMigrationCompleted: false,
+    }),
+    migrateLegacyPreference: async (
+      candidate: ModelSelectionInput | null,
+    ): Promise<ModelCatalogSnapshot> => ({
+      models: [],
+      selection:
+        candidate?.mode === "explicit" ? { ...candidate, available: true } : { mode: "automatic" },
+      legacyMigrationCompleted: true,
     }),
     selectModel: async (selection: ModelSelectionInput): Promise<ModelSelection> =>
       selection.mode === "automatic" ? { mode: "automatic" } : { ...selection, available: true },
+    prepareSelection: async (selection: ModelSelectionInput): Promise<PreparedModelSelection> => ({
+      preferenceRevision: 0,
+      requested: selection,
+      resolved:
+        selection.mode === "automatic"
+          ? { modelId: "harness-live-model", reasoningEffort: "medium" }
+          : { modelId: selection.modelId, reasoningEffort: selection.reasoningEffort },
+    }),
+    commitSelection: async (prepared: PreparedModelSelection): Promise<ModelSelection> =>
+      prepared.requested.mode === "automatic"
+        ? { mode: "automatic" }
+        : { ...prepared.requested, available: true },
     resolveRuntimeSelection: async (): Promise<ResolvedModelSelection> => ({
       modelId: "harness-live-model",
       reasoningEffort: "medium",
     }),
-    subscribeInvalidation: (_listener: () => void) => () => undefined,
+    subscribe: (_listener: (event: ModelCatalogEvent) => void) => () => undefined,
     stop: () => undefined,
     ...options.models,
   };
@@ -348,6 +380,7 @@ export function createDesktopChildHarness(
     ...(options.memories === undefined ? {} : { memories: options.memories }),
     ...(options.memoryMigration === undefined ? {} : { memoryMigration: options.memoryMigration }),
     ...(options.diagnostics === undefined ? {} : { diagnostics: options.diagnostics }),
+    ...(options.taskLimitPreferences ? { taskLimitPreferences: options.taskLimitPreferences } : {}),
     ...(options.createMemoryMigrationId === undefined
       ? {}
       : { createMemoryMigrationId: options.createMemoryMigrationId }),

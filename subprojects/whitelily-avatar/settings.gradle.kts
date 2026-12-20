@@ -7,3 +7,5 @@ pluginManagement {
 
 rootProject.name = "whitelily-avatar"
 include("mod-fabric")
+include("bloom-fabric")
+include("bridge-fabric")

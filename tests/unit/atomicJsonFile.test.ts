@@ -1,5 +1,6 @@
 import {
   access,
+  appendFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -108,6 +109,270 @@ describe("AtomicJsonFile", () => {
     expect(openedPaths).toHaveLength(1);
     expect(dirname(openedPaths[0]!)).toBe(rootDirectory);
     expect(openedPaths[0]).toMatch(/\.settings\.json\.00000000-0000-4000-8000-000000000001\.tmp$/u);
+  });
+
+  it("creates a missing document without clobbering an existing winner", async () => {
+    const { rootDirectory, path } = await fixture();
+    const file = createFile(path, rootDirectory);
+
+    await expect(file.writeIfAbsent({ nested: { count: 1 } })).resolves.toEqual({
+      nested: { count: 1 },
+    });
+    await expect(file.writeIfAbsent({ nested: { count: 2 } })).resolves.toEqual({
+      nested: { count: 1 },
+    });
+    await expect(file.read()).resolves.toEqual({ nested: { count: 1 } });
+    expect((await readdir(rootDirectory)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("checks create authority after the final asynchronous path inspection and before link", async () => {
+    const { rootDirectory, path } = await fixture();
+    let current = true;
+    let linked = false;
+    let guardCalls = 0;
+    const io: AtomicJsonFileIo = {
+      ...nodeAtomicJsonFileIo,
+      realpath: async (candidate) => {
+        const result = await nodeAtomicJsonFileIo.realpath(candidate);
+        if (candidate.endsWith(".tmp")) current = false;
+        return result;
+      },
+      link: async (source, destination) => {
+        linked = true;
+        await nodeAtomicJsonFileIo.link!(source, destination);
+      },
+    };
+    const file = createFile(path, rootDirectory, io);
+    const guardedCreate = file.writeIfAbsent.bind(file) as (
+      value: z.infer<typeof valueSchema>,
+      beforeCommit: () => void,
+    ) => Promise<z.infer<typeof valueSchema>>;
+
+    await expect(
+      guardedCreate({ nested: { count: 1 } }, () => {
+        guardCalls++;
+        if (!current) throw new Error("authority expired before create link");
+      }),
+    ).rejects.toThrow("authority expired before create link");
+    expect(guardCalls).toBe(1);
+    expect(linked).toBe(false);
+    await expect(readdir(rootDirectory)).resolves.toEqual([]);
+  });
+
+  it("does not swallow a final create guard error whose code happens to be EEXIST", async () => {
+    const { rootDirectory, path } = await fixture();
+    const error = Object.assign(new Error("guard refused publication"), { code: "EEXIST" });
+    const file = createFile(path, rootDirectory);
+    const guardedCreate = file.writeIfAbsent.bind(file) as (
+      value: z.infer<typeof valueSchema>,
+      beforeCommit: () => void,
+    ) => Promise<z.infer<typeof valueSchema>>;
+
+    await expect(
+      guardedCreate({ nested: { count: 1 } }, () => {
+        throw error;
+      }),
+    ).rejects.toBe(error);
+    await expect(readdir(rootDirectory)).resolves.toEqual([]);
+  });
+
+  it("preserves non-JSON snapshot bytes exactly and never clobbers the first byte winner", async () => {
+    const { rootDirectory, path } = await fixture();
+    const file = new AtomicJsonFile({
+      path,
+      rootDirectory,
+      validate: (value) => value,
+      recoverFromBackup: false,
+      maxBytes: 8,
+    });
+    const bytes = new Uint8Array([0xff, 0x00, 0x0d, 0x0a, 0x80, 0x7b, 0x7d, 0x20]);
+
+    await expect(file.readVerifiedBytes(8)).resolves.toBeUndefined();
+    await expect(file.writeBytesIfAbsent(bytes)).resolves.toEqual(bytes);
+    bytes[0] = 0;
+    await expect(file.writeBytesIfAbsent(new Uint8Array([1]))).resolves.toEqual(
+      new Uint8Array([0xff, 0x00, 0x0d, 0x0a, 0x80, 0x7b, 0x7d, 0x20]),
+    );
+    expect(new Uint8Array(await readFile(path))).toEqual(
+      new Uint8Array([0xff, 0x00, 0x0d, 0x0a, 0x80, 0x7b, 0x7d, 0x20]),
+    );
+  });
+
+  it("rejects an oversized JSON file before invoking an unbounded reader", async () => {
+    const { rootDirectory, path } = await fixture();
+    await writeFile(path, '{"nested":{"count":1}}');
+    let unboundedReads = 0;
+    const file = new AtomicJsonFile({
+      path,
+      rootDirectory,
+      validate: (value) => valueSchema.parse(value),
+      recoverFromBackup: false,
+      maxBytes: 8,
+      io: {
+        ...nodeAtomicJsonFileIo,
+        openRead: async (candidate) => {
+          const handle = await nodeAtomicJsonFileIo.openRead(candidate);
+          return {
+            ...handle,
+            read: async () => {
+              unboundedReads++;
+              return handle.read();
+            },
+          };
+        },
+      },
+    });
+    await expect(file.read()).rejects.toMatchObject({ code: "ATOMIC_JSON_INVALID" });
+    expect(unboundedReads).toBe(0);
+    await expect(readFile(path, "utf8")).resolves.toBe('{"nested":{"count":1}}');
+  });
+
+  it("rejects oversized output before creating any temp or parent", async () => {
+    const { rootDirectory } = await fixture();
+    const file = new AtomicJsonFile({
+      path: join(rootDirectory, "missing", "settings.json"),
+      rootDirectory,
+      validate: (value) => value,
+      maxBytes: 8,
+    });
+    await expect(file.write({ tooLong: "123456789" })).rejects.toMatchObject({
+      code: "ATOMIC_JSON_INVALID",
+    });
+    await expect(file.writeBytesIfAbsent(new Uint8Array(9))).rejects.toMatchObject({
+      code: "ATOMIC_JSON_INVALID",
+    });
+    await expect(readdir(rootDirectory)).resolves.toEqual([]);
+  });
+
+  it("bounded native reads reject growth after stat, reading at most limit plus one", async () => {
+    const { rootDirectory, path } = await fixture();
+    await writeFile(path, new Uint8Array(8));
+    let returnedBytes = 0;
+    const file = new AtomicJsonFile({
+      path,
+      rootDirectory,
+      validate: (value) => value,
+      maxBytes: 8,
+      io: {
+        ...nodeAtomicJsonFileIo,
+        openRead: async (candidate) => {
+          const handle = await nodeAtomicJsonFileIo.openRead(candidate);
+          return {
+            ...handle,
+            readBytes: async (limit) => {
+              await appendFile(path, new Uint8Array(65536));
+              const bytes = await handle.readBytes!(limit);
+              returnedBytes = bytes.byteLength;
+              return bytes;
+            },
+          };
+        },
+      },
+    });
+    await expect(file.readVerifiedBytes(8)).rejects.toMatchObject({ code: "ATOMIC_JSON_INVALID" });
+    expect(returnedBytes).toBe(9);
+  });
+
+  it("raw create checks final authority after flush and before any link", async () => {
+    const { rootDirectory, path } = await fixture();
+    let current = true;
+    const file = new AtomicJsonFile({
+      path,
+      rootDirectory,
+      validate: (value) => value,
+      maxBytes: 8,
+      io: wrapIo((handle) => ({
+        ...handle,
+        flush: async () => {
+          await handle.flush();
+          current = false;
+        },
+      })),
+    });
+    await expect(
+      file.writeBytesIfAbsent(new Uint8Array([1, 2]), () => {
+        if (!current) throw new Error("raw authority expired");
+      }),
+    ).rejects.toThrow("raw authority expired");
+    await expect(readdir(rootDirectory)).resolves.toEqual([]);
+  });
+
+  it("a named-path replacement during a raw read is refused and not deleted", async () => {
+    const { rootDirectory, path } = await fixture();
+    await writeFile(path, new Uint8Array([1, 2, 3]));
+    const replacement = new Uint8Array([4, 5, 6]);
+    const file = new AtomicJsonFile({
+      path,
+      rootDirectory,
+      validate: (value) => value,
+      io: {
+        ...nodeAtomicJsonFileIo,
+        openRead: async (candidate) => {
+          const handle = await nodeAtomicJsonFileIo.openRead(candidate);
+          return {
+            ...handle,
+            readBytes: async (limit) => {
+              const bytes = await handle.readBytes!(limit);
+              await rm(candidate);
+              await writeFile(candidate, replacement);
+              return bytes;
+            },
+          };
+        },
+      },
+    });
+    await expect(file.readVerifiedBytes(8)).rejects.toMatchObject({ code: "ATOMIC_JSON_PATH" });
+    expect(new Uint8Array(await readFile(path))).toEqual(replacement);
+  });
+
+  it.each([0, -1, NaN, Number.MAX_SAFE_INTEGER])(
+    "rejects invalid raw byte limit %s before IO",
+    async (limit) => {
+      const { rootDirectory, path } = await fixture();
+      const file = createFile(path, rootDirectory);
+      await expect(file.readVerifiedBytes(limit)).rejects.toMatchObject({
+        code: "ATOMIC_JSON_INVALID",
+      });
+      await expect(readdir(rootDirectory)).resolves.toEqual([]);
+    },
+  );
+
+  it("preserves and validates a document created at the no-clobber link boundary", async () => {
+    const { rootDirectory, path } = await fixture();
+    let inserted = false;
+    const file = createFile(path, rootDirectory, nodeAtomicJsonFileIo, async (context) => {
+      if (context.operation !== "link" || inserted) return;
+      inserted = true;
+      await writeFile(path, '{"nested":{"count":7}}\n', { encoding: "utf8", flag: "wx" });
+    });
+
+    await expect(file.writeIfAbsent({ nested: { count: 1 } })).resolves.toEqual({
+      nested: { count: 7 },
+    });
+    expect(inserted).toBe(true);
+    await expect(readFile(path, "utf8")).resolves.toBe('{"nested":{"count":7}}\n');
+    expect((await readdir(rootDirectory)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  it("rejects a post-link target replacement without deleting it", async () => {
+    const { rootDirectory, path } = await fixture();
+    const unrelated = '{"nested":{"count":999}}\n';
+    const io: AtomicJsonFileIo = {
+      ...nodeAtomicJsonFileIo,
+      link: async (source, destination) => {
+        await nodeAtomicJsonFileIo.link!(source, destination);
+        await rm(destination);
+        await writeFile(destination, unrelated, "utf8");
+      },
+    };
+
+    await expect(
+      createFile(path, rootDirectory, io).writeIfAbsent({ nested: { count: 1 } }),
+    ).rejects.toEqual(
+      expect.objectContaining<Partial<AtomicJsonFileError>>({ code: "ATOMIC_JSON_PATH" }),
+    );
+    await expect(readFile(path, "utf8")).resolves.toBe(unrelated);
+    expect((await readdir(rootDirectory)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
   });
 
   it("rejects a target outside the verified root before touching the filesystem", async () => {

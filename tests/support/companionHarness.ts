@@ -2,10 +2,15 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as nativeDelay } from "node:timers/promises";
-import { ActionExecutor } from "../../src/actions/actionExecutor.js";
+import { ActionExecutor, type ActionDispatchLifecycle } from "../../src/actions/actionExecutor.js";
+import { CompanionActionQueue } from "../../src/actions/actionQueue.js";
+import { QueuedActionRunner } from "../../src/actions/queuedActionRunner.js";
 import { parseLocalCommand } from "../../src/commands/commandParser.js";
 import { ChatRouter } from "../../src/companion/chatRouter.js";
-import { CompanionService } from "../../src/companion/companionService.js";
+import {
+  CompanionService,
+  type CompanionServiceDependencies,
+} from "../../src/companion/companionService.js";
 import { TaskController } from "../../src/companion/taskController.js";
 import type { CodexPort, CodexTurnResult } from "../../src/codex/codexPort.js";
 import type { PersistentState, StateToPersist } from "../../src/memory/stateStore.js";
@@ -15,9 +20,12 @@ import { ModeManager } from "../../src/mode/modeManager.js";
 import { TurnToolBudget } from "../../src/mcp/toolBudget.js";
 import { createToolRegistry, type ToolResult } from "../../src/mcp/toolRegistry.js";
 import { FakeMinecraftPort } from "../../src/minecraft/fakeMinecraftPort.js";
+import type { ResourceEvidencePort } from "../../src/minecraft/resourceEvidencePort.js";
 import type { OwnerIdentitySnapshot } from "../../src/identity/ownerIdentity.js";
+import type { FarmingPreferenceStatus } from "../../src/profile/farmingPreferenceStore.js";
 import { ConfirmationStore } from "../../src/safety/confirmationStore.js";
 import { SafetyEngine } from "../../src/safety/safetyEngine.js";
+import type { SafetyContext } from "../../src/safety/safetyEngine.js";
 import {
   TaskControllerBudget,
   type TaskLease,
@@ -55,7 +63,13 @@ async function waitForCondition(
 }
 
 export type FakeCodexResponse =
-  string | Error | { text: string; status: CodexTurnResult["status"] };
+  | string
+  | Error
+  | {
+      text: string;
+      status: CodexTurnResult["status"];
+      failureKind?: NonNullable<CodexTurnResult["failureKind"]>;
+    };
 export type CodexThreadRole = "intent" | "execution";
 
 export interface CompanionHarnessTeardown {
@@ -102,9 +116,21 @@ interface PendingTurn {
 }
 
 class FakeCodexPort implements CodexPort {
+  private readonly usageRecoveryProbe: CompanionHarnessOptions["usageRecoveryProbe"];
+
+  captureUsageRecovery() {
+    return this.usageRecoveryProbe;
+  }
   readonly turns: Array<{ threadId: string; text: string }> = [];
   readonly interruptions: Array<{ threadId: string; turnId: string }> = [];
-  readonly startedThreads: Array<{ cwd: string; model: string; reasoningEffort: string }> = [];
+  readonly startedThreads: Array<{
+    cwd: string;
+    model: string;
+    reasoningEffort: string;
+    toolAccess?: "none" | "minecraft";
+  }> = [];
+  readonly closedThreads: string[] = [];
+  readonly threadLifecycle: string[] = [];
   readonly pendingTurns: PendingTurn[] = [];
   startCalls = 0;
   stopCalls = 0;
@@ -142,6 +168,7 @@ class FakeCodexPort implements CodexPort {
   private readonly threadStartGates = new Map<number, Deferred<void>>();
   private readonly threadStartReached = new Map<number, Deferred<void>>();
   private readonly threadStartErrors: Array<Error | undefined>;
+  private readonly threadCloseErrors: Array<Error | undefined>;
   private readonly startGates = new Map<number, Deferred<void>>();
   private readonly startReached = new Map<number, Deferred<void>>();
   private readonly startErrors: Array<Error | undefined>;
@@ -149,6 +176,7 @@ class FakeCodexPort implements CodexPort {
   private readonly selectionAvailability: boolean[];
 
   constructor(options: CompanionHarnessOptions) {
+    this.usageRecoveryProbe = options.usageRecoveryProbe;
     this.legacyExecutionResponses = [...(options.codexResponses ?? [])];
     this.responsesByRole = {
       intent: [...(options.intentResponses ?? [])],
@@ -175,6 +203,7 @@ class FakeCodexPort implements CodexPort {
     }
     this.startErrors = [...(options.codexStartErrors ?? [])];
     this.threadStartErrors = [...(options.codexThreadStartErrors ?? [])];
+    this.threadCloseErrors = [...(options.codexThreadCloseErrors ?? [])];
     this.modelResults = [...(options.modelResults ?? [])];
     this.selectionAvailability = [...(options.selectionAvailability ?? [])];
   }
@@ -244,6 +273,7 @@ class FakeCodexPort implements CodexPort {
     cwd: string;
     model: string;
     reasoningEffort: string;
+    toolAccess?: "none" | "minecraft";
   }): Promise<string> {
     const call = this.threadStartCalls++;
     const role = this.nextThreadRole;
@@ -265,6 +295,7 @@ class FakeCodexPort implements CodexPort {
     this.startedThreads.push(options);
     this.threadRoles.set(threadId, role);
     this.currentThreadIds[role] = threadId;
+    this.threadLifecycle.push(`start:${threadId}`);
     this.nextThreadRole = role === "intent" ? "execution" : "intent";
     return threadId;
   }
@@ -345,12 +376,14 @@ class FakeCodexPort implements CodexPort {
     }
     const normalized =
       typeof response === "string" ? { text: response, status: "completed" as const } : response;
-    turn.result.resolve({
+    const result = {
       threadId: turn.threadId,
       turnId: turn.turnId,
       text: normalized.text,
       status: normalized.status,
-    });
+      ...(normalized.failureKind === undefined ? {} : { failureKind: normalized.failureKind }),
+    };
+    turn.result.resolve(result);
   }
 
   releaseTurnResultFor(role: CodexThreadRole, index = 0, override?: FakeCodexResponse): void {
@@ -360,6 +393,16 @@ class FakeCodexPort implements CodexPort {
 
   async interrupt(threadId: string, turnId: string): Promise<void> {
     this.interruptions.push({ threadId, turnId });
+  }
+
+  async closeThread(threadId: string): Promise<void> {
+    this.closedThreads.push(threadId);
+    this.threadLifecycle.push(`close:${threadId}`);
+    const error = this.threadCloseErrors.shift();
+    if (error) throw error;
+    const role = this.threadRoles.get(threadId);
+    if (role && this.currentThreadIds[role] === threadId) this.currentThreadIds[role] = undefined;
+    this.threadRoles.delete(threadId);
   }
 
   async stop(): Promise<void> {
@@ -423,6 +466,24 @@ class GateStateStore extends StateStore {
 }
 
 export interface CompanionHarnessOptions {
+  localActions?: Pick<
+    CompanionServiceDependencies,
+    "survival" | "captureLocalWorld" | "explorationEnabled" | "delivery"
+  >;
+  scopedMemories?: import("../../src/memory/scopedMemoryStore.js").ScopedMemoryStore;
+  captureMemoryWorld?: (worldId: string) => () => boolean;
+  usageRecoveryProbe?: {
+    canCheck?(): boolean;
+    isCurrent(): boolean;
+    readAvailable(): Promise<boolean>;
+  };
+  logger?: CompanionServiceDependencies["logger"];
+  verifiedExperiences?: CompanionServiceDependencies["verifiedExperiences"];
+  verifiedGameVersion?: CompanionServiceDependencies["verifiedGameVersion"];
+  resourceEvidence?: ResourceEvidencePort;
+  resourceLandmarks?: CompanionServiceDependencies["resourceLandmarks"];
+  resourceMaintenance?: CompanionServiceDependencies["resourceMaintenance"];
+  dispatchLifecycleFactory?: (minecraft: FakeMinecraftPort) => ActionDispatchLifecycle;
   codexResponses?: FakeCodexResponse[];
   intentResponses?: FakeCodexResponse[];
   executionResponses?: FakeCodexResponse[];
@@ -436,6 +497,7 @@ export interface CompanionHarnessOptions {
   gatedThreadStarts?: number[];
   codexStartErrors?: Array<Error | undefined>;
   codexThreadStartErrors?: Array<Error | undefined>;
+  codexThreadCloseErrors?: Array<Error | undefined>;
   modelResults?: Array<string[] | Error>;
   selectionAvailability?: boolean[];
   persistedState?: StateToPersist;
@@ -445,6 +507,7 @@ export interface CompanionHarnessOptions {
   autonomyCanChat?: boolean;
   storageDirectory?: string;
   requestedTaskLimits?: Partial<TaskLimits>;
+  readTaskLimitPreferences?: CompanionServiceDependencies["readTaskLimitPreferences"];
   runtimeReasoningEffort?: string;
   manualConfirmationTimers?: boolean;
   confirmationTimerSetThrows?: boolean;
@@ -453,6 +516,10 @@ export interface CompanionHarnessOptions {
   compatibilityVerified?: boolean;
   safetyPresetAllows?: boolean;
   ownerIdentitySnapshot?: OwnerIdentitySnapshot;
+  farmingPreferenceStatus?: FarmingPreferenceStatus;
+  gateFarmingPermissionSetAllowed?: boolean;
+  farmObservationNow?: number;
+  directSafetyContextProvider?: () => Promise<SafetyContext>;
 }
 
 class FakeAutonomyScheduler {
@@ -536,7 +603,9 @@ export function outcome(
 export async function createCompanionHarness(options: CompanionHarnessOptions = {}) {
   const directory =
     options.storageDirectory ?? (await mkdtemp(join(tmpdir(), "whitelily-companion-")));
-  const minecraft = new FakeMinecraftPort();
+  const minecraft = Object.assign(new FakeMinecraftPort(), {
+    getResourceEvidence: () => options.resourceEvidence,
+  });
   minecraft.ownerOnline = true;
   const codex = new FakeCodexPort(options);
   const mode = new ModeManager();
@@ -580,6 +649,7 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     },
   );
   const budget = new TurnToolBudget(taskBudget);
+  let service!: CompanionService;
   const executor = new ActionExecutor(
     minecraft,
     new SafetyEngine(confirmations, undefined, (lease) => taskController.isLeaseLive(lease)),
@@ -588,10 +658,52 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     () => taskController.stop("owner_stop"),
     {
       isLeaseLive: (lease) => taskController.isLeaseLive(lease),
+      allowsTaskAction: (lease, kind) => taskController.allowsTaskAction(lease, kind),
+      walkRoute: (lease, action, origin) => taskController.walkRoute(lease, action, origin),
       reserveAdditionalTravel: (lease, horizontalTravel) =>
         taskController.reserveAdditionalTravel(lease, horizontalTravel),
     },
+    options.dispatchLifecycleFactory?.(minecraft),
+    (message) => service?.recordCompanionSay(message),
   );
+  const actionQueue = new CompanionActionQueue({
+    createId: (() => {
+      let next = 0;
+      return () => `queue-${++next}`;
+    })(),
+    now: () => new Date(),
+  });
+  let farmingPreferenceStatus = options.farmingPreferenceStatus ?? "unknown";
+  const farmingPermissionSetAllowedReached = deferred<void>();
+  const farmingPermissionSetAllowedRelease = deferred<void>();
+  const farmingPreference = {
+    snapshot: () => Object.freeze({ status: farmingPreferenceStatus }),
+    setAllowed: async (guard?: () => boolean) => {
+      if (guard?.() === false) throw new Error("farming permission authority is stale");
+      if (options.gateFarmingPermissionSetAllowed) {
+        farmingPermissionSetAllowedReached.resolve();
+        await farmingPermissionSetAllowedRelease.promise;
+      }
+      if (guard?.() === false) throw new Error("farming permission authority is stale");
+      farmingPreferenceStatus = "allowed" as const;
+      return Object.freeze({ status: farmingPreferenceStatus });
+    },
+    setDenied: async () => {
+      farmingPreferenceStatus = "denied" as const;
+      return Object.freeze({ status: farmingPreferenceStatus });
+    },
+  };
+  const actionRunner = new QueuedActionRunner({
+    queue: actionQueue,
+    executor,
+    executionContext: () => service?.queueExecutionContext() ?? null,
+    safetyContextProvider: async () => ({
+      botPosition: minecraft.currentBotPosition(),
+      spawn: { x: 0, y: 64, z: 0 },
+      owner: { ...(minecraft.world.ownerPosition ?? minecraft.world.botPosition) },
+      wheatFarmingAllowed: farmingPreferenceStatus === "allowed",
+    }),
+  });
   const autonomy = new FakeAutonomyScheduler(options.autonomyCanChat ?? true);
   let ownerIdentitySnapshot = options.ownerIdentitySnapshot
     ? { ...options.ownerIdentitySnapshot }
@@ -619,6 +731,7 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
   const budgetLeases: Array<string | undefined> = [];
   const budgetTaskLeaseIds: Array<string | undefined> = [];
   const errors: string[] = [];
+  const diagnostics: Array<{ event: string; fields: Record<string, unknown> }> = [];
   const begin = budget.begin.bind(budget);
   const end = budget.end.bind(budget);
   budget.begin = (taskLease?: TaskLease, authorization = {}) => {
@@ -640,6 +753,22 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     number,
     { callback: () => void; milliseconds: number; cleared: boolean }
   >();
+  let nextFarmingPermissionTimerId = 20_000;
+  const farmingPermissionTimers = new Map<
+    number,
+    { callback: () => void; milliseconds: number; cleared: boolean }
+  >();
+  let nextModelRetryTimerId = 25_000;
+  const modelRetryTimers = new Map<
+    number,
+    { callback: () => void; milliseconds: number; cleared: boolean }
+  >();
+  let farmObservationNow = options.farmObservationNow ?? 0;
+  let nextFarmObservationTimerId = 30_000;
+  const farmObservationTimers = new Map<
+    number,
+    { callback: () => void; milliseconds: number; cleared: boolean }
+  >();
   if (options.activeMinecraftWait) {
     minecraft.wait = async (_milliseconds, signal) => {
       activeWaitAbort = signal;
@@ -656,25 +785,46 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
       });
     };
   }
-  const service = new CompanionService({
+  service = new CompanionService({
+    ...options.localActions,
+    ...(options.verifiedExperiences === undefined
+      ? {}
+      : { verifiedExperiences: options.verifiedExperiences }),
+    ...(options.verifiedGameVersion === undefined
+      ? {}
+      : { verifiedGameVersion: options.verifiedGameVersion }),
     minecraft,
     codex,
     mode,
-    memories,
+    memories: options.scopedMemories ?? memories,
+    ...(options.scopedMemories
+      ? { captureMemoryWorld: options.captureMemoryWorld ?? (() => () => true) }
+      : {}),
     state,
     confirmations,
     executor,
+    actionQueue,
+    actionRunner,
+    farmingPreference,
+    ...(options.resourceLandmarks === undefined
+      ? {}
+      : { resourceLandmarks: options.resourceLandmarks }),
+    ...(options.resourceMaintenance === undefined
+      ? {}
+      : { resourceMaintenance: options.resourceMaintenance }),
     budget,
     taskController,
     autonomy,
-    logger: {
-      error: async (_event: string, fields: Record<string, unknown>) => {
+    logger: options.logger ?? {
+      error: async (event: string, fields: Record<string, unknown>) => {
         errors.push(String(fields.code));
+        diagnostics.push({ event, fields: structuredClone(fields) });
       },
     },
     safetyContextProvider: async () => ({
       spawn: { x: 0, y: 64, z: 0 },
       owner: { x: 0, y: 64, z: 0 },
+      wheatFarmingAllowed: farmingPreferenceStatus === "allowed",
     }),
     ownerUsername: () => "TestOwner",
     ...(ownerIdentity === undefined ? {} : { ownerIdentity }),
@@ -689,12 +839,19 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
             if (event.reason === "model_unavailable") options.onModelAuthorityLost?.();
           },
     requestedTaskLimits: options.requestedTaskLimits,
+    ...(options.readTaskLimitPreferences
+      ? { readTaskLimitPreferences: options.readTaskLimitPreferences }
+      : {}),
     ...(options.compatibilityVerified === undefined
       ? {}
-      : { compatibilityVerified: async () => options.compatibilityVerified === true }),
+      : options.readTaskLimitPreferences
+        ? { compatibilityVerified: () => options.compatibilityVerified === true }
+        : { compatibilityVerified: async () => options.compatibilityVerified === true }),
     ...(options.safetyPresetAllows === undefined
       ? {}
-      : { safetyPresetAllows: async () => options.safetyPresetAllows === true }),
+      : options.readTaskLimitPreferences
+        ? { safetyPresetAllows: () => options.safetyPresetAllows === true }
+        : { safetyPresetAllows: async () => options.safetyPresetAllows === true }),
     setTimer: (callback) => {
       const id = nextTimerId++;
       mergeTimers.set(id, callback);
@@ -703,6 +860,34 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     clearTimer: (timer) => {
       mergeTimers.delete(timer as unknown as number);
     },
+    setFarmingPermissionTimer: (callback, milliseconds) => {
+      const id = nextFarmingPermissionTimerId++;
+      farmingPermissionTimers.set(id, { callback, milliseconds, cleared: false });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearFarmingPermissionTimer: (timer) => {
+      const record = farmingPermissionTimers.get(timer as unknown as number);
+      if (record) record.cleared = true;
+    },
+    setModelRetryTimer: (callback, milliseconds) => {
+      const id = nextModelRetryTimerId++;
+      modelRetryTimers.set(id, { callback, milliseconds, cleared: false });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearModelRetryTimer: (timer) => {
+      const record = modelRetryTimers.get(timer as unknown as number);
+      if (record) record.cleared = true;
+    },
+    setFarmObservationTimer: (callback, milliseconds) => {
+      const id = nextFarmObservationTimerId++;
+      farmObservationTimers.set(id, { callback, milliseconds, cleared: false });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    },
+    clearFarmObservationTimer: (timer) => {
+      const record = farmObservationTimers.get(timer as unknown as number);
+      if (record) record.cleared = true;
+    },
+    farmObservationNow: () => farmObservationNow,
     ...(options.manualConfirmationTimers
       ? {
           confirmationNow: () => new Date(),
@@ -727,14 +912,29 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     requestedTaskLimits?: Partial<TaskLimits>;
   });
   const tools = createToolRegistry({
+    craftingProgress: (request, lease) => service.craftingProgress(request, lease),
+    preparePublicSpeech: (input) => service.preparePublicSpeech(input),
+    onQueryFact: (input) => service.observeQueryFact(input),
+    askOwner: (input) => service.askOwner(input),
     minecraft,
     executor,
     budget,
-    safetyContextProvider: async () => ({
-      spawn: { x: 0, y: 64, z: 0 },
-      owner: { x: 0, y: 64, z: 0 },
-    }),
+    safetyContextProvider:
+      options.directSafetyContextProvider ??
+      (async () => ({
+        spawn: { x: 0, y: 64, z: 0 },
+        owner: { x: 0, y: 64, z: 0 },
+        wheatFarmingAllowed: farmingPreferenceStatus === "allowed",
+      })),
     ownerUsername: () => "TestOwner",
+    latestSnapshot: () => minecraft.world,
+    onImmatureWheatObserved: (position) => service.observeImmatureWheat(position),
+    onMatureWheatSearch: (observation) => service.observeMatureWheatSearch(observation),
+    isActionAllowedForTimeoutFallback: (input) => service.isActionAllowedForTimeoutFallback(input),
+    isDirectActionAllowedForFarmingPermission: (input) =>
+      service.isDirectActionAllowedForFarmingPermission(input),
+    actionQueue,
+    worldGeneration: () => service.queueExecutionContext()?.worldGeneration ?? 0,
   });
   return {
     directory,
@@ -746,6 +946,11 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     savedStates: state.savedStates,
     confirmations,
     executor,
+    actionQueue,
+    actionRunner,
+    currentFarmingPreferenceStatus: () => farmingPreferenceStatus,
+    untilFarmingPermissionSetAllowed: () => farmingPermissionSetAllowedReached.promise,
+    releaseFarmingPermissionSetAllowed: () => farmingPermissionSetAllowedRelease.resolve(),
     budget,
     taskController,
     taskAuditEvents,
@@ -757,6 +962,7 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
     budgetTaskLeaseIds,
     autonomy,
     errors,
+    diagnostics,
     service,
     tools,
     setOwnerIdentitySnapshot: (snapshot: OwnerIdentitySnapshot) => {
@@ -850,6 +1056,51 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
       taskDeadlineCallback = undefined;
       callback();
     },
+    farmingPermissionTimerRecords: () =>
+      [...farmingPermissionTimers.entries()].map(([id, record]) => ({
+        id,
+        milliseconds: record.milliseconds,
+        cleared: record.cleared,
+      })),
+    fireFarmingPermissionTimer: (id: number, includeCleared = false) => {
+      const record = farmingPermissionTimers.get(id);
+      if (!record || (record.cleared && !includeCleared)) {
+        throw new Error("no matching farming permission timer is pending");
+      }
+      record.cleared = true;
+      record.callback();
+    },
+    modelRetryTimerRecords: () =>
+      [...modelRetryTimers.entries()].map(([id, record]) => ({
+        id,
+        milliseconds: record.milliseconds,
+        cleared: record.cleared,
+      })),
+    fireModelRetryTimer: (id: number, includeCleared = false) => {
+      const record = modelRetryTimers.get(id);
+      if (!record || (record.cleared && !includeCleared)) {
+        throw new Error("no matching model retry timer is pending");
+      }
+      record.cleared = true;
+      record.callback();
+    },
+    farmObservationTimerRecords: () =>
+      [...farmObservationTimers.entries()].map(([id, record]) => ({
+        id,
+        milliseconds: record.milliseconds,
+        cleared: record.cleared,
+      })),
+    setFarmObservationNow: (now: number) => {
+      farmObservationNow = now;
+    },
+    fireFarmObservationTimer: (id: number, includeCleared = false) => {
+      const record = farmObservationTimers.get(id);
+      if (!record || (record.cleared && !includeCleared)) {
+        throw new Error("no matching farm observation timer is pending");
+      }
+      record.cleared = true;
+      record.callback();
+    },
     confirmationTimerRecords: () =>
       [...confirmationTimers.entries()].map(([id, record]) => ({
         id,
@@ -877,6 +1128,14 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
           ).activeIntentTurns.size === 0,
         "owner intent work to settle",
       );
+    },
+    untilExecutionSettled: async () => {
+      const execution = service as unknown as { executionTurnTail: Promise<void> };
+      while (true) {
+        const tail = execution.executionTurnTail;
+        await tail;
+        if (execution.executionTurnTail === tail) return;
+      }
     },
     untilActiveWaitStarted: async () => {
       await waitForCondition(() => activeWaitAbort !== undefined, "Minecraft wait action to start");

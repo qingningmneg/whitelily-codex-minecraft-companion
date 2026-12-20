@@ -8,14 +8,22 @@ import {
   type DesktopEvent,
 } from "../../../src/desktop/desktopProtocol.js";
 import type { RuntimeSnapshot } from "../../../src/runtime/runtimeEvents.js";
+import { parseAvatarModelId } from "../../../src/avatar/avatarModelSchemas.js";
+import type {
+  AvatarAppearanceListItem,
+  AvatarModelCatalogSnapshot,
+} from "../../../src/avatar/avatarModelTypes.js";
 import {
   parseMinecraftJavaUsername,
   type OwnerIdentitySnapshot,
 } from "../../../src/identity/ownerIdentity.js";
 import { DocumentStoreError } from "../../../src/storage/documentStore.js";
+import { autoConnectPreferenceInputSchema } from "../../../src/desktop/autoConnectPreference.js";
+import type { AutoConnectPreferences } from "./autoConnectPreferences.js";
 import type { ConfirmedWorldBinding } from "../../../src/world/worldProfileStore.js";
 import type { ExternalUrlPolicy } from "./externalUrlPolicy.js";
 import type { Pcl2Candidate } from "./discovery/pcl2Discovery.js";
+import { isOpaqueLanId } from "./discovery/lanCandidateStore.js";
 import type {
   ConfirmedConnectionProof,
   ConfirmedLanSession,
@@ -23,17 +31,26 @@ import type {
   LanCandidate,
 } from "./discovery/lanDetector.js";
 import {
+  parseModelProviderInput,
+  parseModelProviderStatus,
   parseConfirmedLanSession,
+  parseAvatarCatalogSnapshot,
+  parseAvatarImportResult,
   parseDesktopRendererEvent,
   parseLanCandidates,
+  parseMinecraftComponentStatus,
   parseOwnerIdentityAuthoritySnapshot,
   parseOwnerIdentitySnapshot,
   parsePcl2Candidates,
   parseRuntimeSnapshot,
+  isAvatarIpcErrorCode,
   WHITE_LILY_IPC_CHANNELS,
+  type AvatarIpcErrorCode,
+  type AvatarIpcResult,
   type DesktopRendererEvent,
   type OwnerIdentityAuthoritySnapshot,
 } from "../src/desktopApi.js";
+import type { MinecraftComponentId, MinecraftComponentManager } from "./minecraftComponents.js";
 
 type IpcHandler = (event: unknown, ...args: unknown[]) => unknown;
 
@@ -61,6 +78,7 @@ export interface IpcRegistryOptions {
   supervisor: IpcSupervisor;
   publishRuntime: (event: DesktopRendererEvent) => void;
   publishOwnerIdentity: (owner: OwnerIdentityAuthoritySnapshot) => void;
+  publishAvatarModels?: (snapshot: AvatarModelCatalogSnapshot) => void;
   externalUrlPolicy: ExternalUrlPolicy;
   openExternal(url: string): Promise<unknown>;
   pcl2Discovery: {
@@ -70,7 +88,10 @@ export interface IpcRegistryOptions {
     detectLanCandidates(): Promise<readonly LanCandidate[]>;
     confirmLanCandidate(
       candidateId: string,
-      applyProof: (proof: ConfirmedConnectionProof) => Promise<ConfiguredConnectionResult>,
+      applyProof: (
+        proof: ConfirmedConnectionProof,
+        lanSessionFingerprint?: string,
+      ) => Promise<ConfiguredConnectionResult>,
     ): Promise<ConfirmedLanSession>;
     validateConfirmedSession(): Promise<boolean>;
     stop(): void;
@@ -78,9 +99,21 @@ export interface IpcRegistryOptions {
   worldAuthority?: {
     redeem(proof: ConfirmedConnectionProof): Promise<ConfirmedWorldBinding>;
   };
+  minecraftComponentManager?: MinecraftComponentManager;
+  autoConnectPreferences?: Pick<AutoConnectPreferences, "read" | "set">;
   startupSettings?: {
     read(): { enabled: boolean; available: boolean };
     set(enabled: boolean): { enabled: boolean; available: boolean };
+  };
+  modelProvider?: Pick<
+    import("./modelProviderPreferences.js").ModelProviderPreferences,
+    "read" | "set"
+  >;
+  requestApplicationRestart?(): Promise<void>;
+  modelProviderKey?: {
+    read(): Promise<{ configured: boolean; available: boolean }>;
+    set(apiKey: string): Promise<{ configured: boolean; available: boolean }>;
+    clear(): Promise<{ configured: boolean; available: boolean }>;
   };
   closeToTraySettings?: {
     read(): Promise<{ revision: number; enabled: boolean }>;
@@ -88,6 +121,16 @@ export interface IpcRegistryOptions {
       expectedRevision: number,
       enabled: boolean,
     ): Promise<{ revision: number; enabled: boolean }>;
+  };
+  requestApplicationQuit?: () => Promise<void>;
+  avatarModels?: {
+    list(): Promise<AvatarModelCatalogSnapshot>;
+    importFromPicker(): Promise<
+      | { readonly status: "cancelled" }
+      | { readonly status: "imported"; readonly model: AvatarAppearanceListItem }
+    >;
+    switchTo(modelId: string): Promise<AvatarModelCatalogSnapshot>;
+    subscribe(listener: (snapshot: AvatarModelCatalogSnapshot) => void): () => void;
   };
   exportSerialized?(serialized: string): Promise<{ status: "cancelled" | "saved" }>;
   exportDiagnostic?(
@@ -126,6 +169,7 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
   >;
   const registeredChannels: string[] = [];
   let unsubscribe = (): void => undefined;
+  let unsubscribeAvatarModels = (): void => undefined;
   const inFlightOpens = new Map<string, LoginOpenOperation>();
   let activeLogin: LoginOpenOperation | undefined;
   let loginGeneration = 0;
@@ -254,6 +298,7 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
     if (cleaned) return;
     cleaned = true;
     unsubscribe();
+    unsubscribeAvatarModels();
     stopLanMonitor();
     invalidateActiveLogin();
     inFlightOpens.clear();
@@ -284,6 +329,17 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return parseRuntimeSnapshot(await options.supervisor.emergencyStop());
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.emergencyStop);
+    if (options.requestApplicationQuit) {
+      options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.quitApplication, async (_event, ...args) => {
+        validateNoIpcInput(args);
+        try {
+          await options.requestApplicationQuit?.();
+        } catch {
+          throw new Error("WhiteLily application quit failed");
+        }
+      });
+      registeredChannels.push(WHITE_LILY_IPC_CHANNELS.quitApplication);
+    }
     options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.readOwnerIdentity, async (_event, ...args) => {
       validateNoIpcInput(args);
       const command = { kind: "read_owner_identity" } as const;
@@ -354,6 +410,20 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return parseDesktopCommandResult(command, await options.supervisor.request(command));
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.listModels);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.migrateModelPreference,
+      async (_event, ...args) => {
+        if (args.length !== 1) throw new Error("invalid IPC input");
+        const command = parseDesktopRequest({
+          version: 1,
+          id: "ipc",
+          command: { kind: "migrate_model_preference", candidate: args[0] },
+        }).command;
+        if (command.kind !== "migrate_model_preference") throw new Error("invalid IPC input");
+        return parseDesktopCommandResult(command, await options.supervisor.request(command));
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.migrateModelPreference);
     options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.selectModel, async (_event, ...args) => {
       if (args.length !== 1) throw new Error("invalid IPC input");
       const command = parseDesktopRequest({
@@ -365,6 +435,49 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return parseDesktopCommandResult(command, await options.supervisor.request(command));
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.selectModel);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.sendOwnerMessage, async (_event, ...args) => {
+      if (args.length !== 1 && args.length !== 2) throw new Error("invalid IPC input");
+      const command = parseDesktopRequest({
+        version: 1,
+        id: "ipc",
+        command: {
+          kind: "submit_owner_message",
+          text: args[0],
+          ...(args.length === 2 ? { expectedTaskId: args[1] } : {}),
+        },
+      }).command;
+      if (command.kind !== "submit_owner_message") throw new Error("invalid IPC input");
+      return parseDesktopCommandResult(command, await options.supervisor.request(command));
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.sendOwnerMessage);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.requestCompanionRecovery,
+      async (_event, ...args) => {
+        if (args.length !== 1) throw new Error("invalid IPC input");
+        const command = parseDesktopRequest({
+          version: 1,
+          id: "ipc",
+          command: { kind: "request_companion_recovery", expectedRevision: args[0] },
+        }).command;
+        if (command.kind !== "request_companion_recovery") throw new Error("invalid IPC input");
+        return parseDesktopCommandResult(command, await options.supervisor.request(command));
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.requestCompanionRecovery);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.readCompanionTranscript,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        const command = parseDesktopRequest({
+          version: 1,
+          id: "ipc",
+          command: { kind: "read_companion_transcript" },
+        }).command;
+        if (command.kind !== "read_companion_transcript") throw new Error("invalid IPC input");
+        return parseDesktopCommandResult(command, await options.supervisor.request(command));
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readCompanionTranscript);
     options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.discoverPcl2, async (_event, ...args) => {
       validateNoIpcInput(args);
       return parsePcl2Candidates(await options.pcl2Discovery.discoverPcl2());
@@ -375,6 +488,45 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return parseLanCandidates(await options.lanDetector.detectLanCandidates());
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.detectLanCandidates);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.getMinecraftComponentStatus,
+      async (_event, ...args) => {
+        const candidateId = parseMinecraftComponentCandidateArgs(args);
+        if (!options.minecraftComponentManager) {
+          throw new Error("Minecraft component manager is unavailable");
+        }
+        return parseMinecraftComponentStatus(
+          await options.minecraftComponentManager.status(candidateId),
+        );
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.getMinecraftComponentStatus);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.installMinecraftComponents,
+      async (_event, ...args) => {
+        const { candidateId, selection } = parseMinecraftComponentOperationArgs(args);
+        if (!options.minecraftComponentManager) {
+          throw new Error("Minecraft component manager is unavailable");
+        }
+        return parseMinecraftComponentStatus(
+          await options.minecraftComponentManager.install(candidateId, selection),
+        );
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.installMinecraftComponents);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.removeMinecraftComponents,
+      async (_event, ...args) => {
+        const { candidateId, selection } = parseMinecraftComponentOperationArgs(args);
+        if (!options.minecraftComponentManager) {
+          throw new Error("Minecraft component manager is unavailable");
+        }
+        return parseMinecraftComponentStatus(
+          await options.minecraftComponentManager.remove(candidateId, selection),
+        );
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.removeMinecraftComponents);
     options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.confirmLanCandidate, async (_event, ...args) => {
       if (
         args.length !== 1 ||
@@ -385,15 +537,22 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       }
       let appliedProof: ConfirmedConnectionProof | undefined;
       const confirmed = parseConfirmedLanSession(
-        await options.lanDetector.confirmLanCandidate(args[0], async (proof) => {
-          const command = { kind: "set_confirmed_connection", proof } as const;
-          const configured = parseDesktopCommandResult(
-            command,
-            await options.supervisor.request(command),
-          );
-          appliedProof = proof;
-          return configured;
-        }),
+        await options.lanDetector.confirmLanCandidate(
+          args[0],
+          async (proof, lanSessionFingerprint) => {
+            const command = {
+              kind: "set_confirmed_connection",
+              proof,
+              ...(lanSessionFingerprint === undefined ? {} : { lanSessionFingerprint }),
+            } as const;
+            const configured = parseDesktopCommandResult(
+              command,
+              await options.supervisor.request(command),
+            );
+            appliedProof = proof;
+            return configured;
+          },
+        ),
       );
       // `confirmLanCandidate` only resolves after the child accepted this proof.
       // The main process retains it privately for a single later world bind.
@@ -507,6 +666,28 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setMemoryScope);
     options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.readTaskLimitPreferences,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        const command = { kind: "read_task_limit_preferences" } as const;
+        return parseDesktopCommandResult(command, await options.supervisor.request(command));
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readTaskLimitPreferences);
+    for (const [channel, kind] of [
+      [WHITE_LILY_IPC_CHANNELS.saveTaskLimitPreferences, "save_task_limit_preferences"],
+      [WHITE_LILY_IPC_CHANNELS.adjustTaskLimits, "adjust_task_limits"],
+      [WHITE_LILY_IPC_CHANNELS.previewLegacyMaintenance, "preview_legacy_maintenance"],
+      [WHITE_LILY_IPC_CHANNELS.commitLegacyMaintenance, "commit_legacy_maintenance"],
+      [WHITE_LILY_IPC_CHANNELS.cancelLegacyMaintenance, "cancel_legacy_maintenance"],
+    ] as const) {
+      options.ipcMain.handle(channel, async (_event, ...args) => {
+        const command = parseSingleObjectCommand(kind, args);
+        return parseDesktopCommandResult(command, await options.supervisor.request(command));
+      });
+      registeredChannels.push(channel);
+    }
+    options.ipcMain.handle(
       WHITE_LILY_IPC_CHANNELS.previewMemoryMigration,
       async (_event, ...args) => {
         if (args.length !== 1) throw new Error("invalid IPC input");
@@ -594,6 +775,60 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return options.startupSettings.set(enabled);
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setStartupSetting);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.readModelProvider, async (_event, ...args) => {
+      validateNoIpcInput(args);
+      if (!options.modelProvider) throw new Error("model provider unavailable");
+      try {
+        return parseModelProviderStatus(await options.modelProvider.read());
+      } catch {
+        throw new Error("model provider read failed");
+      }
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readModelProvider);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.setModelProvider, async (_event, ...args) => {
+      if (args.length !== 1 || !options.modelProvider) throw new Error("invalid IPC input");
+      const input = parseModelProviderInput(args[0]);
+      try {
+        return parseModelProviderStatus(await options.modelProvider.set(input));
+      } catch {
+        throw new Error("model provider save failed");
+      }
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setModelProvider);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.restartApplication, async (_event, ...args) => {
+      validateNoIpcInput(args);
+      if (!options.requestApplicationRestart) throw new Error("restart unavailable");
+      try {
+        await options.requestApplicationRestart();
+      } catch {
+        throw new Error("WhiteLily application restart failed");
+      }
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.restartApplication);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.readModelProviderKey,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        if (!options.modelProviderKey) throw new Error("model provider key is unavailable");
+        return options.modelProviderKey.read();
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readModelProviderKey);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.setModelProviderKey, async (_event, ...args) => {
+      const apiKey = parseModelProviderKeyInput(args);
+      if (!options.modelProviderKey) throw new Error("model provider key is unavailable");
+      return options.modelProviderKey.set(apiKey);
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setModelProviderKey);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.clearModelProviderKey,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        if (!options.modelProviderKey) throw new Error("model provider key is unavailable");
+        return options.modelProviderKey.clear();
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.clearModelProviderKey);
     options.ipcMain.handle(
       WHITE_LILY_IPC_CHANNELS.readCloseToTraySetting,
       async (_event, ...args) => {
@@ -619,6 +854,73 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       },
     );
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setCloseToTraySetting);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.readAutoConnectPreference,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        if (!options.autoConnectPreferences)
+          throw new Error("auto-connect preference is unavailable");
+        return options.autoConnectPreferences.read();
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readAutoConnectPreference);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference,
+      async (_event, ...args) => {
+        if (args.length !== 1) throw new Error("invalid IPC input");
+        const input = autoConnectPreferenceInputSchema.parse(args[0]);
+        if (!options.autoConnectPreferences)
+          throw new Error("auto-connect preference is unavailable");
+        return options.autoConnectPreferences.set(input);
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference);
+    if (options.avatarModels) {
+      options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.listAvatarModels, async (_event, ...args) => {
+        validateNoIpcInput(args);
+        try {
+          return avatarIpcSuccess(parseAvatarCatalogSnapshot(await options.avatarModels?.list()));
+        } catch (error) {
+          return avatarIpcFailure(error, "AVATAR_CATALOG_INVALID");
+        }
+      });
+      registeredChannels.push(WHITE_LILY_IPC_CHANNELS.listAvatarModels);
+      options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.importAvatarModel, async (_event, ...args) => {
+        validateNoIpcInput(args);
+        try {
+          return avatarIpcSuccess(
+            parseAvatarImportResult(await options.avatarModels?.importFromPicker()),
+          );
+        } catch (error) {
+          return avatarIpcFailure(error, "AVATAR_IMPORT_FAILED");
+        }
+      });
+      registeredChannels.push(WHITE_LILY_IPC_CHANNELS.importAvatarModel);
+      options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.switchAvatarModel, async (_event, ...args) => {
+        if (args.length !== 1) throw new Error("invalid avatar model selection");
+        let modelId: string;
+        try {
+          modelId = parseAvatarModelId(args[0]);
+        } catch {
+          throw new Error("invalid avatar model selection");
+        }
+        try {
+          return avatarIpcSuccess(
+            parseAvatarCatalogSnapshot(await options.avatarModels?.switchTo(modelId)),
+          );
+        } catch (error) {
+          return avatarIpcFailure(error, "AVATAR_SWITCH_FAILED");
+        }
+      });
+      registeredChannels.push(WHITE_LILY_IPC_CHANNELS.switchAvatarModel);
+      unsubscribeAvatarModels = options.avatarModels.subscribe((snapshot) => {
+        try {
+          options.publishAvatarModels?.(parseAvatarCatalogSnapshot(snapshot));
+        } catch {
+          // Invalid avatar catalog events remain private to the main process.
+        }
+      });
+    }
     unsubscribe = options.supervisor.subscribe((value, context) => {
       let event: DesktopEvent["event"];
       try {
@@ -665,8 +967,82 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
   }
 }
 
+function avatarIpcSuccess<T>(value: T): AvatarIpcResult<T> {
+  return { status: "success", value };
+}
+
+function avatarIpcFailure(error: unknown, fallback: AvatarIpcErrorCode): AvatarIpcResult<never> {
+  let code = fallback;
+  if (error && typeof error === "object") {
+    try {
+      const candidate = Reflect.get(error, "code");
+      if (isAvatarIpcErrorCode(candidate)) code = candidate;
+    } catch {
+      // Error details stay in the main process; the renderer receives only the fallback code.
+    }
+  }
+  return { status: "error", code };
+}
+
 function validateNoIpcInput(args: readonly unknown[]): void {
   if (args.length !== 0) throw new Error("invalid IPC input");
+}
+
+function parseMinecraftComponentCandidateArgs(args: readonly unknown[]): string {
+  if (args.length !== 1 || !isOpaqueLanId(args[0])) throw new Error("invalid IPC input");
+  return args[0];
+}
+
+function parseMinecraftComponentOperationArgs(args: readonly unknown[]): {
+  readonly candidateId: string;
+  readonly selection: readonly MinecraftComponentId[];
+} {
+  if (args.length !== 2 || !isOpaqueLanId(args[0])) throw new Error("invalid IPC input");
+  const selection = readMinecraftComponentSelection(args[1]);
+  return Object.freeze({ candidateId: args[0], selection });
+}
+
+function readMinecraftComponentSelection(value: unknown): readonly MinecraftComponentId[] {
+  if (!Array.isArray(value) || value.length > 2) throw new Error("invalid IPC input");
+  let prototype: object | null;
+  let descriptors: PropertyDescriptorMap;
+  try {
+    prototype = Object.getPrototypeOf(value) as object | null;
+    descriptors = Object.getOwnPropertyDescriptors(value) as unknown as PropertyDescriptorMap;
+  } catch {
+    throw new Error("invalid IPC input");
+  }
+  const expectedKeys = [
+    ...Array.from({ length: value.length }, (_unused, index) => String(index)),
+    "length",
+  ];
+  const keys = Reflect.ownKeys(descriptors);
+  if (
+    prototype !== Array.prototype ||
+    keys.length !== expectedKeys.length ||
+    keys.some((key) => typeof key !== "string" || !expectedKeys.includes(key)) ||
+    descriptors.length?.value !== value.length
+  ) {
+    throw new Error("invalid IPC input");
+  }
+  const result: MinecraftComponentId[] = [];
+  const selected = new Set<MinecraftComponentId>();
+  for (let index = 0; index < value.length; index += 1) {
+    const descriptor = descriptors[String(index)];
+    if (!descriptor || !Object.hasOwn(descriptor, "value") || descriptor.enumerable !== true) {
+      throw new Error("invalid IPC input");
+    }
+    const component = descriptor.value;
+    if (
+      (component !== "bridge" && component !== "avatar") ||
+      selected.has(component as MinecraftComponentId)
+    ) {
+      throw new Error("invalid IPC input");
+    }
+    selected.add(component);
+    result.push(component);
+  }
+  return Object.freeze(result);
 }
 
 function parseSingleObjectCommand<
@@ -682,6 +1058,11 @@ function parseSingleObjectCommand<
     | "pin_memory"
     | "update_safety_profile"
     | "commit_memory_migration"
+    | "save_task_limit_preferences"
+    | "adjust_task_limits"
+    | "preview_legacy_maintenance"
+    | "commit_legacy_maintenance"
+    | "cancel_legacy_maintenance"
   >,
 >(kind: K, args: readonly unknown[]): Extract<DesktopCommand, { kind: K }> {
   if (
@@ -701,7 +1082,15 @@ function parseSingleObjectCommand<
   } catch {
     throw new Error("invalid IPC input");
   }
-  const input: Record<string, unknown> = {};
+  const nestedInput =
+    kind === "save_task_limit_preferences" ||
+    kind === "adjust_task_limits" ||
+    kind === "preview_legacy_maintenance" ||
+    kind === "commit_legacy_maintenance" ||
+    kind === "cancel_legacy_maintenance";
+  const input: Record<string, unknown> = nestedInput
+    ? (Object.create(null) as Record<string, unknown>)
+    : {};
   for (const key of Reflect.ownKeys(descriptors)) {
     if (typeof key !== "string") throw new Error("invalid IPC input");
     const descriptor = descriptors[key]!;
@@ -714,7 +1103,7 @@ function parseSingleObjectCommand<
     const command = parseDesktopRequest({
       version: DESKTOP_PROTOCOL_VERSION,
       id: "ipc",
-      command: { kind, ...input },
+      command: nestedInput ? { kind, input } : { kind, ...input },
     }).command;
     if (command.kind !== kind) throw new Error("invalid IPC input");
     if (command.kind === "update_owner_identity") {
@@ -724,6 +1113,14 @@ function parseSingleObjectCommand<
   } catch {
     throw new Error("invalid IPC input");
   }
+}
+
+function parseModelProviderKeyInput(args: readonly unknown[]): string {
+  const [apiKey] = args;
+  if (args.length !== 1 || typeof apiKey !== "string") {
+    throw new Error("invalid model provider key");
+  }
+  return apiKey;
 }
 
 function parseBooleanIpcInput(args: readonly unknown[]): boolean {

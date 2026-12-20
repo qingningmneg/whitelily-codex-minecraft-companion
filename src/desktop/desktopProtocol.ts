@@ -1,7 +1,15 @@
 import { z } from "zod";
+import { modelIssueSchema } from "../codex/modelIssue.js";
 import type { AccountSnapshot } from "../codex/accountService.js";
 import type { ModelCatalogSnapshot, ModelSelection } from "../codex/modelCatalog.js";
+import { MODEL_ID_PATTERN } from "../codex/modelId.js";
 import type { RuntimeEvent, RuntimeSnapshot } from "../runtime/runtimeEvents.js";
+import { backpackSchema } from "../runtime/backpack.js";
+import {
+  completeTaskLimitsSchema,
+  taskLimitAdjustmentSchema,
+  taskLimitOverridesSchema,
+} from "../safety/taskLimitPreferences.js";
 import type { OwnerIdentitySnapshot } from "../identity/ownerIdentity.js";
 import {
   behaviorModeSettingsSchema,
@@ -17,6 +25,16 @@ import {
   worldProfileSchema,
   type WorldProfile,
 } from "../world/worldProfileSchema.js";
+import { DIAGNOSTIC_ACTION_ERROR_CODES } from "../diagnostics/diagnosticManifest.js";
+import {
+  legacyMaintenancePreviewInputSchema,
+  legacyMaintenancePreviewResultSchema,
+  legacyMaintenanceCommitInputSchema,
+  legacyMaintenanceCommitResultSchema,
+  legacyMaintenanceCancelInputSchema,
+  type LegacyMaintenancePreviewResult,
+  type LegacyMaintenanceCommitResult,
+} from "../resources/legacyMaintenanceReviewTypes.js";
 
 export const DESKTOP_PROTOCOL_VERSION = 1 as const;
 export const MAX_DESKTOP_LINE_BYTES = 1_048_576;
@@ -42,7 +60,7 @@ const ownerUsernameSchema = z
   .string()
   .regex(/^[A-Za-z0-9_]{3,16}$/u)
   .refine((value) => value !== "YourMcName");
-const modelTokenSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/u);
+const modelTokenSchema = z.string().regex(MODEL_ID_PATTERN);
 const reasoningEffortSchema = z.string().regex(/^[A-Za-z][A-Za-z0-9_-]{0,63}$/u);
 const attemptIdSchema = z.string().regex(/^[A-Za-z0-9_-]{16,128}$/u);
 const connectionNonceSchema = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u);
@@ -60,6 +78,7 @@ const taskStopReasonSchema = z.enum([
   "world_changed",
   "owner_changed",
   "model_unavailable",
+  "model_changed",
   "process_exit",
 ]);
 
@@ -103,6 +122,40 @@ const publicTaskSnapshotSchema = z
   })
   .strict();
 
+const canonicalIsoTimeSchema = boundedPublicString(64).refine((value) => {
+  const parsed = new Date(value);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString() === value;
+});
+
+const runtimeActionQueueItemSchema = z
+  .object({
+    index: z.number().int().positive().safe(),
+    kind: boundedPublicString(64).refine((value) => value.trim().length > 0),
+    summary: boundedPublicString(160),
+    status: z.enum([
+      "waiting",
+      "running",
+      "suspended",
+      "waiting_permission",
+      "completed",
+      "failed",
+      "cancelled",
+    ]),
+    retryCount: finiteNonnegativeInteger,
+    enqueuedAt: canonicalIsoTimeSchema,
+    startedAt: canonicalIsoTimeSchema.optional(),
+    endedAt: canonicalIsoTimeSchema.optional(),
+    reason: boundedPublicString(240).optional(),
+  })
+  .strict();
+
+const runtimeActionQueueProjectionSchema = z
+  .object({
+    goal: boundedPublicString(160).nullable(),
+    items: z.array(runtimeActionQueueItemSchema).max(256),
+  })
+  .strict();
+
 const minecraftStateSchema = z
   .object({
     state: z.enum(["disconnected", "connecting", "connected", "reconnecting"]),
@@ -113,9 +166,36 @@ const minecraftStateSchema = z
 const codexStateSchema = z
   .object({
     state: z.enum(["stopped", "starting", "ready", "failed"]),
-    model: safeTokenSchema.nullable(),
+    model: modelTokenSchema.nullable(),
   })
   .strict();
+
+const workspaceVersionSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/u);
+const actionCapabilitySnapshotSchema = z.discriminatedUnion("state", [
+  z
+    .object({
+      state: z.literal("starting"),
+      workspaceVersion: workspaceVersionSchema,
+    })
+    .strict(),
+  z
+    .object({
+      state: z.literal("ready"),
+      workspaceVersion: workspaceVersionSchema,
+      mcpListening: z.literal(true),
+      discoveredToolCount: finiteNonnegativeInteger,
+    })
+    .strict(),
+  z
+    .object({
+      state: z.literal("failed"),
+      workspaceVersion: workspaceVersionSchema.nullable(),
+      mcpListening: z.boolean(),
+      discoveredToolCount: finiteNonnegativeInteger,
+      errorCode: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/u),
+    })
+    .strict(),
+]);
 
 const publicErrorSchema = z
   .object({
@@ -130,7 +210,9 @@ const runtimeSnapshotSchema = z
     lifecycle: z.enum(["idle", "starting", "running", "stopping", "stopped", "failed"]),
     minecraft: minecraftStateSchema,
     codex: codexStateSchema,
+    actions: actionCapabilitySnapshotSchema.nullable(),
     task: publicTaskSnapshotSchema.nullable(),
+    actionQueue: runtimeActionQueueProjectionSchema,
     lastError: publicErrorSchema.nullable(),
   })
   .strict();
@@ -173,9 +255,23 @@ const runtimeEventSchema = z.discriminatedUnion("kind", [
     .strict(),
   z
     .object({
+      kind: z.literal("actions"),
+      revision: runtimeRevisionSchema,
+      state: actionCapabilitySnapshotSchema.nullable(),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("task"),
       revision: runtimeRevisionSchema,
       task: publicTaskSnapshotSchema.nullable(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("action_queue"),
+      revision: runtimeRevisionSchema,
+      actionQueue: runtimeActionQueueProjectionSchema,
     })
     .strict(),
   z
@@ -253,6 +349,7 @@ const modelCatalogSnapshotSchema = z
   .object({
     models: z.array(availableModelSchema).max(256),
     selection: modelSelectionSchema,
+    legacyMigrationCompleted: z.boolean(),
   })
   .strict();
 
@@ -394,9 +491,19 @@ const diagnosticOmissions = [
   "raw-chat",
 ] as const;
 const diagnosticSha256Schema = z.string().regex(/^[a-f0-9]{64}$/u);
+const diagnosticActionCapabilitySchema = z
+  .object({
+    workspaceVersion: workspaceVersionSchema.nullable(),
+    state: z.enum(["starting", "ready", "failed"]),
+    mcpListening: z.boolean(),
+    discoveredToolCount: finiteNonnegativeInteger,
+    errorCode: z.enum(DIAGNOSTIC_ACTION_ERROR_CODES).nullable(),
+  })
+  .strict();
 export const diagnosticPreviewSchema = z
   .object({
     exportId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u),
+    actionCapability: diagnosticActionCapabilitySchema,
     files: z
       .array(
         z
@@ -430,8 +537,21 @@ const preparedDiagnosticArchiveSchema = z
   .strict();
 
 export const stopTaskCommandSchema = z.object({ kind: z.literal("stop_task") }).strict();
+const legacyMaintenanceCancelResultSchema = z.strictObject({ cancelled: z.literal(true) });
 
 const desktopCommandSchema = z.discriminatedUnion("kind", [
+  z.strictObject({
+    kind: z.literal("preview_legacy_maintenance"),
+    input: legacyMaintenancePreviewInputSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("commit_legacy_maintenance"),
+    input: legacyMaintenanceCommitInputSchema,
+  }),
+  z.strictObject({
+    kind: z.literal("cancel_legacy_maintenance"),
+    input: legacyMaintenanceCancelInputSchema,
+  }),
   z.object({ kind: z.literal("get_status") }).strict(),
   z.object({ kind: z.literal("read_owner_identity") }).strict(),
   z
@@ -525,6 +645,12 @@ const desktopCommandSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("list_models") }).strict(),
   z
     .object({
+      kind: z.literal("migrate_model_preference"),
+      candidate: modelSelectionInputSchema.nullable(),
+    })
+    .strict(),
+  z
+    .object({
       kind: z.literal("select_model"),
       selection: modelSelectionInputSchema,
     })
@@ -533,6 +659,10 @@ const desktopCommandSchema = z.discriminatedUnion("kind", [
     .object({
       kind: z.literal("set_confirmed_connection"),
       proof: confirmedConnectionProofSchema,
+      lanSessionFingerprint: z
+        .string()
+        .regex(/^[A-Za-z0-9_-]{43}$/u)
+        .optional(),
     })
     .strict(),
   z
@@ -578,7 +708,48 @@ const desktopCommandSchema = z.discriminatedUnion("kind", [
       scope: memoryScopeSchema,
     })
     .strict(),
+  z
+    .object({
+      kind: z.literal("submit_owner_message"),
+      expectedTaskId: publicTaskSnapshotSchema.shape.id.optional(),
+      text: z
+        .string()
+        .min(1)
+        .max(4_000)
+        .refine((value) => value.trim().length > 0),
+    })
+    .strict(),
+  z.strictObject({ kind: z.literal("read_task_limit_preferences") }),
+  z.strictObject({
+    kind: z.literal("save_task_limit_preferences"),
+    input: taskLimitOverridesSchema,
+  }),
+  z.strictObject({ kind: z.literal("adjust_task_limits"), input: taskLimitAdjustmentSchema }),
+  z.object({ kind: z.literal("read_companion_transcript") }).strict(),
+  z
+    .object({
+      kind: z.literal("request_companion_recovery"),
+      expectedRevision: runtimeRevisionSchema,
+    })
+    .strict(),
 ]);
+
+const ownerMessageReceiptSchema = z.object({ accepted: z.boolean() }).strict();
+const companionTranscriptEntrySchema = z
+  .object({
+    role: z.enum(["owner", "companion"]),
+    text: z.string().min(1).max(400),
+    at: z.number().int().nonnegative(),
+  })
+  .strict();
+const companionTranscriptSchema = z
+  .object({
+    entries: z.array(companionTranscriptEntrySchema).max(40),
+    recovery: z.enum(["required", "recovering", "failed"]).optional(),
+    modelIssue: modelIssueSchema.optional(),
+    backpack: backpackSchema.optional(),
+  })
+  .strict();
 
 const desktopRequestSchema = z
   .object({
@@ -589,8 +760,18 @@ const desktopRequestSchema = z
   .strict();
 const exactDesktopRequestSchema = z.preprocess(preprocessDesktopRequest, desktopRequestSchema);
 
+// Keep the empty (automatic) preference set scoped to its own wire result.
+const taskLimitPreferencesResult = z.strictObject({
+  taskLimitPreferences: taskLimitOverridesSchema,
+});
+const adjustedTaskLimitsResult = z.strictObject({ adjustedTaskLimits: completeTaskLimitsSchema });
+
 const desktopCommandResultSchema = z.union([
+  taskLimitPreferencesResult,
+  adjustedTaskLimitsResult,
   runtimeSnapshotSchema,
+  ownerMessageReceiptSchema,
+  companionTranscriptSchema,
   ownerIdentitySnapshotSchema,
   accountSnapshotSchema,
   startChatGptLoginResultSchema,
@@ -607,6 +788,9 @@ const desktopCommandResultSchema = z.union([
   memoryMigrationMutationResultSchema,
   diagnosticPreviewSchema,
   preparedDiagnosticArchiveSchema,
+  legacyMaintenancePreviewResultSchema,
+  legacyMaintenanceCommitResultSchema,
+  legacyMaintenanceCancelResultSchema,
 ]);
 
 const ownerIdentityErrorSchema = z.discriminatedUnion("code", [
@@ -648,6 +832,13 @@ const desktopErrorSchema = z.union([
       code: z.enum([
         "INVALID_REQUEST",
         "RUNTIME_START_FAILED",
+        "MINECRAFT_BRIDGE_REQUIRED",
+        "MINECRAFT_BRIDGE_REJECTED",
+        "MINECRAFT_RECONNECT_EXHAUSTED",
+        "MINECRAFT_TRANSPORT_FENCE_FAILED",
+        "MCP_PORT_UNAVAILABLE",
+        "MCP_TOOL_CATALOG_INVALID",
+        "MCP_READINESS_TIMEOUT",
         "RUNTIME_STOP_FAILED",
         "EMERGENCY_STOP_FAILED",
         "ACCOUNT_OPERATION_FAILED",
@@ -696,9 +887,11 @@ const connectionInvalidatedEventSchema = z
     reason: z.enum([
       "account_lost",
       "model_unavailable",
+      "action_unavailable",
       "lan_changed",
       "minecraft_disconnect",
       "world_changed",
+      "world_rebinding",
       "owner_stop",
       "emergency_stop",
       "runtime_failed",
@@ -717,7 +910,9 @@ export function isAuthorityFreeTerminalRuntimeSnapshot(snapshot: RuntimeSnapshot
     snapshot.minecraft.sessionId === null &&
     (snapshot.codex.state === "stopped" || snapshot.codex.state === "failed") &&
     snapshot.codex.model === null &&
-    snapshot.task === null
+    snapshot.actions === null &&
+    snapshot.task === null &&
+    snapshot.actionQueue.goal === null
   );
 }
 
@@ -762,58 +957,87 @@ export interface ProfileMutationResult {
   envelope: DocumentEnvelope<CompanionProfile>;
   liveStatus: "applied" | "runtime_contained";
 }
-export type DesktopCommandResult<C extends DesktopCommand> = C["kind"] extends
-  | "get_status"
-  | "start_runtime"
-  | "stop_runtime"
-  | "stop_task"
-  | "emergency_stop"
-  | "invalidate_connection"
-  ? RuntimeSnapshot
-  : C["kind"] extends "read_owner_identity" | "update_owner_identity"
-    ? OwnerIdentitySnapshot
-    : C["kind"] extends "get_account" | "cancel_chatgpt_login"
-      ? AccountSnapshot
-      : C["kind"] extends "start_chatgpt_login"
-        ? StartChatGptLoginResult
-        : C["kind"] extends "list_models"
-          ? ModelCatalogSnapshot
-          : C["kind"] extends "select_model"
-            ? ModelSelection
-            : C["kind"] extends "set_confirmed_connection"
-              ? ConfiguredConnectionResult
-              : C["kind"] extends "read_profile"
-                ? DocumentEnvelope<CompanionProfile>
-                : C["kind"] extends
-                      "read_world_profile" | "bind_confirmed_world" | "update_safety_profile"
-                  ? DocumentEnvelope<WorldProfile | null>
-                  : C["kind"] extends "update_profile" | "set_behavior_mode"
-                    ? ProfileMutationResult
-                    : C["kind"] extends "set_memory_scope"
-                      ? RuntimeSnapshot
-                      : C["kind"] extends "export_redacted_memories"
-                        ? RedactedMemoryExport
-                        : C["kind"] extends "preview_diagnostics"
-                          ? DiagnosticPreview
-                          : C["kind"] extends "prepare_diagnostic_archive"
-                            ? z.infer<typeof preparedDiagnosticArchiveSchema>
-                            : C["kind"] extends "preview_memory_migration"
-                              ? z.infer<typeof memoryMigrationPreviewResultSchema>
-                              : C["kind"] extends
-                                    "commit_memory_migration" | "rollback_memory_migration"
-                                ? z.infer<typeof memoryMigrationMutationResultSchema>
-                                : C["kind"] extends
-                                      "read_memories" | "search_memories" | "export_memories"
-                                  ? z.infer<typeof memoryEnvelopeSchema>
-                                  : C["kind"] extends
-                                        | "add_memory"
-                                        | "update_memory"
-                                        | "forget_memory"
-                                        | "pin_memory"
-                                    ? z.infer<typeof memoryMutationResultSchema>
-                                    : never;
+export type DesktopCommandResult<C extends DesktopCommand> =
+  C["kind"] extends "preview_legacy_maintenance"
+    ? LegacyMaintenancePreviewResult
+    : C["kind"] extends "commit_legacy_maintenance"
+      ? LegacyMaintenanceCommitResult
+      : C["kind"] extends "cancel_legacy_maintenance"
+        ? { cancelled: true }
+        : C["kind"] extends
+              | "get_status"
+              | "start_runtime"
+              | "stop_runtime"
+              | "stop_task"
+              | "emergency_stop"
+              | "invalidate_connection"
+          ? RuntimeSnapshot
+          : C["kind"] extends "submit_owner_message" | "request_companion_recovery"
+            ? z.infer<typeof ownerMessageReceiptSchema>
+            : C["kind"] extends "read_companion_transcript"
+              ? z.infer<typeof companionTranscriptSchema>
+              : C["kind"] extends "read_owner_identity" | "update_owner_identity"
+                ? OwnerIdentitySnapshot
+                : C["kind"] extends "get_account" | "cancel_chatgpt_login"
+                  ? AccountSnapshot
+                  : C["kind"] extends "start_chatgpt_login"
+                    ? StartChatGptLoginResult
+                    : C["kind"] extends "list_models" | "migrate_model_preference"
+                      ? ModelCatalogSnapshot
+                      : C["kind"] extends "select_model"
+                        ? ModelSelection
+                        : C["kind"] extends "set_confirmed_connection"
+                          ? ConfiguredConnectionResult
+                          : C["kind"] extends "read_profile"
+                            ? DocumentEnvelope<CompanionProfile>
+                            : C["kind"] extends
+                                  | "read_world_profile"
+                                  | "bind_confirmed_world"
+                                  | "update_safety_profile"
+                              ? DocumentEnvelope<WorldProfile | null>
+                              : C["kind"] extends "update_profile" | "set_behavior_mode"
+                                ? ProfileMutationResult
+                                : C["kind"] extends "set_memory_scope"
+                                  ? RuntimeSnapshot
+                                  : C["kind"] extends "export_redacted_memories"
+                                    ? RedactedMemoryExport
+                                    : C["kind"] extends "preview_diagnostics"
+                                      ? DiagnosticPreview
+                                      : C["kind"] extends "prepare_diagnostic_archive"
+                                        ? z.infer<typeof preparedDiagnosticArchiveSchema>
+                                        : C["kind"] extends "preview_memory_migration"
+                                          ? z.infer<typeof memoryMigrationPreviewResultSchema>
+                                          : C["kind"] extends
+                                                | "commit_memory_migration"
+                                                | "rollback_memory_migration"
+                                            ? z.infer<typeof memoryMigrationMutationResultSchema>
+                                            : C["kind"] extends
+                                                  | "read_memories"
+                                                  | "search_memories"
+                                                  | "export_memories"
+                                              ? z.infer<typeof memoryEnvelopeSchema>
+                                              : C["kind"] extends
+                                                    | "add_memory"
+                                                    | "update_memory"
+                                                    | "forget_memory"
+                                                    | "pin_memory"
+                                                ? z.infer<typeof memoryMutationResultSchema>
+                                                : C["kind"] extends
+                                                      | "read_task_limit_preferences"
+                                                      | "save_task_limit_preferences"
+                                                  ? z.infer<typeof taskLimitPreferencesResult>
+                                                  : C["kind"] extends "adjust_task_limits"
+                                                    ? z.infer<typeof adjustedTaskLimitsResult>
+                                                    : never;
 export type DesktopCommandResultValue =
+  | z.infer<typeof taskLimitPreferencesResult>
+  | z.infer<typeof adjustedTaskLimitsResult>
+  | LegacyMaintenancePreviewResult
+  | LegacyMaintenanceCommitResult
+  | { cancelled: true }
   | RuntimeSnapshot
+  | z.infer<typeof ownerMessageReceiptSchema>
+  | z.infer<typeof companionTranscriptSchema>
   | OwnerIdentitySnapshot
   | AccountSnapshot
   | StartChatGptLoginResult
@@ -847,6 +1071,13 @@ export type DesktopResponse =
             code:
               | "INVALID_REQUEST"
               | "RUNTIME_START_FAILED"
+              | "MINECRAFT_BRIDGE_REQUIRED"
+              | "MINECRAFT_BRIDGE_REJECTED"
+              | "MINECRAFT_RECONNECT_EXHAUSTED"
+              | "MINECRAFT_TRANSPORT_FENCE_FAILED"
+              | "MCP_PORT_UNAVAILABLE"
+              | "MCP_TOOL_CATALOG_INVALID"
+              | "MCP_READINESS_TIMEOUT"
               | "RUNTIME_STOP_FAILED"
               | "EMERGENCY_STOP_FAILED"
               | "ACCOUNT_OPERATION_FAILED"
@@ -901,6 +1132,25 @@ export function parseDesktopCommandResult<C extends DesktopCommand>(
   if (containsAccessor(value)) throw new Error("invalid desktop command result");
   let schema: z.ZodType;
   switch (command.kind) {
+    case "preview_legacy_maintenance":
+      schema = legacyMaintenancePreviewResultSchema;
+      break;
+    case "commit_legacy_maintenance": {
+      const result = parseOrThrow(
+        legacyMaintenanceCommitResultSchema,
+        value,
+        "invalid desktop command result",
+      );
+      if (
+        (result.status === "applied" || result.status === "committed_stale") &&
+        result.decision !== command.input.decision
+      )
+        throw new Error("invalid desktop command result");
+      return result as DesktopCommandResult<C>;
+    }
+    case "cancel_legacy_maintenance":
+      schema = legacyMaintenanceCancelResultSchema;
+      break;
     case "get_status":
     case "start_runtime":
     case "stop_runtime":
@@ -921,6 +1171,7 @@ export function parseDesktopCommandResult<C extends DesktopCommand>(
       schema = startChatGptLoginResultSchema;
       break;
     case "list_models":
+    case "migrate_model_preference":
       schema = modelCatalogSnapshotSchema;
       break;
     case "select_model":
@@ -943,6 +1194,20 @@ export function parseDesktopCommandResult<C extends DesktopCommand>(
       break;
     case "set_memory_scope":
       schema = runtimeSnapshotSchema;
+      break;
+    case "submit_owner_message":
+    case "request_companion_recovery":
+      schema = ownerMessageReceiptSchema;
+      break;
+    case "read_task_limit_preferences":
+    case "save_task_limit_preferences":
+      schema = taskLimitPreferencesResult;
+      break;
+    case "adjust_task_limits":
+      schema = adjustedTaskLimitsResult;
+      break;
+    case "read_companion_transcript":
+      schema = companionTranscriptSchema;
       break;
     case "read_memories":
     case "search_memories":
@@ -1010,6 +1275,22 @@ function preprocessDesktopRequest(value: unknown): unknown {
   if (request === undefined) return undefined;
   const command = copyOwnEnumerableDataRecord(request.command);
   if (command === undefined) return undefined;
+  if (
+    command.kind === "save_task_limit_preferences" ||
+    command.kind === "adjust_task_limits" ||
+    command.kind === "preview_legacy_maintenance" ||
+    command.kind === "commit_legacy_maintenance" ||
+    command.kind === "cancel_legacy_maintenance"
+  ) {
+    const input = copyOwnEnumerableDataRecord(command.input);
+    if (input === undefined || Object.hasOwn(input, "__proto__")) return undefined;
+    if (command.kind === "adjust_task_limits") {
+      const limits = copyOwnEnumerableDataRecord(input.limits);
+      if (limits === undefined || Object.hasOwn(limits, "__proto__")) return undefined;
+      input.limits = limits;
+    }
+    command.input = input;
+  }
   request.command = command;
   return request;
 }

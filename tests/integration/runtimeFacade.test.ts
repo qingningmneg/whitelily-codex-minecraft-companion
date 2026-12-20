@@ -1,7 +1,15 @@
-import { describe, expect, it } from "vitest";
-import type { ActiveTask } from "../../src/companion/taskController.js";
+import { describe, expect, it, vi } from "vitest";
+import { McpLifecycle, WhiteLilyAppLifecycle, type AppRuntime } from "../../src/app.js";
+import { TaskController, type ActiveTask } from "../../src/companion/taskController.js";
+import type { ResolvedModelSelection } from "../../src/codex/modelCatalog.js";
+import { snapshotDiagnosticActionCapability } from "../../src/diagnostics/diagnosticManifest.js";
+import type { McpReadinessSnapshot } from "../../src/mcp/mcpReadiness.js";
+import type { RunningMcpServer } from "../../src/mcp/mcpServer.js";
+import { MineflayerBridgeError } from "../../src/minecraft/mineflayerConnection.js";
 import { RuntimeFacade } from "../../src/runtime/runtimeFacade.js";
+import type { LegacyMaintenanceCommitInput } from "../../src/resources/legacyMaintenanceReviewTypes.js";
 import type { RuntimeEvent } from "../../src/runtime/runtimeEvents.js";
+import type { ActionCapabilitySnapshot } from "../../src/runtime/runtimeEvents.js";
 import type { TaskBudgetSnapshot, TaskStopReason } from "../../src/safety/taskBudget.js";
 
 function deferred<T = void>() {
@@ -55,6 +63,87 @@ function activeBudgetFixture(): TaskBudgetSnapshot {
   };
 }
 
+function resourceGoalFixture() {
+  return {
+    itemName: "bread",
+    count: 3,
+    origin: "self_craft" as const,
+    maintenance: "restore_crop" as const,
+  };
+}
+
+const readyActionAccess = {
+  snapshot: () => ({
+    state: "ready" as const,
+    workspaceVersion: "workspace-1",
+    mcpListening: true as const,
+    discoveredToolCount: 15,
+  }),
+  subscribe: () => () => undefined,
+};
+
+function realActionRuntime(readiness: McpReadinessSnapshot) {
+  let closeServer!: () => void;
+  const closed = new Promise<void>((resolve) => {
+    closeServer = resolve;
+  });
+  let serverStops = 0;
+  const server: RunningMcpServer = {
+    host: "127.0.0.1",
+    port: 32123,
+    url: "http://127.0.0.1:32123/mcp",
+    closed,
+    stop: async () => {
+      serverStops += 1;
+      closeServer();
+    },
+  };
+  const mcp = new McpLifecycle({} as never, {
+    workspaceVersion: "workspace-1",
+    startServer: async () => server,
+    verify: async () => readiness,
+  });
+  let modelSwitches = 0;
+  const appRuntime: AppRuntime = {
+    preferredModel: "gpt-5.6-terra",
+    minecraft: { connect: async () => undefined, disconnect: async () => undefined },
+    mcp,
+    codex: {
+      assertChatGptLogin: async () => undefined,
+      start: async () => undefined,
+      listModels: async () => ["gpt-5.6-terra"],
+      stop: async () => undefined,
+    },
+    selectModel: () => "gpt-5.6-terra",
+    switchModel: async (_selection, commitPreference) => {
+      modelSwitches += 1;
+      await commitPreference();
+    },
+    companion: {
+      start: async () => undefined,
+      switchModel: async (_selection, commitPreference) => commitPreference(),
+      stop: async () => undefined,
+    },
+    executor: { stopAll: () => undefined },
+  };
+  const lifecycle = new WhiteLilyAppLifecycle(appRuntime);
+  const runtime = new RuntimeFacade({
+    lifecycle,
+    actions: {
+      snapshot: () => mcp.snapshot(),
+      subscribe: (listener) => mcp.subscribe(listener),
+    },
+    codex: { model: () => "gpt-5.6-terra" },
+    switchModel: (selection, commitPreference) =>
+      appRuntime.switchModel(selection, commitPreference),
+  });
+  return {
+    runtime,
+    serverStops: () => serverStops,
+    modelSwitches: () => modelSwitches,
+  };
+}
+
 let minecraftAccessorReads = 0;
 const accessorBackedOwnerOffline = { kind: "owner_offline" };
 Object.defineProperty(accessorBackedOwnerOffline, "username", {
@@ -77,6 +166,25 @@ const malformedMinecraftCases: ReadonlyArray<readonly [string, unknown]> = [
   ["connected reason has the wrong type", { kind: "connected", reason: 42 }],
   ["connected reason exceeds its bound", { kind: "connected", reason: "r".repeat(257) }],
   ["disconnected has an extra field", { kind: "disconnected", extra: true }],
+  ["bridge_failed is missing its code", { kind: "bridge_failed" }],
+  ["bridge_failed has an unknown code", { kind: "bridge_failed", code: "PRIVATE_BRIDGE_ERROR" }],
+  [
+    "bridge_failed has an extra field",
+    { kind: "bridge_failed", code: "MINECRAFT_BRIDGE_REQUIRED", privatePath: "C:\\private" },
+  ],
+  ["connection_failed is missing its code", { kind: "connection_failed" }],
+  [
+    "connection_failed has an unknown code",
+    { kind: "connection_failed", code: "PRIVATE_CONNECTION_FAILURE" },
+  ],
+  [
+    "connection_failed has an extra field",
+    {
+      kind: "connection_failed",
+      code: "MINECRAFT_RECONNECT_EXHAUSTED",
+      privatePath: "C:\\private",
+    },
+  ],
   ["world_changed has a symbol field", { kind: "world_changed", [Symbol("private")]: true }],
   ["chat has a non-string message", { kind: "chat", username: "owner", message: 42 }],
   ["chat username exceeds its bound", { kind: "chat", username: "u".repeat(65), message: "hi" }],
@@ -87,6 +195,16 @@ const malformedMinecraftCases: ReadonlyArray<readonly [string, unknown]> = [
   ["owner_online has a non-enumerable username", nonEnumerableOwnerOnline],
   ["owner_offline has an accessor username", accessorBackedOwnerOffline],
   ["death has a custom prototype", inheritedDeathEvent],
+  [
+    "hostile_close has an extra field",
+    {
+      kind: "hostile_close",
+      entityId: 1,
+      entityKind: "zombie",
+      position: { x: 0, y: 64, z: 0 },
+      extra: true,
+    },
+  ],
   [
     "hostile_nearby has a non-finite entity ID",
     {
@@ -139,6 +257,416 @@ function createRuntimeFacadeHarness() {
 }
 
 describe("RuntimeFacade", () => {
+  it("forwards only the explicit private legacy maintenance port and maps absent port without writes", async () => {
+    const absent = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+    });
+    const input = {
+      previewId: "1".repeat(32),
+      rowToken: "2".repeat(32),
+      decision: "release_legacy" as const,
+      acknowledgement: "released_is_not_restored" as const,
+    };
+    expect(await absent.previewLegacyMaintenance({})).toEqual({
+      status: "unavailable",
+      reason: "LEGACY_REVIEW_UNAVAILABLE",
+    });
+    expect(await absent.commitLegacyMaintenance(input)).toEqual({
+      status: "rejected",
+      reason: "LEGACY_REVIEW_UNAVAILABLE",
+    });
+    await expect(
+      absent.cancelLegacyMaintenance({ previewId: input.previewId }),
+    ).resolves.toBeUndefined();
+    const calls: unknown[] = [];
+    const dependencies = {
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      legacyMaintenanceReview: {
+        preview: async (value: { cursor?: string }) => {
+          calls.push(value);
+          return { status: "empty" as const };
+        },
+        commit: async (value: LegacyMaintenanceCommitInput) => {
+          calls.push(value);
+          return { status: "rejected" as const, reason: "LEGACY_REVIEW_NOT_IDLE" as const };
+        },
+        cancel: async (value: { previewId: string }) => {
+          calls.push(value);
+        },
+      },
+    };
+    const runtime = new RuntimeFacade(dependencies);
+    expect(await runtime.previewLegacyMaintenance({})).toEqual({ status: "empty" });
+    expect(await runtime.commitLegacyMaintenance(input)).toEqual({
+      status: "rejected",
+      reason: "LEGACY_REVIEW_NOT_IDLE",
+    });
+    await runtime.cancelLegacyMaintenance({ previewId: input.previewId });
+    expect(calls).toEqual([{}, input, { previewId: input.previewId }]);
+  });
+  it("publishes a sanitized queue projection and updates its public task goal", () => {
+    const listeners = new Set<() => void>();
+    let items: Array<{
+      id: string;
+      index: number;
+      kind: "jump";
+      summary: string;
+      status: "waiting" | "cancelled";
+      retryCount: number;
+      enqueuedAt: string;
+      reason?: string;
+    }> = [
+      {
+        id: "private-queue-id",
+        index: 1,
+        kind: "jump" as const,
+        summary: "跳一下",
+        status: "waiting" as const,
+        retryCount: 0,
+        enqueuedAt: "2026-08-15T00:00:00.000Z",
+      },
+    ];
+    const task = activeTaskFixture();
+    const events: RuntimeEvent[] = [];
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: {
+        current: () => task,
+        budget: activeBudgetFixture,
+        stop: () => undefined,
+      },
+      actionQueue: {
+        snapshot: () => ({ items }),
+        subscribe: (listener) => {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
+      },
+      createPublicTaskId: () => "task_public",
+    });
+    runtime.subscribe((event) => events.push(event));
+
+    expect(runtime.snapshot().actionQueue).toEqual({
+      goal: "Build safely",
+      items: [
+        {
+          index: 1,
+          kind: "jump",
+          summary: "跳一下",
+          status: "waiting",
+          retryCount: 0,
+          enqueuedAt: "2026-08-15T00:00:00.000Z",
+        },
+      ],
+    });
+    expect(JSON.stringify(runtime.snapshot().actionQueue)).not.toContain("private-queue-id");
+
+    items = [{ ...items[0]!, status: "cancelled", reason: "owner_stop" }];
+    for (const listener of listeners) listener();
+
+    expect(events.at(-1)).toMatchObject({
+      kind: "action_queue",
+      actionQueue: { items: [{ status: "cancelled", reason: "owner_stop" }] },
+    });
+  });
+
+  it("retains a real MCP readiness failure for diagnostics until a fresh runtime starts", async () => {
+    const failed = realActionRuntime({
+      state: "failed",
+      listening: true,
+      discoveredToolCount: 14,
+      errorCode: "missing_tools",
+    });
+    const events: RuntimeEvent[] = [];
+    failed.runtime.subscribe((event) => events.push(event));
+
+    await expect(failed.runtime.start()).rejects.toMatchObject({
+      name: "ActionCapabilityError",
+      code: "missing_tools",
+    });
+
+    const failedSnapshot = failed.runtime.snapshot();
+    expect(failedSnapshot).toMatchObject({
+      lifecycle: "failed",
+      minecraft: { state: "disconnected", sessionId: null },
+      codex: { state: "failed", model: null },
+      actions: {
+        state: "failed",
+        workspaceVersion: "workspace-1",
+        mcpListening: false,
+        discoveredToolCount: 14,
+        errorCode: "missing_tools",
+      },
+      task: null,
+      lastError: { code: "MCP_TOOL_CATALOG_INVALID" },
+    });
+    expect(snapshotDiagnosticActionCapability(failedSnapshot.actions)).toEqual({
+      workspaceVersion: "workspace-1",
+      state: "failed",
+      mcpListening: false,
+      discoveredToolCount: 14,
+      errorCode: "missing_tools",
+    });
+    const actionEvents = events.filter((event) => event.kind === "actions");
+    expect(actionEvents.map((event) => event.state?.state ?? null)).toEqual(["starting", "failed"]);
+    expect(actionEvents.map((event) => event.revision)).toEqual(
+      actionEvents.map((_event, index) => actionEvents[0]!.revision + index),
+    );
+    await failed.runtime.stop("process_exit");
+    expect(failed.runtime.snapshot().actions).toEqual(failedSnapshot.actions);
+    await expect(
+      failed.runtime.switchModel(
+        { modelId: "gpt-5.6-luna", reasoningEffort: "medium" },
+        async () => undefined,
+      ),
+    ).rejects.toThrow("Runtime is not running");
+    expect(failed.modelSwitches()).toBe(0);
+    expect(failed.serverStops()).toBe(1);
+
+    const fresh = realActionRuntime({
+      state: "ready",
+      listening: true,
+      discoveredToolCount: 15,
+      errorCode: null,
+    });
+    const freshEvents: RuntimeEvent[] = [];
+    fresh.runtime.subscribe((event) => freshEvents.push(event));
+    expect(fresh.runtime.snapshot().actions).toBeNull();
+
+    await fresh.runtime.start();
+    expect(
+      freshEvents.filter((event) => event.kind === "actions").map((event) => event.state?.state),
+    ).toEqual(["starting", "ready"]);
+    await fresh.runtime.stop("process_exit");
+    expect(fresh.runtime.snapshot()).toMatchObject({ lifecycle: "stopped", actions: null });
+    expect(fresh.serverStops()).toBe(1);
+  });
+
+  it("publishes starting and ready action capability transitions while starting", async () => {
+    let actions: ActionCapabilitySnapshot | null = null;
+    let publishActions: ((snapshot: ActionCapabilitySnapshot | null) => void) | undefined;
+    const runtime = new RuntimeFacade({
+      lifecycle: {
+        start: async () => {
+          actions = { state: "starting", workspaceVersion: "workspace-1" };
+          publishActions?.(actions);
+          actions = {
+            state: "ready",
+            workspaceVersion: "workspace-1",
+            mcpListening: true,
+            discoveredToolCount: 15,
+          };
+          publishActions?.(actions);
+        },
+        stop: async () => undefined,
+      },
+      actions: {
+        snapshot: () => actions,
+        subscribe: (listener) => {
+          publishActions = listener;
+          return () => {
+            publishActions = undefined;
+          };
+        },
+      },
+    });
+    const events: RuntimeEvent[] = [];
+    runtime.subscribe((event) => events.push(event));
+
+    expect(runtime.snapshot().actions).toBeNull();
+    await runtime.start();
+
+    expect(runtime.snapshot().actions).toEqual({
+      state: "ready",
+      workspaceVersion: "workspace-1",
+      mcpListening: true,
+      discoveredToolCount: 15,
+    });
+    expect(events.filter((event) => event.kind === "actions")).toEqual([
+      expect.objectContaining({
+        kind: "actions",
+        state: { state: "starting", workspaceVersion: "workspace-1" },
+      }),
+      expect.objectContaining({
+        kind: "actions",
+        state: {
+          state: "ready",
+          workspaceVersion: "workspace-1",
+          mcpListening: true,
+          discoveredToolCount: 15,
+        },
+      }),
+    ]);
+  });
+
+  it("keeps a pre-existing action source hidden while idle and adopts it on start", async () => {
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      actions: readyActionAccess,
+    });
+
+    expect(runtime.snapshot().actions).toBeNull();
+    await runtime.start();
+    expect(runtime.snapshot().actions).toEqual(readyActionAccess.snapshot());
+  });
+
+  it("requires ready actions for a model switch and preserves the ready snapshot", async () => {
+    let actions: ActionCapabilitySnapshot | null = null;
+    let publishActions: ((snapshot: ActionCapabilitySnapshot | null) => void) | undefined;
+    let delegated = 0;
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      actions: {
+        snapshot: () => actions,
+        subscribe: (listener) => {
+          publishActions = listener;
+          return () => {
+            publishActions = undefined;
+          };
+        },
+      },
+      switchModel: async (_selection, commitPreference) => {
+        delegated += 1;
+        await commitPreference();
+      },
+    });
+    await runtime.start();
+
+    await expect(
+      runtime.switchModel(
+        { modelId: "gpt-5.6-luna", reasoningEffort: "medium" },
+        async () => undefined,
+      ),
+    ).rejects.toThrow("Minecraft actions are unavailable");
+    expect(delegated).toBe(0);
+
+    actions = {
+      state: "ready",
+      workspaceVersion: "workspace-1",
+      mcpListening: true,
+      discoveredToolCount: 15,
+    };
+    publishActions?.(actions);
+    const before = runtime.snapshot().actions;
+    await runtime.switchModel(
+      { modelId: "gpt-5.6-luna", reasoningEffort: "medium" },
+      async () => undefined,
+    );
+
+    expect(delegated).toBe(1);
+    expect(runtime.snapshot().actions).toEqual(before);
+  });
+
+  it("accepts a bounded provider-qualified model ID during startup", async () => {
+    const events: RuntimeEvent[] = [];
+    const runtime = new RuntimeFacade({
+      initialRevision: 40,
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      codex: { model: () => "provider:model" },
+    });
+    runtime.subscribe((event) => events.push(event));
+
+    await runtime.start();
+
+    expect(runtime.snapshot()).toMatchObject({
+      lifecycle: "running",
+      codex: { state: "ready", model: "provider:model" },
+    });
+    const revisions = events.map((event) => event.revision);
+    expect(revisions).toEqual(revisions.map((_revision, index) => 41 + index));
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        kind: "codex",
+        state: { state: "ready", model: "provider:model" },
+      }),
+    );
+  });
+
+  it("publishes only the committed model after a live companion switch", async () => {
+    const order: string[] = [];
+    const selection: ResolvedModelSelection = {
+      modelId: "gpt-5.6-luna",
+      reasoningEffort: "high",
+    };
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      codex: { model: () => "gpt-5.6-terra" },
+      actions: readyActionAccess,
+      switchModel: async (next, commitPreference) => {
+        order.push(`switch:${next.modelId}:${next.reasoningEffort}`);
+        await commitPreference();
+        order.push("switched");
+      },
+    });
+    const events: RuntimeEvent[] = [];
+    runtime.subscribe((event) => events.push(event));
+    await runtime.start();
+    const before = runtime.snapshot();
+    events.length = 0;
+
+    await runtime.switchModel(selection, async () => {
+      order.push("commit");
+    });
+
+    expect(order).toEqual(["switch:gpt-5.6-luna:high", "commit", "switched"]);
+    expect(runtime.snapshot()).toEqual({
+      ...before,
+      revision: before.revision + 1,
+      codex: { state: "ready", model: "gpt-5.6-luna" },
+    });
+    expect(events).toEqual([
+      {
+        kind: "codex",
+        revision: before.revision + 1,
+        state: { state: "ready", model: "gpt-5.6-luna" },
+      },
+    ]);
+  });
+
+  it("keeps the running snapshot unchanged when live model preference commit fails", async () => {
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      codex: { model: () => "gpt-5.6-terra" },
+      actions: readyActionAccess,
+      switchModel: async (_selection, commitPreference) => commitPreference(),
+    });
+    await runtime.start();
+    const before = runtime.snapshot();
+    const events: RuntimeEvent[] = [];
+    runtime.subscribe((event) => events.push(event));
+
+    await expect(
+      runtime.switchModel({ modelId: "gpt-5.6-luna", reasoningEffort: "medium" }, async () => {
+        throw new Error("stale preference");
+      }),
+    ).rejects.toThrow("stale preference");
+
+    expect(runtime.snapshot()).toEqual(before);
+    expect(events).toEqual([]);
+  });
+
+  it("rejects model switching unless the runtime is running", async () => {
+    let delegated = false;
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      switchModel: async (_selection, commitPreference) => {
+        delegated = true;
+        await commitPreference();
+      },
+    });
+    const before = runtime.snapshot();
+
+    await expect(
+      runtime.switchModel(
+        { modelId: "gpt-5.6-luna", reasoningEffort: "medium" },
+        async () => undefined,
+      ),
+    ).rejects.toThrow("Runtime is not running");
+
+    expect(delegated).toBe(false);
+    expect(runtime.snapshot()).toEqual(before);
+  });
+
   it("forwards a memory-scope change without changing the Minecraft lifecycle", () => {
     const scopes: unknown[] = [];
     const runtime = new RuntimeFacade({
@@ -253,6 +781,77 @@ describe("RuntimeFacade", () => {
     },
   );
 
+  it.each([
+    ["MINECRAFT_RECONNECT_EXHAUSTED", "Minecraft reconnect attempts were exhausted"],
+    ["MINECRAFT_TRANSPORT_FENCE_FAILED", "Minecraft transport could not be safely isolated"],
+  ] as const)(
+    "fails a running task and lifecycle exactly once on terminal %s",
+    async (code, message) => {
+      let minecraftListener: ((event: { kind: string; code?: string }) => void) | undefined;
+      let lifecycleStops = 0;
+      let taskFailures = 0;
+      const runtime = new RuntimeFacade({
+        lifecycle: {
+          start: async () => undefined,
+          stop: async () => {
+            lifecycleStops += 1;
+          },
+        },
+        task: {
+          current: () => activeTaskFixture(),
+          budget: activeBudgetFixture,
+          stop: () => undefined,
+          failClosed: () => {
+            taskFailures += 1;
+          },
+        },
+        minecraft: {
+          subscribe: (listener) => {
+            minecraftListener = listener as typeof minecraftListener;
+            return () => {
+              minecraftListener = undefined;
+            };
+          },
+        },
+      });
+      const events: RuntimeEvent[] = [];
+      runtime.subscribe((event) => events.push(event));
+      await runtime.start();
+
+      minecraftListener?.({ kind: "connection_failed", code });
+      minecraftListener?.({ kind: "connection_failed", code });
+      await runtime.stop("process_exit");
+
+      expect(runtime.snapshot()).toMatchObject({
+        lifecycle: "failed",
+        minecraft: { state: "disconnected", sessionId: null },
+        task: null,
+        lastError: { code, message },
+      });
+      expect(taskFailures).toBe(1);
+      expect(lifecycleStops).toBe(1);
+      expect(events.filter((event) => event.kind === "error")).toEqual([
+        {
+          kind: "error",
+          revision: expect.any(Number),
+          error: { code, message },
+        },
+      ]);
+      expect(
+        snapshotDiagnosticActionCapability(
+          runtime.snapshot().actions,
+          runtime.snapshot().lastError,
+        ),
+      ).toEqual({
+        workspaceVersion: null,
+        state: "failed",
+        mcpListening: false,
+        discoveredToolCount: 0,
+        errorCode: code,
+      });
+    },
+  );
+
   it("publishes ordered startup and stop state", async () => {
     const harness = createRuntimeFacadeHarness();
     const states: string[] = [];
@@ -266,6 +865,128 @@ describe("RuntimeFacade", () => {
     expect(states).toEqual(["starting", "running", "stopping", "stopped"]);
   });
 
+  it("forwards desktop owner messages only while running and reads the transcript through its dependency", async () => {
+    const entries = [{ role: "owner" as const, text: "在吗", at: 1_000 }];
+    const ownerMessage = { submit: vi.fn((_text: string) => true) };
+    const transcript = { read: vi.fn(() => entries) };
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: { current: () => null, budget: inactiveBudget, stop: () => undefined },
+      ownerMessage,
+      transcript,
+    });
+
+    expect(runtime.submitOwnerMessage("太早了")).toBe(false);
+    expect(ownerMessage.submit).not.toHaveBeenCalled();
+    expect(runtime.readTranscript()).toEqual(entries);
+    expect(transcript.read).toHaveBeenCalledTimes(1);
+
+    await runtime.start();
+    expect(runtime.snapshot().lifecycle).toBe("running");
+    expect(runtime.submitOwnerMessage("在吗")).toBe(true);
+    expect(ownerMessage.submit).toHaveBeenCalledWith("在吗");
+
+    await runtime.stop("owner_stop");
+    expect(runtime.snapshot().lifecycle).toBe("stopped");
+    ownerMessage.submit.mockClear();
+    expect(runtime.submitOwnerMessage("停了吗")).toBe(false);
+    expect(ownerMessage.submit).not.toHaveBeenCalled();
+    expect(runtime.readTranscript()).toEqual(entries);
+  });
+
+  it("blocks desktop work while the reconnect identity check is pending", async () => {
+    let emit!: (event: import("../../src/minecraft/minecraftPort.js").MinecraftEvent) => void;
+    const request = vi.fn(() => true),
+      submit = vi.fn(() => true),
+      confirm = vi.fn(() => true);
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      minecraft: {
+        subscribe(listener) {
+          emit = listener;
+          return () => {};
+        },
+      },
+      task: {
+        current: activeTaskFixture,
+        budget: activeBudgetFixture,
+        stop: () => undefined,
+        status: () => "waiting_confirmation",
+      },
+      ownerMessage: { submit, confirm },
+      recovery: { state: () => "required", request },
+    });
+    await runtime.start();
+    emit({ kind: "connected" });
+    const id = runtime.snapshot().task!.id;
+    for (const kind of ["disconnected", "world_changed"] as const) {
+      emit({ kind });
+      expect(runtime.requestDesktopRecovery()).toBe(false);
+      expect(runtime.submitOwnerMessage("过来")).toBe(false);
+      expect(runtime.submitOwnerMessage("!allow 1", id)).toBe(false);
+    }
+    expect(submit).not.toHaveBeenCalled();
+    expect(confirm).not.toHaveBeenCalled();
+    expect(request).not.toHaveBeenCalled();
+    emit({ kind: "connected" });
+    expect(runtime.submitOwnerMessage("查找")).toBe(true);
+    expect(runtime.requestDesktopRecovery()).toBe(true);
+  });
+  it("only offers desktop recovery for a running service with a recoverable state", async () => {
+    let state: "required" | "recovering" | "failed" | undefined = "required";
+    const request = vi.fn(() => true);
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      recovery: { state: () => state, request },
+    });
+    expect(runtime.desktopRecoveryState()).toBeUndefined();
+    expect(runtime.requestDesktopRecovery()).toBe(false);
+    await runtime.start();
+    expect(runtime.desktopRecoveryState()).toBe("required");
+    expect(runtime.requestDesktopRecovery()).toBe(true);
+    state = "recovering";
+    expect(runtime.requestDesktopRecovery()).toBe(false);
+    state = "failed";
+    expect(runtime.requestDesktopRecovery()).toBe(true);
+    state = undefined;
+    expect(runtime.requestDesktopRecovery()).toBe(false);
+    await runtime.stop("owner_stop");
+    state = "required";
+    expect(runtime.desktopRecoveryState()).toBeUndefined();
+    expect(runtime.requestDesktopRecovery()).toBe(false);
+    expect(request).toHaveBeenCalledTimes(2);
+  });
+
+  it("binds exact desktop game confirmations to the current waiting public task", async () => {
+    const submit = vi.fn(() => true);
+    const confirm = vi.fn(() => true);
+    let status: "running" | "waiting_confirmation" = "waiting_confirmation";
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: {
+        current: activeTaskFixture,
+        budget: activeBudgetFixture,
+        stop: () => undefined,
+        status: () => status,
+      },
+      ownerMessage: { submit, confirm },
+    });
+    await runtime.start();
+    const id = runtime.snapshot().task!.id;
+    expect(runtime.submitOwnerMessage("!allow 1")).toBe(false);
+    expect(runtime.submitOwnerMessage("!allow 1", "task_stale")).toBe(false);
+    expect(runtime.submitOwnerMessage("!deny 1\n!allow 2", id)).toBe(false);
+    expect(runtime.submitOwnerMessage("!allow bad", id)).toBe(false);
+    expect(runtime.submitOwnerMessage("!allow 1", id)).toBe(true);
+    expect(runtime.submitOwnerMessage("!deny 2", id)).toBe(true);
+    status = "running";
+    expect(runtime.submitOwnerMessage("!allow 1", id)).toBe(false);
+    expect(confirm.mock.calls).toEqual([["!allow 1"], ["!deny 2"]]);
+    expect(submit).not.toHaveBeenCalled();
+    expect(runtime.submitOwnerMessage("可以")).toBe(true);
+    expect(submit).toHaveBeenCalledWith("可以");
+  });
+
   it("stops the task before executor and Minecraft cleanup", async () => {
     const harness = createRuntimeFacadeHarness();
 
@@ -276,18 +997,21 @@ describe("RuntimeFacade", () => {
     expect(harness.stopReasons).toEqual(["emergency_stop"]);
   });
 
-  it("accepts owner_changed as a terminal task-budget reason", () => {
-    const runtime = new RuntimeFacade({
-      lifecycle: { start: async () => undefined, stop: async () => undefined },
-      task: {
-        current: () => null,
-        budget: () => ({ ...inactiveBudget(), stopReason: "owner_changed" }),
-        stop: () => undefined,
-      },
-    });
+  it.each(["owner_changed", "model_changed"] as const)(
+    "accepts %s as a terminal task-budget reason",
+    (reason) => {
+      const runtime = new RuntimeFacade({
+        lifecycle: { start: async () => undefined, stop: async () => undefined },
+        task: {
+          current: () => null,
+          budget: () => ({ ...inactiveBudget(), stopReason: reason }),
+          stop: () => undefined,
+        },
+      });
 
-    expect(runtime.snapshot()).toMatchObject({ task: null, lastError: null });
-  });
+      expect(runtime.snapshot()).toMatchObject({ task: null, lastError: null });
+    },
+  );
 
   it("shares a concurrent start and emits one startup transition", async () => {
     const gate = deferred();
@@ -476,6 +1200,111 @@ describe("RuntimeFacade", () => {
     expect(serialized).not.toContain("lease-super-secret");
     await expect(runtime.start()).rejects.toThrow("create a new runtime");
   });
+
+  it.each([
+    ["MINECRAFT_BRIDGE_REQUIRED", "Minecraft Bridge is required"],
+    ["MINECRAFT_BRIDGE_REJECTED", "Minecraft Bridge rejected the connection"],
+  ] as const)(
+    "preserves the stable %s startup failure in snapshots, events, and diagnostics",
+    async (code, message) => {
+      const runtime = new RuntimeFacade({
+        lifecycle: {
+          start: async () => {
+            throw new MineflayerBridgeError(code);
+          },
+          stop: async () => undefined,
+        },
+      });
+      const events: RuntimeEvent[] = [];
+      runtime.subscribe((event) => events.push(event));
+
+      await expect(runtime.start()).rejects.toMatchObject({ code, message });
+      const snapshot = runtime.snapshot();
+
+      expect(snapshot).toMatchObject({
+        lifecycle: "failed",
+        minecraft: { state: "disconnected", sessionId: null },
+        lastError: { code, message },
+      });
+      expect(events).toContainEqual({
+        kind: "error",
+        revision: expect.any(Number),
+        error: { code, message },
+      });
+      expect(snapshotDiagnosticActionCapability(snapshot.actions, snapshot.lastError)).toEqual({
+        workspaceVersion: null,
+        state: "failed",
+        mcpListening: false,
+        discoveredToolCount: 0,
+        errorCode: code,
+      });
+      expect(JSON.stringify({ snapshot, events })).not.toMatch(
+        /nonce|fakeHost|bridge-requests|25565|C:\\Users/iu,
+      );
+    },
+  );
+
+  it.each([
+    ["MINECRAFT_BRIDGE_REQUIRED", "Minecraft Bridge is required"],
+    ["MINECRAFT_BRIDGE_REJECTED", "Minecraft Bridge rejected the connection"],
+  ] as const)(
+    "fails a running runtime and diagnostics on one post-connect %s event",
+    async (code, message) => {
+      let minecraftListener:
+        ((event: { kind: string; code?: string; reason?: string }) => void) | undefined;
+      let lifecycleStops = 0;
+      const runtime = new RuntimeFacade({
+        lifecycle: {
+          start: async () => undefined,
+          stop: async () => {
+            lifecycleStops += 1;
+          },
+        },
+        minecraft: {
+          subscribe: (listener) => {
+            minecraftListener = listener as typeof minecraftListener;
+            return () => {
+              minecraftListener = undefined;
+            };
+          },
+        },
+      });
+      const events: RuntimeEvent[] = [];
+      runtime.subscribe((event) => events.push(event));
+      await runtime.start();
+      minecraftListener?.({ kind: "connected" });
+      minecraftListener?.({ kind: "disconnected", reason: "Minecraft connection rejected" });
+
+      minecraftListener?.({ kind: "bridge_failed", code });
+      minecraftListener?.({ kind: "bridge_failed", code });
+      await runtime.stop("process_exit");
+      const snapshot = runtime.snapshot();
+
+      expect(snapshot).toMatchObject({
+        lifecycle: "failed",
+        minecraft: { state: "disconnected", sessionId: null },
+        lastError: { code, message },
+      });
+      expect(lifecycleStops).toBe(1);
+      expect(events.filter((event) => event.kind === "error")).toEqual([
+        {
+          kind: "error",
+          revision: expect.any(Number),
+          error: { code, message },
+        },
+      ]);
+      expect(snapshotDiagnosticActionCapability(snapshot.actions, snapshot.lastError)).toEqual({
+        workspaceVersion: null,
+        state: "failed",
+        mcpListening: false,
+        discoveredToolCount: 0,
+        errorCode: code,
+      });
+      expect(JSON.stringify({ snapshot, events })).not.toMatch(
+        /nonce|fakeHost|bridge-requests|25565|C:\\Users/iu,
+      );
+    },
+  );
 
   it("shares concurrent stop, preserves the first exact reason, and rejects restart", async () => {
     const gate = deferred();
@@ -828,6 +1657,421 @@ describe("RuntimeFacade", () => {
     });
     stopGate.resolve();
     await stopping;
+  });
+
+  it.each([false, true])(
+    "keeps a restricted controller task live and private, explicit walk = %s",
+    async (walk) => {
+      const controller = new TaskController();
+      const original = controller.start({
+        ...activeTaskFixture().disclosure,
+        expectedActions: ["move_to", "dig_block"],
+      });
+      const destination = { x: -8765.25, y: 66, z: -19657.375 };
+      const restricted = controller.restrict(original.lease, 87, {
+        walkOnly: true,
+        noHarvest: true,
+        ...(walk ? { walkDestination: destination } : {}),
+      });
+      controller.stop("completed");
+      const resumed = controller.start(restricted.disclosure, undefined, restricted.constraints);
+      const events: RuntimeEvent[] = [];
+      const runtime = new RuntimeFacade({
+        lifecycle: { start: async () => undefined, stop: async () => undefined },
+        task: {
+          current: () => controller.current(),
+          budget: () => controller.budgetSnapshot(),
+          stop: (reason) => controller.stop(reason),
+        },
+        createPublicTaskId: () => "task_public_resume",
+      });
+      runtime.subscribe((event) => events.push(event));
+      try {
+        await runtime.start();
+        expect(runtime.snapshot().task).toMatchObject({
+          id: "task_public_resume",
+          allowedActions: ["move_to"],
+          status: "running",
+        });
+        expect(controller.isLeaseLive(resumed.lease)).toBe(true);
+        expect(controller.current()?.constraints?.walkDestination).toEqual(
+          walk ? destination : undefined,
+        );
+        controller.reserveAdditionalTravel(resumed.lease, 1);
+        expect(runtime.snapshot().task?.status).toBe("running");
+        expect(controller.isLeaseLive(resumed.lease)).toBe(true);
+        const serialized = JSON.stringify({ snapshot: runtime.snapshot(), events });
+        for (const key of [
+          "constraints",
+          "goalId",
+          "sourceTurn",
+          "noHarvest",
+          "walkOnly",
+          "walkDestination",
+          "-8765.25",
+          "-19657.375",
+          "expiresAt",
+          original.id,
+          resumed.id,
+        ])
+          expect(serialized).not.toContain(key);
+      } finally {
+        await runtime.stop("process_exit");
+        controller.stop("process_exit");
+      }
+    },
+  );
+
+  it.each([
+    "missing",
+    "unknown",
+    "accessor",
+    "nested accessor",
+    "non-enumerable",
+    "negative turn",
+    "invalid policy",
+    "invalid id",
+    "lease overrun",
+    "invalid limit",
+    "raised limit",
+    "invalid expiry",
+    "walk getter",
+    "walk nested getter",
+    "walk missing axis",
+    "walk extra axis",
+    "walk invalid number",
+    "walk present undefined",
+    "walk wrong type",
+  ])("fails closed on %s in a private task constraint without evaluating getters", (problem) => {
+    const task = activeTaskFixture();
+    const remaining = { ...task.disclosure.limits };
+    const constraints: Record<string, unknown> = {
+      goalId: "private-constraint-id",
+      sourceTurn: 2,
+      noHarvest: false,
+      walkOnly: true,
+      expiresAt: task.lease.startedAt + remaining.maxDurationMs,
+      remaining,
+    };
+    const read = vi.fn(() => true);
+    Object.assign(task, { constraints });
+    if (problem === "missing") delete constraints.remaining;
+    if (problem === "unknown") constraints.text = "private-extra";
+    if (problem === "accessor") Object.defineProperty(task, "constraints", { get: read });
+    if (problem === "nested accessor")
+      Object.defineProperty(constraints, "noHarvest", { get: read });
+    if (problem === "non-enumerable")
+      Object.defineProperty(constraints, "goalId", { enumerable: false });
+    if (problem === "negative turn") constraints.sourceTurn = -1;
+    if (problem === "invalid policy") constraints.walkOnly = "true";
+    if (problem === "invalid id") constraints.goalId = " ";
+    if (problem === "lease overrun")
+      constraints.expiresAt = task.lease.startedAt + remaining.maxDurationMs + 1;
+    if (problem === "invalid limit") remaining.maxToolCalls = Number.NaN;
+    if (problem === "raised limit") remaining.maxHorizontalTravel++;
+    if (problem === "invalid expiry") constraints.expiresAt = Number.POSITIVE_INFINITY;
+    if (problem === "walk getter")
+      Object.defineProperty(constraints, "walkDestination", { get: read, enumerable: true });
+    if (problem === "walk nested getter")
+      constraints.walkDestination = Object.defineProperty({ x: 2, y: 1 }, "z", {
+        get: read,
+        enumerable: true,
+      });
+    if (problem === "walk missing axis") constraints.walkDestination = { x: 1, y: 2 };
+    if (problem === "walk extra axis") constraints.walkDestination = { x: 1, y: 2, z: 3, w: 4 };
+    if (problem === "walk invalid number")
+      constraints.walkDestination = { x: 1, y: 2, z: Infinity };
+    if (problem === "walk present undefined") constraints.walkDestination = undefined;
+    if (problem === "walk wrong type") constraints.walkDestination = { x: 1, y: "2", z: 3 };
+    const stop = vi.fn();
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: { current: () => task, budget: activeBudgetFixture, stop },
+    });
+    expect(runtime.snapshot()).toMatchObject({
+      task: null,
+      lastError: { code: "TASK_STATE_UNKNOWN" },
+    });
+    expect(stop).toHaveBeenCalledWith("failed");
+    expect(read).not.toHaveBeenCalled();
+    expect(JSON.stringify(runtime.snapshot())).not.toContain("private-constraint-id");
+  });
+
+  it.each([
+    ["legacy task", {}],
+    ["normal harvest mode", { goalMode: "normal_harvest" }],
+    ["clear plot mode", { goalMode: "clear_plot" }],
+    [
+      "resource goal",
+      {
+        resourceGoal: {
+          itemName: "bread",
+          count: 3,
+          origin: "self_craft",
+          maintenance: "restore_crop",
+        },
+      },
+    ],
+    [
+      "resource goal with harvest mode",
+      {
+        goalMode: "normal_harvest",
+        resourceGoal: {
+          itemName: "bread",
+          count: 3,
+          origin: "self_craft",
+          maintenance: "restore_crop",
+        },
+      },
+    ],
+    [
+      "held resource goal at lower bound",
+      { resourceGoal: { itemName: "wheat", count: 1, origin: "have", maintenance: "none" } },
+    ],
+    [
+      "held resource goal with clear mode at upper bound",
+      {
+        goalMode: "clear_plot",
+        resourceGoal: {
+          itemName: "minecraft:wheat",
+          count: 64,
+          origin: "have",
+          maintenance: "none",
+        },
+      },
+    ],
+  ] as const)(
+    "keeps the real controller's %s live without exposing private metadata",
+    async (_label, metadata) => {
+      // Restoring the old four-field disclosure allowlist must fail these resource cases.
+      const listeners = new Set<() => void>();
+      const controller = new TaskController(undefined, () => {
+        for (const listener of listeners) listener();
+      });
+      let lifecycleStops = 0;
+      const events: RuntimeEvent[] = [];
+      const runtime = new RuntimeFacade({
+        lifecycle: {
+          start: async () => undefined,
+          stop: async () => {
+            lifecycleStops += 1;
+          },
+        },
+        actions: readyActionAccess,
+        task: {
+          current: () => controller.current(),
+          budget: () => controller.budgetSnapshot(),
+          status: () => "running",
+          stop: (reason) => controller.stop(reason),
+          failClosed: () => controller.failClosed(),
+          subscribe: (listener) => {
+            listeners.add(listener);
+            return () => {
+              listeners.delete(listener);
+            };
+          },
+        },
+        createPublicTaskId: () => "task_public_resource_projection",
+      });
+      runtime.subscribe((event) => events.push(event));
+      try {
+        await runtime.start();
+        const task = controller.start({
+          ...metadata,
+          goal: "Safely complete the current resource task",
+          expectedActions: ["get_inventory", "craft_item"],
+          limits: {
+            maxToolCalls: 12,
+            maxBlockChanges: 2,
+            maxHorizontalTravel: 12,
+            maxDurationMs: 120_000,
+            maxDangerousOperations: 1,
+          },
+          stopCondition: "Stop when completed or conditions are unavailable",
+        });
+        await Promise.resolve();
+
+        expect(runtime.snapshot().lastError).toBeNull();
+        expect(runtime.snapshot().lifecycle).toBe("running");
+        expect(controller.isLeaseLive(task.lease)).toBe(true);
+        expect(lifecycleStops).toBe(0);
+        expect(runtime.snapshot().task).toMatchObject({
+          id: "task_public_resource_projection",
+          goal: "Safely complete the current resource task",
+          allowedActions: ["get_inventory", "craft_item"],
+          effectiveLimits: { maxToolCalls: 12, maxBlockChanges: 2, maxHorizontalTravel: 12 },
+          budget: { toolCalls: 0, blockChanges: 0, horizontalTravel: 0 },
+        });
+        const publicTaskKeys = [
+          "id",
+          "goal",
+          "status",
+          "allowedActions",
+          "effectiveLimits",
+          "startedAt",
+          "budget",
+        ].sort();
+        expect(Object.keys(runtime.snapshot().task!).sort()).toEqual(publicTaskKeys);
+        for (const event of events) {
+          if (event.kind === "task" && event.task) {
+            expect(Object.keys(event.task).sort()).toEqual(publicTaskKeys);
+          }
+        }
+        const serialized = JSON.stringify({ snapshot: runtime.snapshot(), events });
+        for (const privateValue of [
+          task.lease.id,
+          "goalMode",
+          "resourceGoal",
+          "normal_harvest",
+          "clear_plot",
+          "self_craft",
+          "restore_crop",
+        ]) {
+          expect(serialized).not.toContain(privateValue);
+        }
+      } finally {
+        controller.stop("owner_stop");
+        await runtime.stop("owner_stop");
+      }
+    },
+  );
+
+  it.each(["null-prototype", "frozen"] as const)(
+    "admits valid private resource metadata in %s data records",
+    (representation) => {
+      const task = activeTaskFixture();
+      const resourceGoal =
+        representation === "null-prototype"
+          ? Object.assign(Object.create(null), resourceGoalFixture())
+          : Object.freeze(resourceGoalFixture());
+      const disclosure = { ...task.disclosure, goalMode: "normal_harvest" as const, resourceGoal };
+      task.disclosure =
+        representation === "null-prototype"
+          ? Object.assign(Object.create(null), disclosure)
+          : Object.freeze(disclosure);
+      const runtime = new RuntimeFacade({
+        lifecycle: { start: async () => undefined, stop: async () => undefined },
+        task: {
+          current: () => task,
+          budget: activeBudgetFixture,
+          stop: () => undefined,
+        },
+      });
+
+      expect(runtime.snapshot().lastError).toBeNull();
+      expect(runtime.snapshot().task?.goal).toBe("Build safely");
+      expect(JSON.stringify(runtime.snapshot())).not.toContain("resourceGoal");
+      expect(JSON.stringify(runtime.snapshot())).not.toContain("goalMode");
+    },
+  );
+
+  it.each([
+    ["undefined goal mode", { goalMode: undefined }],
+    ["null goal mode", { goalMode: null }],
+    ["unknown goal mode", { goalMode: "unrestricted" }],
+    ["non-string goal mode", { goalMode: 1 }],
+    ["undefined resource goal", { resourceGoal: undefined }],
+    ["null resource goal", { resourceGoal: null }],
+    ["array resource goal", { resourceGoal: [] }],
+    ["zero resource count", { resourceGoal: { ...resourceGoalFixture(), count: 0 } }],
+    ["excess resource count", { resourceGoal: { ...resourceGoalFixture(), count: 65 } }],
+    ["fractional resource count", { resourceGoal: { ...resourceGoalFixture(), count: 1.5 } }],
+    [
+      "non-finite resource count",
+      { resourceGoal: { ...resourceGoalFixture(), count: Number.POSITIVE_INFINITY } },
+    ],
+    [
+      "invalid resource identifier",
+      { resourceGoal: { ...resourceGoalFixture(), itemName: "Bread" } },
+    ],
+    [
+      "overlong resource identifier",
+      { resourceGoal: { ...resourceGoalFixture(), itemName: "b".repeat(65) } },
+    ],
+    ["unknown resource origin", { resourceGoal: { ...resourceGoalFixture(), origin: "gift" } }],
+    [
+      "unknown maintenance mode",
+      { resourceGoal: { ...resourceGoalFixture(), maintenance: "automatic" } },
+    ],
+    [
+      "extra nested resource field",
+      { resourceGoal: { ...resourceGoalFixture(), privateValue: "PRIVATE_RESOURCE_VALUE" } },
+    ],
+    [
+      "symbol nested resource field",
+      { resourceGoal: { ...resourceGoalFixture(), [Symbol("private")]: true } },
+    ],
+    [
+      "inherited resource goal",
+      { resourceGoal: Object.assign(Object.create({ privateValue: true }), resourceGoalFixture()) },
+    ],
+  ])("fails closed on %s without exposing resource metadata", (_label, metadata) => {
+    const task = activeTaskFixture();
+    task.disclosure = { ...task.disclosure, ...metadata } as ActiveTask["disclosure"];
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: {
+        current: () => task,
+        budget: activeBudgetFixture,
+        stop: () => undefined,
+      },
+    });
+
+    expect(runtime.snapshot()).toMatchObject({
+      lifecycle: "failed",
+      task: null,
+      lastError: { code: "TASK_STATE_UNKNOWN" },
+    });
+    const serialized = JSON.stringify(runtime.snapshot());
+    expect(serialized).not.toContain("PRIVATE_RESOURCE_VALUE");
+    expect(serialized).not.toContain("resourceGoal");
+    expect(serialized).not.toContain("goalMode");
+  });
+
+  it.each([
+    ["goalMode", "accessor"],
+    ["goalMode", "non-enumerable"],
+    ["resourceGoal", "accessor"],
+    ["resourceGoal", "non-enumerable"],
+    ["nested resource itemName", "accessor"],
+    ["nested resource itemName", "non-enumerable"],
+  ] as const)("rejects %s as %s data without invoking getters", (field, descriptorKind) => {
+    const task = activeTaskFixture();
+    let getterReads = 0;
+    const nested = resourceGoalFixture();
+    if (field === "nested resource itemName") task.disclosure.resourceGoal = nested;
+    const target = field === "nested resource itemName" ? nested : task.disclosure;
+    const property = field === "nested resource itemName" ? "itemName" : field;
+    Object.defineProperty(target, property, {
+      enumerable: descriptorKind !== "non-enumerable",
+      ...(descriptorKind === "accessor"
+        ? {
+            get: () => {
+              getterReads += 1;
+              return "PRIVATE_RESOURCE_GETTER";
+            },
+          }
+        : {
+            value:
+              field === "goalMode" ? "normal_harvest" : field === "resourceGoal" ? nested : "bread",
+          }),
+    });
+    const runtime = new RuntimeFacade({
+      lifecycle: { start: async () => undefined, stop: async () => undefined },
+      task: {
+        current: () => task,
+        budget: activeBudgetFixture,
+        stop: () => undefined,
+      },
+    });
+
+    expect(runtime.snapshot()).toMatchObject({
+      lifecycle: "failed",
+      task: null,
+      lastError: { code: "TASK_STATE_UNKNOWN" },
+    });
+    expect(getterReads).toBe(0);
+    expect(JSON.stringify(runtime.snapshot())).not.toContain("PRIVATE_RESOURCE_GETTER");
   });
 
   it("maps tasks to a stable public ID without serializing the lease", () => {
@@ -2063,6 +3307,12 @@ describe("RuntimeFacade", () => {
       { kind: "death" },
       {
         kind: "hostile_nearby",
+        entityId: 1,
+        entityKind: "zombie",
+        position: { x: 0.5, y: 64, z: -2.5 },
+      },
+      {
+        kind: "hostile_close",
         entityId: 1,
         entityKind: "zombie",
         position: { x: 0.5, y: 64, z: -2.5 },

@@ -1,0 +1,22 @@
+{
+  "required": true,
+  "package": "io.github.whitelily.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "refmap": "whitelily-bridge-fabric-refmap.json",
+  "client": [
+    "AbstractContainerMenuMixin",
+    "ResultSlotMixin",
+    "ConnectionMixin",
+    "RegistrySyncManagerMixin",
+    "ServerHandshakePacketListenerImplMixin",
+    "ServerLoginPacketListenerImplMixin",
+    "ServerCommonPacketListenerImplAccessor",
+    "ServerGamePacketListenerImplMixin",
+    "ServerPlayerMixin",
+    "MinecraftServerMixin",
+    "PlayerListMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

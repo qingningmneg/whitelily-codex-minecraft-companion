@@ -2,13 +2,23 @@ import { resolve } from "node:path";
 import { z } from "zod";
 import type { AppConfig } from "../config/schema.js";
 import type { InitializeParams, InitializeResponse } from "./generated/index.js";
+import type { MessagePhase } from "./generated/MessagePhase.js";
 import type { AgentMessageDeltaNotification } from "./generated/v2/AgentMessageDeltaNotification.js";
+import type { ItemStartedNotification } from "./generated/v2/ItemStartedNotification.js";
+import type { ItemCompletedNotification } from "./generated/v2/ItemCompletedNotification.js";
+import type { ThreadItem } from "./generated/v2/ThreadItem.js";
 import type { CancelLoginAccountResponse } from "./generated/v2/CancelLoginAccountResponse.js";
 import type { GetAccountResponse } from "./generated/v2/GetAccountResponse.js";
 import type { LoginAccountResponse } from "./generated/v2/LoginAccountResponse.js";
+import type { DynamicToolCallParams } from "./generated/v2/DynamicToolCallParams.js";
+import type { DynamicToolCallResponse } from "./generated/v2/DynamicToolCallResponse.js";
+import type { DynamicToolSpec } from "./generated/v2/DynamicToolSpec.js";
 import type { Model } from "./generated/v2/Model.js";
 import type { ModelListResponse } from "./generated/v2/ModelListResponse.js";
 import type { ModelListParams } from "./generated/v2/ModelListParams.js";
+import type { McpServerRefreshResponse } from "./generated/v2/McpServerRefreshResponse.js";
+import type { ThreadArchiveParams } from "./generated/v2/ThreadArchiveParams.js";
+import type { ThreadArchiveResponse } from "./generated/v2/ThreadArchiveResponse.js";
 import type { ThreadStartParams } from "./generated/v2/ThreadStartParams.js";
 import type { ThreadStartResponse } from "./generated/v2/ThreadStartResponse.js";
 import type { TurnCompletedNotification } from "./generated/v2/TurnCompletedNotification.js";
@@ -16,7 +26,8 @@ import type { TurnInterruptParams } from "./generated/v2/TurnInterruptParams.js"
 import type { TurnInterruptResponse } from "./generated/v2/TurnInterruptResponse.js";
 import type { TurnStartParams } from "./generated/v2/TurnStartParams.js";
 import type { TurnStartResponse } from "./generated/v2/TurnStartResponse.js";
-import type { CodexPort, CodexTurnResult } from "./codexPort.js";
+import type { CodexPort, CodexTurnResult, CodexUsageRecoveryProbe } from "./codexPort.js";
+import type { MinecraftDynamicTools } from "./minecraftDynamicTools.js";
 import type { AccountServerNotification, AccountAppServerPort } from "./accountService.js";
 import {
   JsonRpcProcess,
@@ -24,6 +35,7 @@ import {
   spawnCodexAppServerTransport,
   type JsonRpcLineTransport,
   type JsonRpcMessage,
+  type JsonRpcServerRequest,
   type LoginStatusResult,
 } from "./jsonRpcProcess.js";
 
@@ -34,6 +46,43 @@ const loginRefusal =
 const MAX_MODEL_PAGES = 100;
 const MAX_MODEL_RECORDS = 256;
 const DEFAULT_ACCOUNT_READ_TIMEOUT_MS = 8_000;
+
+const quotaWindowSchema = z.object({
+  usedPercent: z.number().finite().min(0).max(100),
+  windowDurationMins: z.number().int().positive().nullable(),
+  resetsAt: z.number().int().nonnegative().nullable(),
+});
+const quotaSnapshotSchema = z.object({
+  limitId: z.string().nullable(),
+  primary: quotaWindowSchema.nullable(),
+  secondary: quotaWindowSchema.nullable(),
+  spendControlReached: z.boolean().nullable(),
+  rateLimitReachedType: z.string().nullable(),
+  individualLimit: z.object({ remainingPercent: z.number().finite().min(0).max(100) }).nullable(),
+});
+const quotaResponseSchema = z.object({
+  rateLimits: quotaSnapshotSchema,
+  rateLimitsByLimitId: z.record(z.string(), quotaSnapshotSchema).nullable(),
+});
+
+function quotaAvailable(value: unknown): boolean {
+  const parsed = quotaResponseSchema.safeParse(value);
+  if (!parsed.success) return false;
+  const snapshot =
+    parsed.data.rateLimitsByLimitId === null
+      ? parsed.data.rateLimits
+      : parsed.data.rateLimitsByLimitId.codex;
+  if (!snapshot || (snapshot.limitId !== null && snapshot.limitId !== "codex")) return false;
+  if (snapshot.spendControlReached === true || snapshot.rateLimitReachedType !== null) return false;
+  if (snapshot.individualLimit !== null && snapshot.individualLimit.remainingPercent <= 0)
+    return false;
+  const windows = [snapshot.primary, snapshot.secondary].filter((window) => window !== null);
+  return windows.length > 0 && windows.every((window) => window.usedPercent < 100);
+}
+
+type ExperimentalThreadStartParams = ThreadStartParams & {
+  dynamicTools?: Array<DynamicToolSpec> | null;
+};
 
 const wellFormedString = (maxCodePoints: number) =>
   z
@@ -89,6 +138,16 @@ const accountUpdatedNotificationSchema = z
       .strict(),
   })
   .strict();
+const dynamicToolCallParamsSchema = z
+  .object({
+    threadId: wellFormedString(512).min(1),
+    turnId: wellFormedString(512).min(1),
+    callId: wellFormedString(512).min(1),
+    namespace: wellFormedString(128).min(1).nullable(),
+    tool: wellFormedString(128).min(1),
+    arguments: z.unknown(),
+  })
+  .strict();
 
 function parseAccountNotification(value: unknown): AccountServerNotification | undefined {
   const loginCompleted = accountLoginCompletedNotificationSchema.safeParse(value);
@@ -97,19 +156,82 @@ function parseAccountNotification(value: unknown): AccountServerNotification | u
   return accountUpdated.success ? accountUpdated.data : undefined;
 }
 
-interface ActiveTurn {
+interface AgentMessage {
+  text: string;
+  phase: MessagePhase | null;
+  complete: boolean;
+}
+
+class TurnMessages {
+  private readonly items = new Map<string | undefined, AgentMessage>();
+  private ambiguous = false;
+
+  private message(id: string | undefined): AgentMessage {
+    const current = this.items.get(id);
+    if (current) return current;
+    const message = { text: "", phase: null, complete: false };
+    this.items.set(id, message);
+    return message;
+  }
+
+  append(id: string | undefined, delta: string): void {
+    const message = this.message(typeof id === "string" && id ? id : undefined);
+    if (!message.complete) message.text += delta;
+  }
+
+  observe(item: ThreadItem, complete: boolean): void {
+    if (item?.type !== "agentMessage") return;
+    if (typeof item.id !== "string" || (complete && typeof item.text !== "string")) {
+      this.ambiguous = true;
+      return;
+    }
+    const message = this.message(item.id);
+    if (item.phase != null) {
+      if (
+        (item.phase !== "commentary" && item.phase !== "final_answer") ||
+        (message.phase !== null && message.phase !== item.phase)
+      ) {
+        this.ambiguous = true;
+      }
+      message.phase = item.phase;
+    }
+    if (complete) {
+      message.text = item.text;
+      message.complete = true;
+    }
+  }
+
+  answer(): string {
+    if (this.ambiguous) return "";
+    const messages = [...this.items.values()];
+    const finals = messages.filter((message) => message.phase === "final_answer");
+    if (finals.length > 1) return "";
+    if (finals[0]) return finals[0].text;
+    // Anonymous deltas cannot be separated from a known progress message.
+    if (this.items.has(undefined) && messages.some((message) => message.phase === "commentary")) {
+      return "";
+    }
+    // Legacy providers can omit phases. Never interpret known commentary as an answer.
+    return messages
+      .filter((message) => message.phase === null)
+      .map((message) => message.text)
+      .join("");
+  }
+}
+
+interface ActiveTurn extends TurnEvents {
   threadId: string;
   turnId: string;
-  text: string;
   resolve(result: CodexTurnResult): void;
   reject(reason: Error): void;
   watchdog?: ReturnType<typeof setTimeout>;
   interruptGraceWatchdog?: ReturnType<typeof setTimeout>;
 }
 
-interface EarlyTurnEvents {
-  text: string;
+interface TurnEvents {
+  messages: TurnMessages;
   status?: CodexTurnResult["status"];
+  failureKind?: NonNullable<CodexTurnResult["failureKind"]>;
 }
 
 interface PendingTurnStart {
@@ -188,12 +310,25 @@ function finalStatus(value: unknown): CodexTurnResult["status"] | undefined {
   return value === "completed" || value === "failed" || value === "interrupted" ? value : undefined;
 }
 
+function turnFailureKind(
+  turn: TurnCompletedNotification["turn"],
+  status: CodexTurnResult["status"],
+): NonNullable<CodexTurnResult["failureKind"]> | undefined {
+  if (status !== "failed") return undefined;
+  if (turn.error?.codexErrorInfo === "serverOverloaded") return "server_overloaded";
+  if (turn.error?.codexErrorInfo === "usageLimitExceeded") return "usage_limit";
+  return "other";
+}
+
 function positiveTimeout(value: number, name: string): number {
   if (!Number.isSafeInteger(value) || value < 1) throw new Error(`invalid ${name}`);
   return value;
 }
 
 export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
+  private accountIdentity: string | undefined;
+  private accountIdentityEpoch = 0;
+  private accountNotificationRevision = 0;
   private readonly runLoginStatus: (signal: AbortSignal) => Promise<LoginStatusResult>;
   private readonly createTransport: () => Promise<JsonRpcLineTransport>;
   private workspacePath: string;
@@ -210,7 +345,8 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
   >();
   private readonly activeTurns = new Map<string, ActiveTurn>();
   private readonly pendingTurnStarts = new Set<PendingTurnStart>();
-  private readonly earlyTurnEvents = new Map<string, EarlyTurnEvents>();
+  private readonly earlyTurnEvents = new Map<string, TurnEvents>();
+  private readonly dynamicToolThreadIds = new Set<string>();
   private rpc: JsonRpcProcess | undefined;
   private startingRpc: { generation: number; rpc: JsonRpcProcess } | undefined;
   private retiringRpc: RetiringRpc | undefined;
@@ -225,6 +361,7 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
   private stopping = false;
   private hasGameThreads = false;
   private threadStarting = false;
+  private dynamicTools: MinecraftDynamicTools | undefined;
 
   constructor(config: AppConfig | undefined, dependencies: CodexAppServerClientDependencies = {}) {
     this.loginTimeoutMs = positiveTimeout(dependencies.loginTimeoutMs ?? 10_000, "login timeout");
@@ -257,6 +394,13 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     }
     this.workspacePath = resolve(options.workspacePath);
     this.defaultReasoningEffort = options.reasoningEffort;
+  }
+
+  configureDynamicTools(dynamicTools: MinecraftDynamicTools): void {
+    if (this.activeTurns.size > 0 || this.hasGameThreads || this.threadStarting) {
+      throw new Error("Codex dynamic tools cannot change during an active game session");
+    }
+    this.dynamicTools = dynamicTools;
   }
 
   async start(): Promise<void> {
@@ -371,8 +515,9 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     try {
       const params: InitializeParams = {
         clientInfo: { name: "whitelily-companion", title: null, version: "0.1.1" },
-        capabilities: { experimentalApi: false, requestAttestation: false },
+        capabilities: { experimentalApi: true, requestAttestation: false },
       };
+      rpc.onRequest((request) => this.handleServerRequest(request));
       rpc.onNotification((notification) => {
         if (this.rpc === rpc && this.isCurrent(generation)) {
           this.handleNotification(notification);
@@ -380,6 +525,7 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
       });
       rpc.onExit((error) => {
         if (this.rpc === rpc) this.failActiveTurns(error);
+        if (this.rpc === rpc) this.dynamicToolThreadIds.clear();
         if (this.rpc === rpc) this.rpc = undefined;
         if (this.startingRpc?.rpc === rpc) this.startingRpc = undefined;
         this.trackRetiringRpc(rpc);
@@ -406,6 +552,11 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
 
   async listModels(): Promise<string[]> {
     return (await this.listModelRecords()).map((model) => model.model);
+  }
+
+  async reloadMcpServers(): Promise<void> {
+    await this.startAccountSession();
+    await this.requireRpc().request<McpServerRefreshResponse>("config/mcpServer/reload", {});
   }
 
   async validateModelSelection(selection: {
@@ -445,16 +596,78 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
 
   async readAccount(): Promise<GetAccountResponse> {
     await this.startAccountSession();
-    return this.requireRpc().request<GetAccountResponse>(
+    const rpc = this.requireRpc();
+    const generation = this.lifecycleGeneration;
+    const revision = this.accountNotificationRevision;
+    const result = await rpc.request<GetAccountResponse>(
       "account/read",
       {},
       {
         timeoutMs: this.accountReadTimeoutMs,
       },
     );
+    if (
+      this.rpc === rpc &&
+      this.isCurrent(generation) &&
+      revision === this.accountNotificationRevision
+    ) {
+      const identity =
+        result.account?.type === "chatgpt" &&
+        typeof result.account.email === "string" &&
+        result.account.email.length > 0
+          ? result.account.email
+          : undefined;
+      if (identity !== this.accountIdentity) this.accountIdentityEpoch += 1;
+      this.accountIdentity = identity;
+    }
+    return result;
+  }
+
+  captureUsageRecovery(): CodexUsageRecoveryProbe | undefined {
+    const identity = this.accountIdentity;
+    if (identity === undefined || !this.rpc || this.stopping) return undefined;
+    const epoch = this.accountIdentityEpoch;
+    let verifiedRevision = this.accountNotificationRevision;
+    const sameAccount = () =>
+      this.accountIdentity === identity && this.accountIdentityEpoch === epoch;
+    const isCurrent = () => sameAccount() && verifiedRevision === this.accountNotificationRevision;
+    return {
+      canCheck: sameAccount,
+      isCurrent,
+      readAvailable: async () => {
+        if (!sameAccount() || this.stopping) return false;
+        await this.startAccountSession();
+        if (!sameAccount() || this.stopping) return false;
+        // Refresh identity, never tokens. Notification metadata cannot establish account identity.
+        const rpc = this.rpc;
+        const generation = this.lifecycleGeneration;
+        if (!rpc) return false;
+        // Startup can emit one sparse account update while the first full read is in flight.
+        // Recheck on this RPC once; never turn that race into an unbounded restart loop.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const revision = this.accountNotificationRevision;
+          await this.readAccount();
+          if (!sameAccount() || this.rpc !== rpc || !this.isCurrent(generation)) return false;
+          if (revision !== this.accountNotificationRevision) continue;
+          verifiedRevision = revision;
+          const result = await rpc.request<unknown>(
+            "account/rateLimits/read",
+            {},
+            {
+              timeoutMs: this.accountReadTimeoutMs,
+            },
+          );
+          if (!sameAccount() || this.rpc !== rpc || !this.isCurrent(generation)) return false;
+          if (revision !== this.accountNotificationRevision) continue;
+          return isCurrent() && quotaAvailable(result);
+        }
+        return false;
+      },
+    };
   }
 
   async startChatGptLogin(): Promise<LoginAccountResponse> {
+    this.accountIdentityEpoch += 1;
     await this.startAccountSession();
     return this.requireRpc().request<LoginAccountResponse>("account/login/start", {
       type: "chatgpt",
@@ -479,25 +692,42 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     cwd: string;
     model: string;
     reasoningEffort: string;
+    toolAccess?: "none" | "minecraft";
   }): Promise<string> {
     if (this.threadStarting) {
       throw new Error("a Codex thread is already starting for this game session");
     }
     this.threadStarting = true;
-    const params: ThreadStartParams = {
-      model: input.model,
-      cwd: this.workspacePath,
-      sandbox: "read-only",
-      approvalPolicy: "never",
-    };
     try {
+      const dynamicTools =
+        input.toolAccess === "minecraft"
+          ? (this.dynamicTools ??
+            (() => {
+              throw new Error("Minecraft dynamic tools are unavailable");
+            })())
+          : undefined;
+      const params: ExperimentalThreadStartParams = {
+        model: input.model,
+        cwd: this.workspacePath,
+        sandbox: "read-only",
+        approvalPolicy: "never",
+        ...(dynamicTools === undefined ? {} : { dynamicTools: [...dynamicTools.specs] }),
+      };
       const result = await this.requireRpc().request<ThreadStartResponse>("thread/start", params);
       this.hasGameThreads = true;
       this.reasoningEfforts.set(result.thread.id, input.reasoningEffort);
+      if (dynamicTools !== undefined) this.dynamicToolThreadIds.add(result.thread.id);
       return result.thread.id;
     } finally {
       this.threadStarting = false;
     }
+  }
+
+  async closeThread(threadId: string): Promise<void> {
+    const params: ThreadArchiveParams = { threadId };
+    await this.requireRpc().request<ThreadArchiveResponse>("thread/archive", params);
+    this.reasoningEfforts.delete(threadId);
+    this.dynamicToolThreadIds.delete(threadId);
   }
 
   sendTurn(
@@ -535,15 +765,20 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
             reject(error instanceof Error ? error : new Error("turn-start callback failed"));
             return;
           }
-          const active: ActiveTurn = { threadId, turnId, text: "", resolve: resolveResult, reject };
+          const early = this.earlyTurnEvents.get(turnId);
+          const active: ActiveTurn = {
+            threadId,
+            turnId,
+            messages: early?.messages ?? new TurnMessages(),
+            resolve: resolveResult,
+            reject,
+          };
           active.watchdog = setTimeout(() => this.handleTurnTimeout(active), this.turnTimeoutMs);
           active.watchdog.unref?.();
           this.activeTurns.set(turnId, active);
-          const early = this.earlyTurnEvents.get(turnId);
           if (!early) return;
-          active.text = early.text;
           this.earlyTurnEvents.delete(turnId);
-          if (early.status) this.completeTurn(active, early.status);
+          if (early.status) this.completeTurn(active, early.status, early.failureKind);
         },
         (error: unknown) => {
           this.pendingTurnStarts.delete(pending);
@@ -599,6 +834,7 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     this.startingRpc = undefined;
     this.retiringRpc = undefined;
     this.reasoningEfforts.clear();
+    this.dynamicToolThreadIds.clear();
     this.activeTurns.clear();
     this.pendingTurnStarts.clear();
     this.earlyTurnEvents.clear();
@@ -647,6 +883,7 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     ) {
       const accountNotification = parseAccountNotification(notification);
       if (!accountNotification) return;
+      this.accountNotificationRevision += 1;
       for (const listener of this.accountNotificationListeners) {
         try {
           listener(accountNotification);
@@ -658,40 +895,79 @@ export class CodexAppServerClient implements CodexPort, AccountAppServerPort {
     }
     if (notification.method === "item/agentMessage/delta") {
       const params = notification.params as AgentMessageDeltaNotification;
-      if (typeof params.turnId !== "string" || typeof params.delta !== "string") return;
-      const active = this.activeTurns.get(params.turnId);
-      if (active) {
-        active.text += params.delta;
-      } else {
-        const early = this.earlyTurnEvents.get(params.turnId) ?? { text: "" };
-        early.text += params.delta;
-        this.earlyTurnEvents.set(params.turnId, early);
-      }
+      if (typeof params?.turnId !== "string" || typeof params.delta !== "string") return;
+      this.turnEvents(params.turnId)?.messages.append(params.itemId, params.delta);
+      return;
+    }
+    if (notification.method === "item/started" || notification.method === "item/completed") {
+      const params = notification.params as ItemStartedNotification | ItemCompletedNotification;
+      if (typeof params?.turnId !== "string" || params.item?.type !== "agentMessage") return;
+      this.turnEvents(params.turnId)?.messages.observe(
+        params.item,
+        notification.method === "item/completed",
+      );
       return;
     }
     if (notification.method === "turn/completed") {
       const params = notification.params as TurnCompletedNotification;
-      const status = finalStatus(params.turn?.status);
-      if (typeof params.turn?.id !== "string" || !status) return;
+      const status = finalStatus(params?.turn?.status);
+      if (typeof params?.turn?.id !== "string" || !status) return;
+      const events = this.turnEvents(params.turn.id);
+      if (!events) return;
+      if (Array.isArray(params.turn.items)) {
+        for (const item of params.turn.items) events.messages.observe(item, true);
+      }
+      const failureKind = turnFailureKind(params.turn, status);
       const active = this.activeTurns.get(params.turn.id);
       if (active) {
-        this.completeTurn(active, status);
+        this.completeTurn(active, status, failureKind);
       } else {
-        const early = this.earlyTurnEvents.get(params.turn.id) ?? { text: "" };
-        early.status = status;
-        this.earlyTurnEvents.set(params.turn.id, early);
+        events.status = status;
+        if (failureKind !== undefined) events.failureKind = failureKind;
       }
     }
   }
 
-  private completeTurn(active: ActiveTurn, status: CodexTurnResult["status"]): void {
+  private turnEvents(turnId: string): TurnEvents | undefined {
+    const current = this.activeTurns.get(turnId) ?? this.earlyTurnEvents.get(turnId);
+    if (current) return current;
+    if (!this.pendingTurnStarts.size) return;
+    const events = { messages: new TurnMessages() };
+    this.earlyTurnEvents.set(turnId, events);
+    return events;
+  }
+
+  private async handleServerRequest(request: JsonRpcServerRequest): Promise<unknown> {
+    if (request.method !== "item/tool/call") throw new Error("unsupported app-server request");
+    const parsed = dynamicToolCallParamsSchema.safeParse(request.params);
+    if (!parsed.success) return this.dynamicToolFailure("invalid Minecraft tool request");
+    const params = parsed.data as DynamicToolCallParams;
+    if (!this.dynamicToolThreadIds.has(params.threadId) || !this.dynamicTools) {
+      return this.dynamicToolFailure("Minecraft tool is unavailable");
+    }
+    return this.dynamicTools.call(params);
+  }
+
+  private dynamicToolFailure(message: string): DynamicToolCallResponse {
+    return {
+      contentItems: [{ type: "inputText", text: JSON.stringify({ error: message }) }],
+      success: false,
+    };
+  }
+
+  private completeTurn(
+    active: ActiveTurn,
+    status: CodexTurnResult["status"],
+    failureKind?: NonNullable<CodexTurnResult["failureKind"]>,
+  ): void {
     this.activeTurns.delete(active.turnId);
     this.clearTurnWatchdogs(active);
     active.resolve({
       threadId: active.threadId,
       turnId: active.turnId,
-      text: active.text,
+      text: active.messages.answer(),
       status,
+      ...(failureKind === undefined ? {} : { failureKind }),
     });
   }
 

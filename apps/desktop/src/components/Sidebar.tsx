@@ -1,7 +1,9 @@
+import type { ReactNode } from "react";
 import type { Locale, MessageKey } from "../i18n/messageKeys";
 import { translate } from "../i18n/translator";
 
 interface SidebarProps {
+  exitControl: ReactNode;
   locale: Locale;
   activeItem: MessageKey;
   blocked: boolean;
@@ -10,7 +12,14 @@ interface SidebarProps {
 }
 
 export type AppRoute =
-  "home" | "persona" | "memory" | "worldSafety" | "model" | "diagnostics" | "settings";
+  | "home"
+  | "persona"
+  | "memory"
+  | "worldSafety"
+  | "model"
+  | "avatarModels"
+  | "diagnostics"
+  | "settings";
 
 const navigationItems: readonly {
   key: MessageKey;
@@ -22,11 +31,19 @@ const navigationItems: readonly {
   { key: "nav.memories", route: "memory" },
   { key: "nav.worldSafety", route: "worldSafety" },
   { key: "nav.models", route: "model" },
+  { key: "nav.avatarModels", route: "avatarModels" },
   { key: "nav.diagnostics", route: "diagnostics" },
   { key: "nav.settings", route: "settings" },
 ];
 
-export function Sidebar({ locale, activeItem, blocked, onNavigate, onLocaleChange }: SidebarProps) {
+export function Sidebar({
+  locale,
+  activeItem,
+  blocked,
+  onNavigate,
+  onLocaleChange,
+  exitControl,
+}: SidebarProps) {
   const nextLocale: Locale = locale === "zh-CN" ? "en" : "zh-CN";
 
   return (
@@ -76,17 +93,22 @@ export function Sidebar({ locale, activeItem, blocked, onNavigate, onLocaleChang
         </ul>
       </nav>
 
-      <button
-        className="locale-button"
-        type="button"
-        disabled={blocked}
-        onClick={() => {
-          if (!blocked) onLocaleChange(nextLocale);
-        }}
-      >
-        <span aria-hidden="true">↔</span>
-        {translate(locale, "locale.switch")}
-      </button>
+      <div className="sidebar-actions">
+        <button
+          aria-label={translate(locale, "locale.switch")}
+          title={translate(locale, "locale.switch")}
+          className="locale-button"
+          type="button"
+          disabled={blocked}
+          onClick={() => {
+            if (!blocked) onLocaleChange(nextLocale);
+          }}
+        >
+          <span aria-hidden="true">↔</span>
+          {translate(locale, "locale.switch")}
+        </button>
+        {exitControl}
+      </div>
     </aside>
   );
 }

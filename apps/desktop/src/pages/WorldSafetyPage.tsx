@@ -4,6 +4,7 @@ import type { OwnerIdentitySnapshot } from "../../../../src/identity/ownerIdenti
 import type { SafetyPreset, WorldProfile } from "../../../../src/world/worldProfileSchema.js";
 import { DocumentConflictNotice } from "../components/DocumentConflictNotice.js";
 import { LanCandidateCard } from "../components/LanCandidateCard.js";
+import { LegacyMaintenancePanel } from "../components/LegacyMaintenancePanel.js";
 import type { WhiteLilyAppApi } from "../desktopApi.js";
 import type { LanCandidate } from "../../src-main/discovery/lanDetector.js";
 import type { Locale } from "../i18n/messageKeys.js";
@@ -17,7 +18,16 @@ interface WorldSafetyPageProps {
     | "updateSafetyProfile"
     | "detectLanCandidates"
     | "confirmLanCandidate"
-  >;
+  > &
+    Partial<
+      Pick<
+        WhiteLilyAppApi,
+        | "previewLegacyMaintenance"
+        | "commitLegacyMaintenance"
+        | "cancelLegacyMaintenance"
+        | "subscribeRuntime"
+      >
+    >;
   locale: Locale;
   ownerIdentity: OwnerIdentitySnapshot | null;
 }
@@ -239,6 +249,13 @@ export function WorldSafetyPage({ api, locale, ownerIdentity }: WorldSafetyPageP
           </button>
         </section>
       ) : null}
+
+      <LegacyMaintenancePanel
+        api={api}
+        locale={locale}
+        ownerIdentity={ownerIdentity}
+        worldKey={envelope.value ? `${envelope.value.id}:${envelope.revision}` : null}
+      />
 
       <section className="settings-card hard-caps">
         <h2>{translate(locale, "world.hardCaps")}</h2>

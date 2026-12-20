@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["src/desktop/childMain.ts"],
+  "include": ["src/desktop/childMain.ts", "src/codex/localInference*.ts"],
   "exclude": ["tests", "apps"]
 }

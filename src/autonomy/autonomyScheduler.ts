@@ -1,9 +1,23 @@
 import type { MinecraftPort } from "../minecraft/minecraftPort.js";
 import type { ModeManager } from "../mode/modeManager.js";
 import type { ProactiveKind } from "../companion/promptBuilder.js";
+import { survivalPriority, type SurvivalPriority } from "./survival.js";
 
 export type AutonomyReason =
-  "balanced_idle" | "autonomous_idle" | "goal_completed" | "action_failed" | "nearby_threat";
+  "balanced_idle" | "autonomous_idle" | "goal_completed" | "action_failed" | SurvivalPriority;
+
+// Keep observing on the configured cadence, but avoid paying for the same
+// conversation every minute. Publication still has its own stricter checks.
+const remindersInMinutes: Record<AutonomyReason, number> = {
+  nearby_threat: 3,
+  low_health: 5,
+  hungry: 10,
+  food_shortage: 15,
+  action_failed: 2,
+  goal_completed: 5,
+  balanced_idle: 15,
+  autonomous_idle: 15,
+};
 
 const idleReasons = {
   friend: null,
@@ -19,9 +33,10 @@ const proactiveChatCooldowns = {
 
 export interface AutonomySchedulerOptions {
   mode: ModeManager;
-  minecraft: Pick<MinecraftPort, "isOwnerOnline">;
+  minecraft: Pick<MinecraftPort, "isOwnerOnline"> & Partial<Pick<MinecraftPort, "snapshot">>;
   ownerUsername: () => string;
   requestTurn: (reason: AutonomyReason) => Promise<void>;
+  requestLocalCheck?: (reason: "hungry" | "food_shortage" | "nearby_threat") => Promise<void>;
   isBusy: () => boolean;
   now?: () => number;
   setTimer?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
@@ -33,6 +48,8 @@ export class AutonomyScheduler {
   private started = false;
   private readonly drainingGenerations = new Set<number>();
   private pendingReason: AutonomyReason | null = null;
+  private readonly nextReminder = new Map<AutonomyReason, number>();
+  private failureBackoff = 1;
   private lastProactiveChatAt = Number.NEGATIVE_INFINITY;
   private generation = 0;
   private readonly now: () => number;
@@ -73,6 +90,7 @@ export class AutonomyScheduler {
   }
 
   notifyGoalCompleted(): void {
+    this.failureBackoff = 1;
     this.enqueue("goal_completed");
   }
 
@@ -89,7 +107,8 @@ export class AutonomyScheduler {
   }
 
   canSendProactively(kind: ProactiveKind): boolean {
-    const mode = this.options.mode.snapshot().mode;
+    const { mode, paused } = this.options.mode.snapshot();
+    if (paused) return false;
     const settings = this.options.mode.getModeSettings();
     if (kind === "chat" && !settings.allowProactiveChat) return false;
     if (kind === "suggestion" && !settings.allowSuggestions) return false;
@@ -103,7 +122,17 @@ export class AutonomyScheduler {
 
   private enqueue(reason: AutonomyReason): void {
     if (!this.started) return;
-    this.pendingReason ??= reason;
+    const checkThreat =
+      reason === "nearby_threat" &&
+      this.options.requestLocalCheck &&
+      this.options.mode.getMode() === "autonomous";
+    if (!checkThreat && (this.nextReminder.get(reason) ?? -Infinity) > this.now()) return;
+    if (
+      this.pendingReason !== "nearby_threat" &&
+      (reason === "nearby_threat" || reason === "action_failed" || !this.pendingReason)
+    ) {
+      this.pendingReason = reason;
+    }
     this.cancelTimer();
     const generation = this.generation;
     queueMicrotask(() => void this.drain(generation));
@@ -148,13 +177,28 @@ export class AutonomyScheduler {
         this.scheduleIdle(1_000);
         return;
       }
-      if (!(await this.options.minecraft.isOwnerOnline(this.options.ownerUsername()))) {
+      const owner = this.options.ownerUsername();
+      const sameAuthority = this.options.mode.captureAuthorityEpoch();
+      const settings = this.options.mode.getModeSettings();
+      if (
+        mode.mode === "balanced"
+          ? !this.canSendProactively("chat") && !this.canSendProactively("suggestion")
+          : !settings.allowLowRiskMicroActions
+      ) {
+        this.pendingReason = null;
+        return;
+      }
+      if (!(await this.options.minecraft.isOwnerOnline(owner))) {
         if (!this.isCurrentGeneration(generation)) return;
         this.pendingReason = null;
         this.scheduleIdle();
         return;
       }
       if (!this.isCurrentGeneration(generation)) return;
+      if (!sameAuthority() || owner !== this.options.ownerUsername()) {
+        this.pendingReason = null;
+        return;
+      }
       const currentMode = this.options.mode.snapshot();
       if (currentMode.mode === "friend" || currentMode.paused || this.pendingReason === null) {
         this.pendingReason = null;
@@ -165,9 +209,53 @@ export class AutonomyScheduler {
         this.scheduleIdle(1_000);
         return;
       }
-      const reason = this.pendingReason;
+      const world = await this.options.minecraft.snapshot?.(owner);
+      if (!this.isCurrentGeneration(generation)) return;
+      if (
+        !sameAuthority() ||
+        owner !== this.options.ownerUsername() ||
+        (world && !(world.health > 0))
+      ) {
+        this.pendingReason = null;
+        return;
+      }
+      if (this.options.isBusy()) {
+        this.scheduleIdle(1_000);
+        return;
+      }
+      const priority = world && survivalPriority(world);
+      const idle = this.pendingReason === "autonomous_idle";
+      const threat = this.pendingReason === "nearby_threat";
+      const reason = threat ? "nearby_threat" : (priority ?? this.pendingReason);
       this.pendingReason = null;
+      const now = this.now();
+      // A cooldown after a failed action must not become an invitation to chat.
+      if (
+        (reason === "balanced_idle" || reason === "autonomous_idle") &&
+        now <= (this.nextReminder.get("action_failed") ?? -Infinity)
+      )
+        return;
+      const next = this.nextReminder.get(reason);
+      if (next !== undefined && now < next) {
+        // A previous reminder must not delay a new grant or the controller's own retry.
+        if (currentMode.mode !== "autonomous") return;
+        if (idle && (reason === "hungry" || reason === "food_shortage"))
+          await this.options.requestLocalCheck?.(reason);
+        else if ((idle || threat) && priority === "nearby_threat")
+          await this.options.requestLocalCheck?.("nearby_threat");
+        return;
+      }
+      let minutes = remindersInMinutes[reason];
+      if (reason === "action_failed") {
+        if (next === undefined || now - next > 30 * 60_000) this.failureBackoff = 1;
+        minutes = Math.min(15, minutes * this.failureBackoff);
+        this.failureBackoff = Math.min(8, this.failureBackoff * 2);
+      }
+      this.nextReminder.set(reason, now + minutes * 60_000);
       await this.options.requestTurn(reason);
+    } catch {
+      // Transient lookup / transport failure must not spin the microtask queue.
+      if (this.isCurrentGeneration(generation)) this.pendingReason = null;
     } finally {
       this.drainingGenerations.delete(generation);
       if (!this.isCurrentGeneration(generation)) return;

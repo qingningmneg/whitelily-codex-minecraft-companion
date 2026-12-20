@@ -4,6 +4,70 @@ import type { TaskLease } from "../../src/safety/taskBudget.js";
 
 describe("ConfirmationStore", () => {
   const taskLease: TaskLease = { id: "task-lease-a", startedAt: 1_000 };
+  it("checks all pending decisions without consuming them or changing expiry notifications", () => {
+    let now = 0;
+    const store = new ConfirmationStore(() => new Date(now));
+    const expired: TaskLease[] = [];
+    store.onGameActionsExpired((lease) => expired.push(lease));
+    expect(store.hasPending()).toBe(false);
+    const clear = store.create("clear", { kind: "memory_clear" });
+    expect(store.hasPending()).toBe(true);
+    now = 1;
+    store.createGameAction("wait", { kind: "wait", milliseconds: 1 }, taskLease);
+    now = 120_000;
+    expect(store.hasPending()).toBe(true);
+    expect(store.allow(clear.id)).toEqual({ ok: false, reason: "expired" });
+    now = 120_001;
+    expect(store.hasPending()).toBe(false);
+    expect(expired).toEqual([]);
+    expect(store.expireGameActions(taskLease)).toBe(1);
+  });
+
+  it("keeps exact prepaid costs internal, cloned and bound to one successful task-ticket consumption", () => {
+    const store = new ConfirmationStore(() => new Date("2026-07-25T00:00:00Z"));
+    const costs = { toolCalls: 1, blockChanges: 1 };
+    const confirmation = store.createGameAction(
+      "dig",
+      { kind: "dig_block", position: { x: 20, y: 64, z: 0 }, blockName: "coal_ore" },
+      taskLease,
+      0,
+      costs,
+    );
+    costs.blockChanges = 0;
+    expect(store.get(confirmation.id)).not.toHaveProperty("prepaidActionCosts");
+    expect(store.inspectGameAction(confirmation.id, taskLease)).not.toHaveProperty(
+      "prepaidActionCosts",
+    );
+    expect(store.allowGameAction(confirmation.id, { ...taskLease, id: "wrong-task" })).toEqual({
+      ok: false,
+      reason: "wrong_task",
+    });
+    expect(store.allowGameAction(confirmation.id, taskLease)).toMatchObject({
+      ok: true,
+      prepaidActionCosts: { toolCalls: 1, blockChanges: 1 },
+    });
+    expect(store.allowGameAction(confirmation.id, taskLease)).toEqual({
+      ok: false,
+      reason: "missing",
+    });
+  });
+  it.each([
+    { toolCalls: 2, blockChanges: 1 },
+    { toolCalls: 1, blockChanges: -1 },
+    { toolCalls: 1, blockChanges: NaN },
+  ])("rejects malformed prepaid confirmation costs %j", (costs) => {
+    const store = new ConfirmationStore();
+    expect(() =>
+      store.createGameAction(
+        "dig",
+        { kind: "dig_block", position: { x: 20, y: 64, z: 0 }, blockName: "coal_ore" },
+        taskLease,
+        0,
+        costs,
+      ),
+    ).toThrow("prepaid action costs are invalid");
+    expect(store.hasGameActions(taskLease)).toBe(false);
+  });
 
   it("refuses to create a taskless game-action confirmation", () => {
     const store = new ConfirmationStore(() => new Date("2026-07-25T00:00:00Z"));

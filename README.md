@@ -4,42 +4,113 @@
 
 ## 中文
 
-### Windows 安装包（v0.2.0-beta.1）
+### 当前源码预览
 
-> **发布状态：Public Beta。** `v0.2.0-beta.1` Windows x64 EXE 已通过 Windows Sandbox 隔离安装/启动/保留数据卸载/重装/删除数据卸载验收，并完成 Minecraft Java 1.21.5 同机 LAN 连接验收。本版本以 GitHub 预发布版提供。
+本分支包含最近对话、物品交付、容器操作、实时背包和任务限额。白百合等待砍树确认时，Bridge 0.2.2 会用紫色光效标记选中的原木。看清目标后回复“砍吧”或“不是这棵”。如果还需要清开树叶，白百合会另行询问。可选的 [Bloom 1.1.1 外观](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) 需单独安装。
 
-从官方 [GitHub Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 同时下载：
+这些功能随源码提供，GitHub Releases 中的旧安装包不含本次更新。请使用自己的模型账号或本机模型。不要提交密钥、运行日志、游戏存档或聊天记录。
 
-- [`WhiteLily-0.2.0-beta.1-windows-x64-setup.exe`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.1/WhiteLily-0.2.0-beta.1-windows-x64-setup.exe)
-- [`WhiteLily-0.2.0-beta.1-windows-x64-setup.exe.sha256`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.1/WhiteLily-0.2.0-beta.1-windows-x64-setup.exe.sha256)
+### 首次构建游戏组件
+
+准备好 JDK 21，并将 `JAVA_HOME` 指向它。在项目根目录运行 `npm ci`，随后用 PowerShell 执行下列命令。首次构建需联网获取 Gradle 和 Fabric 依赖，之后可用 `npm run minecraft-components:prepare` 离线重建。
+
+```powershell
+.\subprojects\whitelily-avatar\gradlew.bat -p subprojects/whitelily-avatar :stageMinecraftComponents --no-daemon --max-workers=1
+npm run desktop:prepare
+```
+
+### 开发版首次设置
+
+在 Windows 11 x64 上准备 Node.js 24+ 和 npm 11+。在仓库根目录运行 `npm ci`，再运行 `npm run desktop:dev` 打开桌面引导。下文的三种模型服务适用于当前源码，旧安装包的登录和组件要求见各版本说明。
+
+**只想先看看界面？** 在首屏点**先进入软件，稍后配置**。无需登录、填写密钥或安装本机模型，就能浏览界面和调整本地设置。白百合会先确认当前没有活动连接或任务。暂缓设置不会启动伙伴或自动连接游戏，完成配置并连接前无法在游戏中对话或执行任务。
+
+- 需要连接游戏时，回到**首页**点**继续设置**，按引导确认模型、主人和本机世界。
+- 要更换服务或管理 DeepSeek 密钥，可从侧栏的 **AI 模型**或**设置**打开**选择模型服务**。离开页面前请先保存密钥，未保存的输入不会保留。缺少密钥或等待重启时，**AI 模型**页会暂时隐藏模型列表。
+
+1. 在**选择模型服务**中核对“当前使用”和“下次启动使用”。默认是 DeepSeek，也可以直接选 ChatGPT 或本机 Qwen3 8B。
+2. 按下表准备所选服务。如果界面显示**保存选择**，点击后按提示重启。更新当前 DeepSeek 密钥后也要重启。保存本身不会切换正在运行的连接，重启会断开游戏连接。
+3. 确认“当前使用”显示目标服务后，选择模型，填写大小写完全一致的 Minecraft Java 主人用户名。自行用 PCL2 启动 Minecraft Java 1.21.5，将可丢弃的单人世界开放到 LAN，再在 WhiteLily 中核对并确认本机连接。
+
+| 模型服务                 | 账号、费用和准备工作                                                                                            |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| ChatGPT（`openai`）      | 按提示在浏览器中登录有 Codex 使用权限的 ChatGPT 账号。模型和额度由账号决定，不需要 OpenAI Platform API 密钥。   |
+| DeepSeek（`deepseek`）   | 使用自己的 DeepSeek API 密钥，按服务商的 API 用量单独计费。先点**保存密钥**，再保存服务选择。无需登录 ChatGPT。 |
+| 本机 Qwen3 8B（`local`） | 按下方步骤安装离线包。模型在本机运行，无需模型账号或密钥，不产生云端推理费。加载失败时不会切换到云端。          |
+
+桌面端优先使用已保存的服务。尚未保存时，启动环境中的 `WHITELILY_MODEL_PROVIDER` 可指定上表中的标识。DeepSeek 密钥可由 Windows 加密保存在本机，也可由启动环境的 `DEEPSEEK_API_KEY` 提供。已保存的密钥优先，清除它不会删除环境变量。请勿把密钥写入仓库、游戏聊天或 `config.toml`。
+
+已有配置中的 `deepseek-chat` 和 `deepseek-reasoner` 都会请求 `deepseek-flash`。前者关闭思考，后者开启思考。无需手动修改旧配置。
+
+#### 何时重启
+
+- 本版打包应用和使用预构建界面的独立开发版（`WHITELILY_BUILT_RENDERER=1`）可点**重启 WhiteLily**。该变量仅适合已经构建桌面界面的独立启动方式。
+- 使用 `npm run desktop:dev` 或桌面工作区的 `npm run dev` 时，点**退出并稍后重新打开**，等待开发服务器退出，再运行原命令。关窗口可能只会收起到托盘，也可从托盘完整退出。
+
+#### 安装本机 Qwen3 8B
+
+**源码和桌面应用均未附带权重。** 需要 Windows x64、支持 Vulkan 的显卡和相应驱动，显存及内存须能容纳模型和 32,768 词元的上下文。目标盘建议另留至少 6 GB 可用空间。请准备可信的离线源目录，其中包含以下文件和目录。
+
+- `Qwen3-8B.gguf`（[Qwen3 8B](https://ollama.com/library/qwen3:8b) 的模型层）和对应的 `LICENSE-Qwen3`。权重 SHA-256 为 `a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f`。
+- `node_modules` 中完整、匹配校验值的 `node-llama-cpp` 3.22.4、`@node-llama-cpp/win-x64-vulkan` 和配套依赖。单独的 GGUF 文件无法完成安装。
+
+先启动一次桌面应用以创建数据目录，然后从托盘退出。在仓库根目录用 PowerShell 运行下列命令，按提示输入离线源目录的绝对路径。脚本的第一个参数是**尚不存在**的目标目录，第二个参数是必填的离线源目录。
+
+```powershell
+$source = Read-Host '请输入离线源目录的绝对路径'
+$target = Join-Path $env:LOCALAPPDATA 'WhiteLily\local-model'
+node .\scripts\prepare-local-qwen.mjs "$target" "$source"
+```
+
+脚本离线复制和校验文件，不下载依赖，也不覆盖现有目录。若失败，请核对源文件、依赖版本、磁盘空间及目标路径。成功后重新打开 WhiteLily，选择**本机 Qwen3 8B**。界面只检查关键文件是否存在，启动推理时才会核验整个运行库、权重和显卡能力。
+
+#### 游戏与数据安全
+
+游戏连接限于同机 `127.0.0.1`。选择 ChatGPT 或 DeepSeek 时，模型请求可能包含聊天内容、相关记忆、游戏状态和工具结果。三种服务共用同一套本地权限与安全检查。意图判断阶段没有动作工具，执行阶段仍受任务授权、预算和确认要求约束。主人可以在游戏里发送 `!stop` 停止当前任务。
+
+当前标准组件为 Bridge、可选的 Avatar 和 Fabric API，无需额外安装 GeckoLib。官方认证 LAN 需要 Bridge，安装后须重启 Minecraft。立体外观 Bloom 需单独安装到正在使用的客户端，完整重启游戏并选择内置白百合。操作说明见源码中的 `subprojects/whitelily-avatar/bloom-fabric/README.md`。
+
+### Windows 安装包（v0.2.0-beta.2）
+
+> **发布状态：Public Beta 候选。** `v0.2.0-beta.2` 只提供一个 Windows x64 EXE，合并模型热切换与 Minecraft 动作工作区修复。该候选已通过安装包解包校验、Windows Sandbox 清洁安装、beta.1 原位升级、工作区修复、数据保留、卸载与重装验收；真实游戏动作仍必须在已确认可丢弃的 Minecraft Java 1.21.5 LAN 世界中验证。当前已公开发布的桌面版本仍是 [`v0.2.0-beta.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1)；beta.2 在完成剩余门禁前不会发布。
+
+`v0.2.0-beta.2` 发布后，从官方 [GitHub Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 同时下载：
+
+- [`WhiteLily-0.2.0-beta.2-windows-x64-setup.exe`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.2/WhiteLily-0.2.0-beta.2-windows-x64-setup.exe)
+- [`WhiteLily-0.2.0-beta.2-windows-x64-setup.exe.sha256`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.2/WhiteLily-0.2.0-beta.2-windows-x64-setup.exe.sha256)
 
 先按[中文安装指南](docs/installation-windows.zh-CN.md)验证 SHA-256，再阅读[未签名与 SmartScreen 说明](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/smartscreen.zh-CN.md)。首个 Beta 是未签名构建，Windows SmartScreen 可能显示“未知发布者”；不要关闭系统保护，也不要运行哈希不匹配或来源不明的文件。
 
-安装包内置 Electron、WhiteLily 后台运行时和固定版本的 Codex CLI，因此普通用户不需要在系统中另装 Node.js、npm、Git 或 Codex CLI。首次打开后在 WhiteLily 中完成 ChatGPT 登录；不提供 Platform API 密钥回退。用户自行启动和操作 PCL2、用 PCL2 启动 Minecraft Java 1.21.5，并手动把可丢弃世界开放到 LAN。WhiteLily 不会启动、控制、点击或修改 PCL2，只连接同一台电脑上的 `127.0.0.1`。
+安装包内置 Electron、WhiteLily 后台运行时和固定版本的 Codex CLI，因此普通用户不需要在系统中另装 Node.js、npm、Git 或 Codex CLI。首次打开 beta.2 后在 WhiteLily 中完成 ChatGPT 登录。此安装包不提供 Platform API 密钥回退。用户自行启动和操作 PCL2、用 PCL2 启动 Minecraft Java 1.21.5，并手动把可丢弃世界开放到 LAN。WhiteLily 不会启动、控制、点击或修改 PCL2，只连接同一台电脑上位于 `127.0.0.1` 的游戏世界。
+
+beta.2 同时内置固定哈希的 WhiteLily Bridge、可选 Avatar、Fabric API `0.128.2+1.21.5`、GeckoLib `5.1.0` 和许可证。安装器只保存当前用户的默认组件偏好，不搜索或修改 PCL2/Minecraft；组件只由桌面应用安装到当前已验证的 Fabric Loader `>=0.16.14`、Minecraft `1.21.5` 实例。Bridge 是官方认证 LAN 必需组件，Avatar 依赖 Bridge；写入后需要重启 Minecraft，旧世界不变。WhiteLily 不读取启动器/微软/游戏凭据，也不更改全局认证、`online-mode`、白名单、计分板/队伍或世界数据。
 
 ### 项目定位与状态
 
-WhiteLily（白百合）是一个面向 Minecraft Java 版的本地 AI 伙伴运行时。它通过 Mineflayer 以机器人身份加入 Minecraft 世界，让主人直接在游戏聊天框中与本机已登录的 Codex 交互。它不是 Minecraft 客户端模组，也不替代启动器。
+WhiteLily（白百合）是一个面向 Minecraft Java 版的本地 AI 伙伴运行时。它通过 Mineflayer 以机器人身份加入 Minecraft 世界，让主人通过游戏聊天框与所选模型交互。它不是 Minecraft 客户端模组，也不替代启动器。
 
-**当前状态：Public Beta。** 最新公开版本是 **v0.2.0-beta.1**，提供按用户安装的 Windows x64 EXE。旧版 [`v0.1.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.1.1) CLI ZIP 仍保留给开发者参考，但它不是桌面安装器。
+**当前状态：Public Beta。** 最新公开版本是 **v0.2.0-beta.1**；当前发布候选是 **v0.2.0-beta.2**，提供按用户安装的单一 Windows x64 EXE。旧版 [`v0.1.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.1.1) CLI ZIP 仍保留给开发者参考，但它不是桌面安装器。
 
-`v0.2.0-beta.1` 包含 Electron 控制中心、ChatGPT 登录与状态恢复、实时模型选择、只读 PCL2 发现、Minecraft LAN 检测与确认，以及主人身份首次设置和在线切换。它是首个面向普通测试用户的一键桌面安装包，仍应只在可丢弃世界中试用。
+`v0.2.0-beta.2` 包含 Electron 控制中心、ChatGPT 登录与状态恢复、可持久化的模型热切换、只读 PCL2 发现、Minecraft LAN 检测与确认、主人身份在线切换，以及自动部署和修复的 Minecraft 动作工作区。它仍应只在可丢弃世界中试用。
 
 ### 当前运行架构
 
 ```text
-PowerShell 脚本 / CLI
+桌面应用 / PowerShell 脚本 / CLI
   └─ RuntimeFacade
       └─ WhiteLilyAppLifecycle
           ├─ CompanionService ── TaskController / TurnToolBudget
-          ├─ 本机 Codex app-server
-          └─ 受限 MCP 工具 ── ActionExecutor ── SafetyEngine
-                                             └─ MinecraftPort
-                                                 └─ Mineflayer
-                                                     └─ 127.0.0.1 Minecraft LAN 世界
+          ├─ 本机 MCP ── 受限工具注册表
+          └─ 模型服务（Codex app-server、DeepSeek 或本机 Qwen3）
+              ├─ 意图线程（无动作工具）
+              └─ 执行线程 dynamic minecraft_* ── 同一受限工具注册表
+                                                    └─ ActionExecutor ── SafetyEngine
+                                                                          └─ MinecraftPort
+                                                                              └─ Mineflayer
+                                                                                  └─ 127.0.0.1 Minecraft LAN 世界
 ```
 
-`RuntimeFacade` 提供稳定的 `start()`、`stop(reason)`、`subscribe()` 和 `snapshot()` 边界。Codex 只能通过受限 MCP 工具提出游戏操作；可信游戏快照、任务租约、预算、安全策略和动作执行器会在调用 Mineflayer 前逐层检查请求。完整依赖关系和停止顺序见[运行时架构](docs/runtime-architecture.md)。
+`RuntimeFacade` 提供稳定的 `start()`、`stop(reason)`、`subscribe()` 和 `snapshot()` 边界。普通对话和意图判断线程没有动作工具；只有已验证任务的执行线程获得受限的动态 Minecraft 工具。动态工具和本机 MCP 复用同一工具注册表，可信游戏快照、任务租约、预算、安全策略和动作执行器会在调用 Mineflayer 前逐层检查请求。完整依赖关系和停止顺序见[运行时架构](docs/runtime-architecture.md)。
 
 PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、点击或修改 PCL2；当前版本只连接用户手动开放到 LAN 的 Minecraft 世界。
 
@@ -54,7 +125,7 @@ PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、�
 - 提供可重复的 Windows 设置、检查、启动、停止、发布检查和 ZIP 打包脚本。
 - v0.1.1 的自动化基线包含 32 个测试文件、831 项测试。
 
-### 当前支持范围
+### v0.1.1 支持范围
 
 | 项目         | v0.1.1 支持范围                                    |
 | ------------ | -------------------------------------------------- |
@@ -67,11 +138,11 @@ PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、�
 | 模型入口     | 本机 Codex CLI，使用 ChatGPT 登录                  |
 | 推荐测试环境 | 可随时删除的单人测试世界，手动“对局域网开放”       |
 
-具体可用性和额度取决于用户的 ChatGPT/Codex 账户与当前产品规则。WhiteLily 会使用本机登录会话的适用共享用量或额度，不承诺无限或固定用量，也不会回退到单独计费的 Platform API 密钥。参见官方 [Codex 定价](https://learn.chatgpt.com/docs/pricing.md)和[认证说明](https://learn.chatgpt.com/docs/auth)。
+使用 ChatGPT 时，具体可用性和额度取决于用户的 ChatGPT/Codex 账户与当前产品规则。WhiteLily 会使用本机登录会话的适用共享用量或额度，不承诺无限或固定用量，也不会回退到单独计费的 Platform API 密钥。参见官方 [Codex 定价](https://learn.chatgpt.com/docs/pricing.md)和[认证说明](https://learn.chatgpt.com/docs/auth)。
 
-### 快速开始
+### v0.2.0-beta.2 安装包快速开始
 
-以下步骤适用于 `v0.2.0-beta.1` 桌面安装包，不适用于旧版 v0.1.1 CLI ZIP。请先阅读 [Windows 11 + PCL2 完整安装指南](docs/installation-windows.zh-CN.md)。首次安装和每次更新都应在可丢弃世界中验证。
+以下步骤适用于 `v0.2.0-beta.2` 桌面安装包，不适用于旧版 v0.1.1 CLI ZIP。请先阅读 [Windows 11 + PCL2 完整安装指南](docs/installation-windows.zh-CN.md)。首次安装和每次更新都应在可丢弃世界中验证。
 
 1. 按安装指南完成 WhiteLily 安装并打开桌面应用。
 2. 在 WhiteLily 中使用 ChatGPT 登录，然后从实时模型列表中选择模型。
@@ -81,6 +152,18 @@ PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、�
 6. 以后要更换主人时，在 WhiteLily 的“设置”→“主人身份”中完成确认，不需要让机器人退出或重新连接。
 
 运行中切换主人会立即撤销旧主人的命令权限，并取消旧主人授权的活动任务，尚未执行的动作不会继续。WhiteLily、Mineflayer 连接和本机 Codex 服务保持连接；如果新主人离线，界面会显示“正在等待新主人上线”，且不会恢复旧主人的权限。
+
+#### 持久化模型热切换与动作工作区
+
+`v0.2.0-beta.2` 把这两项能力合并进同一个安装包，不需要另外安装模型组件或动作组件。
+
+要更换模型时可打开“智能模型”，从当前 ChatGPT 会话的实时列表中选择模型和推理强度，再点“应用模型”。
+
+成功切换模型会停止当前活动任务并撤销该任务尚未执行的动作，但不会断开已确认的 Minecraft LAN 会话。新选择只有在模型准备成功后才会保存并显示，并会在 WhiteLily 后台或桌面应用重启后继续使用；如果切换失败，WhiteLily 会保留原来的模型选择和连接，可直接重试。
+
+每次启动时，WhiteLily 会核验并在需要时原子修复 `%LOCALAPPDATA%\WhiteLily\codex-workspace` 中的 `.codex/config.toml`、`AGENTS.md` 和 `workspace-manifest.json`。固定恢复错误为 `WORKSPACE_RESOURCE_INVALID`、`WORKSPACE_DEPLOY_FAILED` 和 `WORKSPACE_ROLLBACK_FAILED`；出现这些错误时先退出并重试，再用同一个 beta.2 安装包执行修复安装，不要手工下载脚本或把 API 密钥写入工作区。
+
+当前 Beta 的限制包括：仅支持同机 `127.0.0.1` 的 Minecraft Java 1.21.5 LAN 世界；模型列表、响应速度和额度取决于 ChatGPT/Codex 账户；动作仅通过当前受限工具集合执行，不保证任意自然语言请求都能完成。默认卸载保留 `%LOCALAPPDATA%\WhiteLily`，只有在交互式卸载中明确选择“删除 WhiteLily 数据”才删除该精确数据目录。
 
 #### 高级故障排查：手工配置主人
 
@@ -107,14 +190,14 @@ PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、�
 
 ### 安全与隐私边界
 
-- 每个任务的不可提高硬上限是：64 次工具调用、256 次方块变更、1,024 格水平移动、10 分钟和 8 次危险操作。
+- 每个任务的不可提高硬上限是：128 次工具调用、256 次方块变更、1,024 格水平移动、20 分钟和 8 次危险操作。
 - TNT、熔岩和破坏性火焰始终拒绝；出生点保护范围内的方块变更和对受保护目标的攻击也会拒绝。达到动作阈值或需要承担后果的操作必须由主人确认。
 - `!stop`、断线、世界变化、模型不可用和进程退出都会撤销当前任务权限并取消后续动作。
 - 请勿直接在重要存档、重要建筑或正式多人服务器中测试。每次更新后先完成 [Windows 冒烟测试清单](docs/windows-smoke-test.md)。
 - `config.toml`、`data/` 和 `logs/` 保留在本机并被 Git 忽略。不要提交认证文件、API 密钥、启动器凭据、世界存档或个人路径。
-- 首次设置的浏览器存储键 `whitelily.onboarding.v1` 只保存界面恢复提示、语言和模型偏好，不保存主人用户名；普通日志和诊断包也不得包含主人用户名原文。
-- WhiteLily 不控制或修改 PCL2，不扫描其他电脑，也不连接 `127.0.0.1` 以外的地址。
-- 目前没有 API 密钥回退；`allow_api_key_fallback` 必须保持为 `false`。
+- 迁移完成后，浏览器存储键 `whitelily.onboarding.v1` 只保存界面恢复提示和语言。各服务分别在本机保存模型偏好。浏览器存储、普通日志和诊断包均不得包含主人用户名原文。
+- WhiteLily 不控制或修改 PCL2，不扫描其他电脑。Minecraft 连接仅使用 `127.0.0.1`，云端模型请求会发往所选服务。
+- ChatGPT 不提供 Platform API 密钥回退。请保持 `allow_api_key_fallback` 为 `false`。DeepSeek 使用独立的 API 密钥。
 
 ### 开发与验证
 
@@ -139,6 +222,7 @@ npm run build
 | [Electron 02 引导与连接](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-02-onboarding-connection.md)        | Beta 已实现 | ChatGPT 登录、实时模型选择、只读 PCL2 发现和 LAN 确认     |
 | [Electron 03 配置、记忆与安全](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-03-profiles-memory-safety.md) | 开发中      | 可编辑伙伴配置、分层记忆、世界绑定、安全预设与本地诊断    |
 | [Electron 04 安装包与发布](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-04-installer-release.md)          | Beta 已发布 | 内置运行时的 NSIS 安装器、升级/卸载保护、校验和与发布门禁 |
+| [本机 LAN Bridge](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/specs/2026-08-10-local-lan-bridge-design.md)                                   | beta.2 候选 | 官方认证 LAN 证明、当前实例组件管理与 Bridge 约束 Avatar  |
 
 旧版 v0.1.1 CLI ZIP 没有桌面端、PCL2/LAN 检测或模型选择 UI；这些能力从 `v0.2.0-beta.1` Windows 桌面安装包开始提供。
 
@@ -162,42 +246,102 @@ npm run build
 
 ## English
 
-### Windows installer (v0.2.0-beta.1)
+### Source preview
 
-> **Release status: Public Beta.** The `v0.2.0-beta.1` Windows x64 EXE passed Windows Sandbox install, launch, keep-data uninstall, reinstall, and delete-data uninstall acceptance, plus a same-machine Minecraft Java 1.21.5 LAN connection check. It is distributed as a GitHub prerelease.
+This branch includes recent dialogue, item handoffs, container interactions, a live inventory and adjustable task limits. Bridge 0.2.2 highlights selected logs in purple while confirmation is pending. Confirm the highlighted tree or cancel. Clearing leaves requires separate confirmation. [Bloom 1.1.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) is optional. Earlier installers on GitHub Releases do not include this update. Use JDK 21 and run the component build commands in the [Chinese quick start](#首次构建游戏组件) after installing dependencies. Keep credentials and local records out of Git.
 
-Download both assets from the official [GitHub Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) page:
+### First run of the development build
 
-- [`WhiteLily-0.2.0-beta.1-windows-x64-setup.exe`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.1/WhiteLily-0.2.0-beta.1-windows-x64-setup.exe)
-- [`WhiteLily-0.2.0-beta.1-windows-x64-setup.exe.sha256`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.1/WhiteLily-0.2.0-beta.1-windows-x64-setup.exe.sha256)
+On Windows 11 x64, use Node.js 24 or later and npm 11 or later. Run `npm ci` and then `npm run desktop:dev` from the repository root to open the desktop setup wizard. The three choices below apply to the current source tree. Older installers have their own sign-in and component requirements.
+
+**Want to look around first?** Select **Open WhiteLily and set up later** on the first screen. You can explore the app and change local settings without signing in, entering a key or installing a local model. WhiteLily first checks that no connection or task is active. Deferring setup leaves the companion stopped and prevents automatic connection. In-game chat and tasks require completed setup and a game connection.
+
+- When you are ready to connect, go to **Home** and select **Continue setup**. Follow the wizard to confirm the model, owner and local world.
+- To switch providers or manage your DeepSeek key, open **Choose a model provider** from either **AI model** or **Settings** in the sidebar. Save the key before leaving the page. Unsaved key text is discarded. The **AI model** page hides the model list while a required key is missing or a restart is pending.
+
+1. Under **Choose a model provider**, check **Using … now** and **Next launch uses …**. DeepSeek is the default. You can also select ChatGPT or local Qwen3 8B directly.
+2. Prepare the provider as described below. If **Save choice** appears, select it and follow the restart prompt. Changing the active DeepSeek key also requires a restart. Saving leaves the current connection in place. Restarting disconnects the game session.
+3. Once the desired provider appears as active, choose a model and confirm the owner's exact, case-sensitive Minecraft Java username. Start Minecraft Java 1.21.5 in PCL2, open a disposable single-player world to LAN, then review and confirm the local connection in WhiteLily.
+
+| Provider                 | Access, charges and setup                                                                                                                                                         |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| ChatGPT (`openai`)       | Follow the browser sign-in prompt with a ChatGPT account that has Codex access. The account determines available models and usage limits. No OpenAI Platform API key is needed.   |
+| DeepSeek (`deepseek`)    | Supply your own DeepSeek API key. DeepSeek bills API usage separately. Select **Save key** before saving the provider choice. No ChatGPT sign-in is needed.                       |
+| Local Qwen3 8B (`local`) | Install the offline package below. Inference runs on your computer without a model account, key or cloud inference fees. If loading fails, WhiteLily stays offline for inference. |
+
+The desktop app uses your saved provider first. Before you save a choice, you can set `WHITELILY_MODEL_PROVIDER` to one of the IDs in the table. WhiteLily can encrypt a DeepSeek key locally using Windows or read `DEEPSEEK_API_KEY` from the launch environment. A saved key takes precedence. Clearing it leaves the environment variable intact. Keep keys out of the repository, game chat and `config.toml`.
+
+Existing selections named `deepseek-chat` and `deepseek-reasoner` both use `deepseek-flash`. Chat disables thinking and Reasoner enables it. You can keep your existing configuration.
+
+#### Restarting after a change
+
+- In packaged builds of this version and standalone development launches with a prebuilt renderer (`WHITELILY_BUILT_RENDERER=1`), select **Restart WhiteLily**. Set that variable only when launching the standalone app with the renderer already built.
+- When using `npm run desktop:dev` or `npm run dev` in the desktop workspace, select **Quit and reopen manually**, wait for the development server to exit, then run the same command again. Closing the window may send the app to the tray. You can also quit from the tray.
+
+#### Installing local Qwen3 8B
+
+**The repository and desktop app ship without model weights.** Use Windows x64, a Vulkan-capable GPU and driver, and enough GPU and system memory for the model and its 32,768-token context. Allow at least 6 GB of free space on the destination drive in addition to your source files. Prepare a trusted offline source directory containing these items.
+
+- `Qwen3-8B.gguf` (the [Qwen3 8B](https://ollama.com/library/qwen3:8b) model layer) and its `LICENSE-Qwen3`. The expected weight SHA-256 is `a3de86cd1c132c822487ededd47a324c50491393e6565cd14bafa40d0b8e686f`.
+- A `node_modules` tree matching the pinned hashes for `node-llama-cpp` 3.22.4, `@node-llama-cpp/win-x64-vulkan` and their dependencies. The GGUF alone is insufficient.
+
+Start the desktop app once to create its data directory, then quit from the tray. Run the following in PowerShell from the repository root and enter the absolute path to your offline source directory. The first argument is a **new** destination directory that must not already exist. The second is the required offline source directory.
+
+```powershell
+$source = Read-Host 'Absolute path to the offline source directory'
+$target = Join-Path $env:LOCALAPPDATA 'WhiteLily\local-model'
+node .\scripts\prepare-local-qwen.mjs "$target" "$source"
+```
+
+The script copies and verifies files offline. It never downloads dependencies or overwrites an existing directory. If setup fails, check the files, dependency versions, free space and destination path. Reopen WhiteLily and select **Local Qwen3 8B** after setup succeeds. The wizard checks for key files. Starting inference verifies the entire runtime, weights and GPU support.
+
+#### Game and data safety
+
+Game connections are limited to `127.0.0.1` on the same computer. With ChatGPT or DeepSeek, model requests can include chat, relevant memories, world state and tool results. All three providers use the same local safety checks. Intent classification has no action tools. Task permissions, budgets and confirmation rules govern execution. The owner can send `!stop` in game to stop the current task.
+
+The current component pack contains Bridge, optional Avatar and Fabric API. It runs without GeckoLib. Official-auth LAN sessions require Bridge. Restart Minecraft after installing it. For the 3D model, install Bloom separately in the active client, restart Minecraft and select the built-in WhiteLily avatar. See `subprojects/whitelily-avatar/bloom-fabric/README.md` in the source tree.
+
+### Windows installer (v0.2.0-beta.2)
+
+> **Release status: Public Beta candidate.** `v0.2.0-beta.2` is one Windows x64 EXE combining persistent model hot switching and Minecraft action-workspace repair. This candidate passed extraction inspection, clean Windows Sandbox installation, in-place beta.1 upgrade, workspace repair, data-preservation, uninstall, and reinstall checks. Real actions must still be accepted only in a confirmed disposable Minecraft Java 1.21.5 LAN world. The latest publicly released desktop build remains [`v0.2.0-beta.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1); beta.2 will not be published before its remaining gates pass.
+
+After `v0.2.0-beta.2` is published, download both assets from the official [GitHub Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) page:
+
+- [`WhiteLily-0.2.0-beta.2-windows-x64-setup.exe`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.2/WhiteLily-0.2.0-beta.2-windows-x64-setup.exe)
+- [`WhiteLily-0.2.0-beta.2-windows-x64-setup.exe.sha256`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/download/v0.2.0-beta.2/WhiteLily-0.2.0-beta.2-windows-x64-setup.exe.sha256)
 
 Verify the SHA-256 using the [Windows installation guide](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/installation-windows.md), then read the [unsigned build and SmartScreen guide](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/smartscreen.md). The first Beta is unsigned, so Windows SmartScreen may report an unknown publisher. Do not disable system protection or run a file from another source or with a mismatched hash.
 
-The installer bundles Electron, the WhiteLily child runtime, and an exact Codex CLI, so ordinary users do not need system Node.js, npm, Git, or Codex CLI. Complete ChatGPT sign-in inside WhiteLily; there is no Platform API-key fallback. You start and operate PCL2 yourself, use it to start Minecraft Java 1.21.5, and manually open a disposable world to LAN. WhiteLily does not launch, control, click, or modify PCL2 and connects only to `127.0.0.1` on the same computer.
+The installer bundles Electron, the WhiteLily child runtime, and an exact Codex CLI, so ordinary users do not need system Node.js, npm, Git, or Codex CLI. The beta.2 installer requires ChatGPT sign-in inside WhiteLily and has no Platform API-key fallback. You start and operate PCL2 yourself, use it to start Minecraft Java 1.21.5, and manually open a disposable world to LAN. WhiteLily does not launch, control, click, or modify PCL2 and only connects to Minecraft at `127.0.0.1` on the same computer.
+
+Beta.2 also bundles fixed-hash WhiteLily Bridge, optional Avatar, Fabric API `0.128.2+1.21.5`, GeckoLib `5.1.0`, and licenses. Setup stores only a current-user component preference and never searches or modifies PCL2/Minecraft; only the desktop app installs components into the currently verified Fabric Loader `>=0.16.14`, Minecraft `1.21.5` instance. Bridge is required for official-auth LAN and Avatar depends on Bridge. Restart Minecraft after a component write; existing worlds remain unchanged. WhiteLily never reads launcher/Microsoft/game credentials or changes global authentication, `online-mode`, the whitelist, scoreboards/teams, or world data.
 
 ### Positioning and status
 
-WhiteLily is a local AI companion runtime for Minecraft Java Edition. It joins a Minecraft world as a Mineflayer bot and lets the configured owner interact with a locally authenticated Codex session from the normal in-game chat. It is not a Minecraft client mod and does not replace the launcher.
+WhiteLily is a local AI companion runtime for Minecraft Java Edition. It joins a Minecraft world as a Mineflayer bot and lets the configured owner interact with the selected model through in-game chat. It is not a Minecraft client mod and does not replace the launcher.
 
-**Current status: Public Beta.** The latest public version is **v0.2.0-beta.1**, with a per-user Windows x64 installer. The older [`v0.1.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.1.1) CLI ZIP remains available for developer reference, but it is not the desktop installer.
+**Current status: Public Beta.** The latest public release is **v0.2.0-beta.1**; the current release candidate is **v0.2.0-beta.2**, with one per-user Windows x64 installer. The older [`v0.1.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.1.1) CLI ZIP remains available for developer reference, but it is not the desktop installer.
 
-`v0.2.0-beta.1` includes the Electron control center, ChatGPT sign-in and state recovery, live model selection, read-only PCL2 discovery, Minecraft LAN detection and confirmation, and first-run/live-switch owner identity. It is the first one-click desktop installer for general Beta testers and should still be used only with a disposable world.
+`v0.2.0-beta.2` includes the Electron control center, ChatGPT sign-in and recovery, persistent model hot switching, read-only PCL2 discovery, Minecraft LAN detection and confirmation, live owner changes, and automatically provisioned and repaired Minecraft action workspace. It should still be used only with a disposable world.
 
 ### Current runtime architecture
 
 ```text
-PowerShell scripts / CLI
+Desktop app / PowerShell scripts / CLI
   └─ RuntimeFacade
       └─ WhiteLilyAppLifecycle
           ├─ CompanionService ── TaskController / TurnToolBudget
-          ├─ local Codex app-server
-          └─ constrained MCP tools ── ActionExecutor ── SafetyEngine
-                                                  └─ MinecraftPort
-                                                      └─ Mineflayer
-                                                          └─ 127.0.0.1 Minecraft LAN world
+          ├─ local MCP ── constrained tool registry
+          └─ Model provider (Codex app-server, DeepSeek or local Qwen3)
+              ├─ intent thread (no action tools)
+              └─ execution thread dynamic minecraft_* ── same constrained tool registry
+                                                          └─ ActionExecutor ── SafetyEngine
+                                                                                └─ MinecraftPort
+                                                                                    └─ Mineflayer
+                                                                                        └─ 127.0.0.1 Minecraft LAN world
 ```
 
-`RuntimeFacade` exposes the stable `start()`, `stop(reason)`, `subscribe()`, and `snapshot()` boundary. Codex can propose game operations only through constrained MCP tools. Trusted game snapshots, task leases, budgets, safety policy, and the action executor check a request in layers before Mineflayer is called. See [runtime architecture](docs/runtime-architecture.md) for the full dependency direction and stop order.
+`RuntimeFacade` exposes the stable `start()`, `stop(reason)`, `subscribe()`, and `snapshot()` boundary. Ordinary conversation and intent classification receive no action tools; only the execution thread for a validated task receives constrained dynamic Minecraft tools. Dynamic tools and the local MCP endpoint reuse the same registry, so trusted game snapshots, task leases, budgets, safety policy, and the action executor still check every request in layers before Mineflayer is called. See [runtime architecture](docs/runtime-architecture.md) for the full dependency direction and stop order.
 
 PCL2 always remains under user control. WhiteLily does not launch, control, click, or modify PCL2; the current release only connects to a Minecraft world that the user manually opens to LAN.
 
@@ -212,7 +356,7 @@ PCL2 always remains under user control. WhiteLily does not launch, control, clic
 - Includes reproducible Windows setup, doctor, start, stop, release-check, and ZIP-packaging scripts.
 - The v0.1.1 automated baseline contains 32 test files and 831 tests.
 
-### Current support matrix
+### v0.1.1 support matrix
 
 | Item                   | v0.1.1 support                                             |
 | ---------------------- | ---------------------------------------------------------- |
@@ -225,11 +369,11 @@ PCL2 always remains under user control. WhiteLily does not launch, control, clic
 | Model entry point      | Local Codex CLI authenticated with ChatGPT                 |
 | Recommended test world | A disposable single-player world manually opened to LAN    |
 
-Availability and limits depend on the user's ChatGPT/Codex account and current product rules. WhiteLily uses the applicable shared usage or credits of the local signed-in session, does not promise unlimited or fixed usage, and does not fall back to separately billed Platform API keys. See the official [Codex pricing](https://learn.chatgpt.com/docs/pricing.md) and [authentication documentation](https://learn.chatgpt.com/docs/auth).
+When you choose ChatGPT, availability and limits depend on your ChatGPT/Codex account and current product rules. WhiteLily uses the applicable shared usage or credits of the local signed-in session, does not promise unlimited or fixed usage, and does not fall back to separately billed Platform API keys. See the official [Codex pricing](https://learn.chatgpt.com/docs/pricing.md) and [authentication documentation](https://learn.chatgpt.com/docs/auth).
 
-### Quick start
+### Quick start for the v0.2.0-beta.2 installer
 
-The following workflow applies to the `v0.2.0-beta.1` desktop installer, not the older v0.1.1 CLI ZIP. Read the [complete Windows 11 + PCL2 installation guide](docs/installation-windows.zh-CN.md) first. Validate every installation and update in a disposable world.
+The following workflow applies to the `v0.2.0-beta.2` desktop installer, not the older v0.1.1 CLI ZIP. Read the [complete Windows 11 + PCL2 installation guide](docs/installation-windows.zh-CN.md) first. Validate every installation and update in a disposable world.
 
 1. Complete the installation guide, then open the WhiteLily desktop app.
 2. Sign in with ChatGPT inside WhiteLily and choose a model from the live catalog.
@@ -239,6 +383,18 @@ The following workflow applies to the `v0.2.0-beta.1` desktop installer, not the
 6. To change the owner later, use WhiteLily Settings → Owner identity and confirm the change without disconnecting or reconnecting the bot.
 
 A live owner change immediately revokes the old owner's command authority and cancels any active task authorized by that owner, so pending actions do not continue. WhiteLily, the Mineflayer connection, and the local Codex service remain connected. If the new owner is offline, the UI waits for the new owner and does not restore the old owner's authority.
+
+#### Persistent model hot switching and action workspace
+
+`v0.2.0-beta.2` combines both capabilities in the same installer; there is no separate model or action installer.
+
+Open **AI model**, choose a model and reasoning effort from the current ChatGPT session's live catalog, then select **Apply model**.
+
+A successful model switch stops the active task and revokes its pending actions without disconnecting the confirmed Minecraft LAN session. WhiteLily saves and displays the new selection only after the model is ready, and keeps using it after either the child runtime or desktop app restarts. If switching fails, the previous model selection and connection remain in place so you can retry.
+
+On every start, WhiteLily verifies and, when necessary, atomically repairs `.codex/config.toml`, `AGENTS.md`, and `workspace-manifest.json` under `%LOCALAPPDATA%\WhiteLily\codex-workspace`. Stable recovery codes are `WORKSPACE_RESOURCE_INVALID`, `WORKSPACE_DEPLOY_FAILED`, and `WORKSPACE_ROLLBACK_FAILED`. Quit and retry first, then run the same beta.2 installer as a repair install; do not download scripts manually or add an API key to the workspace.
+
+Known Beta limits: only same-machine `127.0.0.1` Minecraft Java 1.21.5 LAN worlds are supported; model catalog, latency, and usage limits depend on the ChatGPT/Codex account; actions are limited to the current constrained tool catalog and arbitrary requests are not guaranteed. Uninstall keeps `%LOCALAPPDATA%\WhiteLily` by default and deletes that exact data root only when the user explicitly chooses **Delete WhiteLily data**.
 
 #### Advanced troubleshooting: manual owner configuration
 
@@ -265,14 +421,14 @@ Only the player whose name exactly matches `owner_username` can use management c
 
 ### Safety and privacy boundaries
 
-- Immutable per-task hard caps are 64 tool calls, 256 block changes, 1,024 blocks of horizontal travel, 10 minutes, and 8 dangerous operations.
+- Immutable per-task hard caps are 128 tool calls, 256 block changes, 1,024 blocks of horizontal travel, 20 minutes, and 8 dangerous operations.
 - TNT, lava, and destructive fire are always denied. Block changes inside spawn protection and attacks on protected targets are also denied. Threshold-crossing or consequential actions require owner confirmation.
 - `!stop`, disconnect, world change, model unavailability, and process exit revoke current task authority and cancel later actions.
 - Do not begin in a valuable save, near important builds, or on a production multiplayer server. Complete the [Windows smoke-test checklist](docs/windows-smoke-test.md) after every update.
 - `config.toml`, `data/`, and `logs/` remain local and are ignored by Git. Never commit authentication files, API keys, launcher credentials, world saves, or personal paths.
-- The first-run browser storage key `whitelily.onboarding.v1` stores only UI resume hints, locale, and model preference—not the owner username. Normal logs and diagnostic bundles must not contain the owner username in plaintext either.
-- WhiteLily does not control or modify PCL2, scan other computers, or connect to an address other than `127.0.0.1`.
-- There is currently no API-key fallback; `allow_api_key_fallback` must remain `false`.
+- After migration, `whitelily.onboarding.v1` in browser storage holds only the wizard progress and language. WhiteLily stores each provider’s model preference separately on this computer. Browser storage, ordinary logs, and diagnostics must never include the owner username in plain text.
+- WhiteLily does not control or modify PCL2 or scan other computers. Minecraft connections use `127.0.0.1` only. Cloud model requests go to the selected provider.
+- ChatGPT has no Platform API-key fallback. Keep `allow_api_key_fallback` set to `false`. DeepSeek uses its own API key.
 
 ### Development and verification
 
@@ -297,6 +453,7 @@ These four Electron implementation plans replace the earlier Tauri/Rust/sidecar 
 | [Electron 02 Onboarding and connection](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-02-onboarding-connection.md)     | Implemented in Beta | ChatGPT sign-in, live model selection, read-only PCL2 discovery, and LAN confirmation            |
 | [Electron 03 Profiles, memory, and safety](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-03-profiles-memory-safety.md) | In development      | Editable companion profiles, scoped memory, world binding, safety presets, and local diagnostics |
 | [Electron 04 Installer and release](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-04-installer-release.md)             | Published in Beta   | Bundled-runtime NSIS installer, upgrade/uninstall protection, checksums, and release gates       |
+| [Local LAN Bridge](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/specs/2026-08-10-local-lan-bridge-design.md)                                              | beta.2 candidate    | Official-auth LAN proof, current-instance component management, and Bridge-bound Avatar identity |
 
 The older v0.1.1 CLI ZIP has no desktop app, PCL2/LAN detection, or model-selection UI. Those capabilities are available starting with the `v0.2.0-beta.1` Windows desktop installer.
 

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 build/
+.dev-child/
 apps/desktop/dist-renderer/
 coverage/
 /config.toml
@@ -20,3 +21,12 @@ release/
 .worktrees/
 subprojects/whitelily-avatar/**/.gradle/
 subprojects/whitelily-avatar/**/build/
+
+# Local provider credentials and runtime profiles
+**/model-provider.key*
+**/*.pem
+**/*.pfx
+**/*.key
+/.local/
+/config/
+/codex/

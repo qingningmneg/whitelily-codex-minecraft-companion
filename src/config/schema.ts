@@ -41,6 +41,8 @@ export const appConfigSchema = z
 export type RawAppConfig = z.infer<typeof appConfigSchema>;
 
 export interface ConfirmedRuntimeConnection {
+  /** Main-process-only correlation key. Never accepted from the TOML or renderer. */
+  readonly lanSessionFingerprint?: string;
   readonly host: "127.0.0.1";
   readonly port: number;
 }

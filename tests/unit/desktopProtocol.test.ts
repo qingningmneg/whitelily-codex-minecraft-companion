@@ -14,11 +14,249 @@ const idleSnapshot = {
   lifecycle: "idle",
   minecraft: { state: "disconnected", sessionId: null },
   codex: { state: "stopped", model: null },
+  actions: null,
   task: null,
+  actionQueue: { goal: null, items: [] },
   lastError: null,
 } as const;
 
+describe("private legacy maintenance protocol", () => {
+  const id = "1".repeat(32);
+  const rowToken = "2".repeat(32);
+  const input = {
+    previewId: id,
+    rowToken,
+    decision: "release_legacy",
+    acknowledgement: "released_is_not_restored",
+  } as const;
+  const preview = {
+    status: "ready",
+    previewId: id,
+    expiresAt: "2026-10-19T00:02:00.000Z",
+    rows: [
+      {
+        rowToken,
+        plot: { x: 0, y: 64, z: 0 },
+        originalStatus: "needs_replant",
+        resolution: "unresolved",
+        canAssociate: true,
+        canRelease: true,
+        canReinstate: false,
+      },
+    ],
+    nextCursor: null,
+  } as const;
+  const command = (kind: string, value: unknown) =>
+    parseDesktopRequest({ version: 1, id: "legacy", command: { kind, input: value } }).command;
+
+  it("round trips only the three fixed private command inputs and strict results", () => {
+    expect(parseDesktopCommandResult(command("preview_legacy_maintenance", {}), preview)).toEqual(
+      preview,
+    );
+    expect(
+      parseDesktopCommandResult(command("commit_legacy_maintenance", input), {
+        status: "applied",
+        decision: "release_legacy",
+        remainingUnknown: 1,
+      }),
+    ).toEqual({ status: "applied", decision: "release_legacy", remainingUnknown: 1 });
+    expect(
+      parseDesktopCommandResult(command("cancel_legacy_maintenance", { previewId: id }), {
+        cancelled: true,
+      }),
+    ).toEqual({ cancelled: true });
+    expect(
+      parseDesktopResponse({ version: 1, id: "legacy", ok: true, result: preview }),
+    ).toMatchObject({ ok: true, result: preview });
+  });
+
+  it.each([
+    { worldId: "injected" },
+    { permission: "allowed" },
+    { status: "restored" },
+    { acknowledgement: "ownership_is_my_judgment" },
+    { decision: "clear_all" },
+    { previewId: "A".repeat(32) },
+  ])("rejects injected commit fields %#", (extra) => {
+    expect(() => command("commit_legacy_maintenance", { ...input, ...extra })).toThrow(
+      "invalid desktop request",
+    );
+  });
+
+  it.each([
+    ["preview_legacy_maintenance", { cursor: id }, "cursor"],
+    ["commit_legacy_maintenance", input, "previewId"],
+    ["cancel_legacy_maintenance", { previewId: id }, "previewId"],
+  ] as const)(
+    "rejects non-data nested inputs for %s without reading getters",
+    (kind, valid, field) => {
+      let reads = 0;
+      const accessor = { ...valid };
+      Object.defineProperty(accessor, field, {
+        enumerable: true,
+        get: () => {
+          reads += 1;
+          return id;
+        },
+      });
+      expect(() => command(kind, accessor)).toThrow("invalid desktop request");
+      expect(reads).toBe(0);
+      expect(() => command(kind, Object.create(valid))).toThrow("invalid desktop request");
+      const hidden = { ...valid };
+      Object.defineProperty(hidden, field, { enumerable: false, value: id });
+      expect(() => command(kind, hidden)).toThrow("invalid desktop request");
+      expect(() => command(kind, { ...valid, [Symbol("extra")]: true })).toThrow(
+        "invalid desktop request",
+      );
+    },
+  );
+
+  it.each([
+    ["preview_legacy_maintenance", { cursor: id }],
+    ["commit_legacy_maintenance", input],
+    ["cancel_legacy_maintenance", { previewId: id }],
+  ] as const)("rejects own __proto__ fields rather than interpreting them in %s", (kind, valid) => {
+    const injected = JSON.parse(`{"__proto__":${JSON.stringify(valid)}}`);
+    expect(() => command(kind, injected)).toThrow("invalid desktop request");
+    expect(() => command(kind, { ...valid, ...injected })).toThrow("invalid desktop request");
+  });
+
+  it("rejects result leaks, unsupported reasons, row17, unsafe plots and malformed tokens", () => {
+    const cmd = command("preview_legacy_maintenance", {});
+    for (const bad of [
+      { ...preview, credentials: "injected" },
+      { ...preview, rows: [{ ...preview.rows[0], worldId: "old-world" }] },
+      { ...preview, rows: Array.from({ length: 17 }, () => preview.rows[0]) },
+      { ...preview, rows: [{ ...preview.rows[0], plot: { x: Infinity, y: 64, z: 0 } }] },
+      { ...preview, previewId: "1".repeat(31) },
+      { status: "unavailable", reason: "RAW_PATH_OR_ERROR" },
+    ])
+      expect(() => parseDesktopCommandResult(cmd, bad)).toThrow("invalid desktop command result");
+    expect(() =>
+      parseDesktopCommandResult(command("commit_legacy_maintenance", input), {
+        status: "indeterminate",
+        reason: "LEGACY_REVIEW_STALE",
+      }),
+    ).toThrow("invalid desktop command result");
+    expect(() =>
+      parseDesktopCommandResult(command("cancel_legacy_maintenance", { previewId: id }), {
+        cancelled: true,
+        changed: true,
+      }),
+    ).toThrow("invalid desktop command result");
+  });
+
+  it.each(["applied", "committed_stale"] as const)(
+    "does not credit a different decision in a %s reply",
+    (status) => {
+      expect(() =>
+        parseDesktopCommandResult(command("commit_legacy_maintenance", input), {
+          status,
+          decision: "associate_current",
+          remainingUnknown: 1,
+        }),
+      ).toThrow("invalid desktop command result");
+    },
+  );
+});
+
 describe("desktop protocol v1", () => {
+  it("round-trips a bounded queue projection without authority fields", () => {
+    const actionQueue = {
+      goal: "制作面包",
+      items: [
+        {
+          index: 1,
+          kind: "find_blocks",
+          summary: "寻找成熟小麦",
+          status: "waiting",
+          retryCount: 0,
+          enqueuedAt: "2026-08-15T00:00:00.000Z",
+        },
+      ],
+    } as const;
+    const snapshot = { ...idleSnapshot, actionQueue };
+
+    expect(parseDesktopCommandResult({ kind: "get_status" }, snapshot)).toEqual(snapshot);
+    expect(
+      parseDesktopEvent({
+        version: DESKTOP_PROTOCOL_VERSION,
+        event: { kind: "action_queue", revision: 1, actionQueue },
+      }),
+    ).toEqual({
+      version: DESKTOP_PROTOCOL_VERSION,
+      event: { kind: "action_queue", revision: 1, actionQueue },
+    });
+    expect(JSON.stringify(snapshot.actionQueue)).not.toMatch(/lease|observation|position|"x"/iu);
+
+    for (const invalid of [
+      { ...actionQueue, goal: "花".repeat(161) },
+      { ...actionQueue, authority: "private" },
+      {
+        ...actionQueue,
+        items: [{ ...actionQueue.items[0], enqueuedAt: "2026-08-15 00:00:00" }],
+      },
+      {
+        ...actionQueue,
+        items: [{ ...actionQueue.items[0], leaseId: "private" }],
+      },
+      {
+        ...actionQueue,
+        items: Array.from({ length: 257 }, (_, index) => ({
+          ...actionQueue.items[0],
+          index: index + 1,
+        })),
+      },
+    ]) {
+      expect(() =>
+        parseDesktopCommandResult(
+          { kind: "get_status" },
+          { ...idleSnapshot, actionQueue: invalid },
+        ),
+      ).toThrow("invalid desktop command result");
+    }
+  });
+
+  it("parses only exact action capability snapshots and events", () => {
+    const ready = {
+      state: "ready",
+      workspaceVersion: "workspace-1",
+      mcpListening: true,
+      discoveredToolCount: 15,
+    } as const;
+    const snapshot = {
+      ...idleSnapshot,
+      revision: 4,
+      lifecycle: "running",
+      actions: ready,
+    } as const;
+    const event = { kind: "actions", revision: 5, state: ready } as const;
+
+    expect(parseDesktopCommandResult({ kind: "get_status" }, snapshot)).toEqual(snapshot);
+    expect(parseDesktopEvent({ version: DESKTOP_PROTOCOL_VERSION, event })).toEqual({
+      version: DESKTOP_PROTOCOL_VERSION,
+      event,
+    });
+
+    for (const actions of [
+      { ...ready, mcpListening: false },
+      { ...ready, discoveredToolCount: -1 },
+      { ...ready, workspaceVersion: "../private" },
+      {
+        state: "failed",
+        workspaceVersion: "workspace-1",
+        mcpListening: false,
+        discoveredToolCount: 15,
+        errorCode: "SERVER CLOSED",
+      },
+      { state: "starting", workspaceVersion: "workspace-1", listening: true },
+    ]) {
+      expect(() =>
+        parseDesktopCommandResult({ kind: "get_status" }, { ...idleSnapshot, actions }),
+      ).toThrow("invalid desktop command result");
+    }
+  });
+
   it("parses only strict owner identity read and revision-checked update commands", () => {
     const read = { kind: "read_owner_identity" as const };
     const update = {
@@ -511,6 +749,13 @@ describe("desktop protocol v1", () => {
 
     const preview = {
       exportId: "diagnostic_1234567890",
+      actionCapability: {
+        workspaceVersion: "workspace-1",
+        state: "ready" as const,
+        mcpListening: true,
+        discoveredToolCount: 16,
+        errorCode: null,
+      },
       files: [
         { logicalName: "app-version.json", size: 20, redactions: 0 },
         { logicalName: "os-summary.json", size: 20, redactions: 0 },
@@ -530,6 +775,18 @@ describe("desktop protocol v1", () => {
       ],
     };
     expect(parseDesktopCommandResult(previewCommand, preview)).toEqual(preview);
+    for (const errorCode of [
+      "bearer_private_token",
+      "users_private_codex_workspace",
+      "raw_mcp_response_body",
+    ]) {
+      expect(() =>
+        parseDesktopCommandResult(previewCommand, {
+          ...preview,
+          actionCapability: { ...preview.actionCapability, state: "failed", errorCode },
+        }),
+      ).toThrow("invalid desktop command result");
+    }
     expect(() =>
       parseDesktopCommandResult(previewCommand, {
         exportId: preview.exportId,
@@ -769,6 +1026,154 @@ describe("desktop protocol v1", () => {
         command: { kind: "set_memory_scope", scope: { mode: "world" } },
       }),
     ).toThrow("invalid desktop request");
+  });
+
+  it("limits desktop recovery to the displayed revision without accepting an old task or a command", () => {
+    const command = { kind: "request_companion_recovery" as const, expectedRevision: 3 };
+    const request = { version: DESKTOP_PROTOCOL_VERSION, id: "recover", command };
+    expect(parseDesktopRequest(request)).toEqual(request);
+    expect(parseDesktopCommandResult(command, { accepted: false })).toEqual({ accepted: false });
+    for (const invalid of [{ expectedRevision: -1 }, { command: "!resume" }, { goal: "go" }]) {
+      expect(() =>
+        parseDesktopRequest({ ...request, command: { ...command, ...invalid } }),
+      ).toThrow();
+    }
+    expect(() =>
+      parseDesktopCommandResult(
+        { kind: "read_companion_transcript" },
+        { entries: [], recovery: "private" },
+      ),
+    ).toThrow();
+  });
+
+  it("accepts only bounded, distinct item totals with no private fields in the companion poll", () => {
+    const parse = (backpack: unknown) =>
+      parseDesktopCommandResult({ kind: "read_companion_transcript" }, { entries: [], backpack });
+    const stack = { name: "stone", count: 128 };
+    expect(parse([stack])).toEqual({ entries: [], backpack: [stack] });
+    for (const invalid of [
+      [stack, stack],
+      [{ ...stack, nbt: "private" }],
+      [{ ...stack, name: "a secret!" }],
+      [{ ...stack, count: 0 }],
+      [{ ...stack, count: 1.5 }],
+      [{ ...stack, count: 10000 }],
+      Array.from({ length: 37 }, (_, i) => ({ name: "item_" + i, count: 1 })),
+    ]) {
+      expect(() => parse(invalid)).toThrow("invalid desktop command result");
+    }
+  });
+
+  it("keeps optional task defaults separate from a complete active-task adjustment result", () => {
+    const input = { taskId: "task_a", limits: { maxToolCalls: 96 } };
+    const adjust = { kind: "adjust_task_limits" as const, input };
+    const request = { version: DESKTOP_PROTOCOL_VERSION, id: "limit", command: adjust };
+    expect(parseDesktopRequest(request)).toEqual(request);
+    const defaults = { kind: "save_task_limit_preferences" as const, input: {} };
+    expect(parseDesktopRequest({ ...request, command: defaults }).command).toEqual(defaults);
+    const result = { taskLimitPreferences: {} };
+    expect(parseDesktopCommandResult(defaults, result)).toEqual(result);
+    expect(() => parseDesktopCommandResult(adjust, result)).toThrow();
+    expect(() => parseDesktopCommandResult(adjust, { adjustedTaskLimits: input.limits })).toThrow();
+    expect(() =>
+      parseDesktopCommandResult(defaults, { taskLimitPreferences: { maxToolCalls: 129 } }),
+    ).toThrow();
+    for (const bad of [
+      { ...input, taskId: "private-lease" },
+      { ...input, lease: "not-issued" },
+      { ...input, limits: { maxToolCalls: 0.5 } },
+      { ...input, limits: { maxBlockChanges: -1 } },
+      { ...input, limits: { maxDangerousOperations: 9 } },
+      { ...input, limits: { maxHorizontalTravel: 1025 } },
+      { ...input, limits: { maxDurationMs: 1_200_001 } },
+      { ...input, limits: { maxToolCalls: 12, allowedActions: ["say"] } },
+    ]) {
+      expect(() =>
+        parseDesktopRequest({ ...request, command: { ...adjust, input: bad } }),
+      ).toThrow();
+    }
+    let read = false;
+    const getter = {
+      get maxToolCalls() {
+        read = true;
+        return 9;
+      },
+    };
+    expect(() =>
+      parseDesktopRequest({
+        ...request,
+        command: { ...adjust, input: { ...input, limits: getter } },
+      }),
+    ).toThrow();
+    expect(read).toBe(false);
+  });
+
+  it("round-trips desktop owner messages and companion transcript results strictly", () => {
+    const submit = {
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "owner-message-1",
+      command: { kind: "submit_owner_message" as const, text: "白百合，过来我身边" },
+    };
+    expect(parseDesktopRequest(submit)).toEqual(submit);
+    expect(parseDesktopCommandResult(submit.command, { accepted: true })).toEqual({
+      accepted: true,
+    });
+    expect(
+      parseDesktopResponse({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "owner-message-1",
+        ok: true,
+        result: { accepted: false },
+      }),
+    ).toEqual({
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "owner-message-1",
+      ok: true,
+      result: { accepted: false },
+    });
+    expect(() => parseDesktopCommandResult(submit.command, { accepted: "yes" })).toThrow(
+      "invalid desktop command result",
+    );
+    for (const text of ["", "   ", "x".repeat(4_001)]) {
+      expect(() =>
+        parseDesktopRequest({
+          ...submit,
+          command: { kind: "submit_owner_message", text },
+        }),
+      ).toThrow("invalid desktop request");
+    }
+
+    const read = {
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "owner-transcript-1",
+      command: { kind: "read_companion_transcript" as const },
+    };
+    expect(parseDesktopRequest(read)).toEqual(read);
+    const transcript = { entries: [{ role: "owner" as const, text: "在吗", at: 1_000 }] };
+    expect(parseDesktopCommandResult(read.command, transcript)).toEqual(transcript);
+    expect(
+      parseDesktopResponse({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "owner-transcript-1",
+        ok: true,
+        result: transcript,
+      }),
+    ).toEqual({
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "owner-transcript-1",
+      ok: true,
+      result: transcript,
+    });
+    for (const entries of [
+      [{ role: "system", text: "在吗", at: 1_000 }],
+      [{ role: "owner", text: "", at: 1_000 }],
+      [{ role: "owner", text: "在吗", at: -1 }],
+      [{ role: "owner", text: "在吗", at: 1_000, extra: true }],
+    ]) {
+      expect(() => parseDesktopCommandResult(read.command, { entries })).toThrow(
+        "invalid desktop command result",
+      );
+    }
   });
 
   it("round-trips strict opaque memory migration commands and correlated results", () => {
@@ -1196,6 +1601,20 @@ describe("desktop protocol v1", () => {
     }
   });
 
+  it.each([
+    ["MINECRAFT_RECONNECT_EXHAUSTED", "Minecraft reconnect attempts were exhausted"],
+    ["MINECRAFT_TRANSPORT_FENCE_FAILED", "Minecraft transport could not be safely isolated"],
+  ] as const)("accepts the stable terminal Minecraft error %s", (code, message) => {
+    expect(
+      parseDesktopResponse({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "terminal-minecraft-error",
+        ok: false,
+        error: { code, message },
+      }),
+    ).toMatchObject({ ok: false, error: { code, message } });
+  });
+
   it("parses only an exact restart-safe connection invalidation signal", () => {
     const signal = {
       kind: "connection_invalidated",
@@ -1216,6 +1635,28 @@ describe("desktop protocol v1", () => {
       parseDesktopEvent({
         version: DESKTOP_PROTOCOL_VERSION,
         event: { ...signal, snapshot: { ...signal.snapshot, revision: 7 } },
+      }),
+    ).toThrow("invalid desktop event");
+    expect(
+      parseDesktopEvent({
+        version: DESKTOP_PROTOCOL_VERSION,
+        event: { ...signal, reason: "action_unavailable" },
+      }),
+    ).toMatchObject({ event: { reason: "action_unavailable" } });
+    expect(
+      parseDesktopEvent({
+        version: DESKTOP_PROTOCOL_VERSION,
+        event: { ...signal, reason: "world_rebinding" },
+      }),
+    ).toMatchObject({ event: { reason: "world_rebinding" } });
+    expect(() =>
+      parseDesktopEvent({
+        version: DESKTOP_PROTOCOL_VERSION,
+        event: {
+          ...signal,
+          reason: "world_rebinding",
+          snapshot: { ...signal.snapshot, lifecycle: "running" },
+        },
       }),
     ).toThrow("invalid desktop event");
     expect(() =>
@@ -1321,6 +1762,16 @@ describe("desktop protocol v1", () => {
     const snapshot = { ...idleSnapshot, revision: 7, lifecycle: "running", task } as const;
 
     expect(parseDesktopCommandResult({ kind: "get_status" }, snapshot)).toEqual(snapshot);
+    const modelChangedSnapshot = {
+      ...snapshot,
+      task: {
+        ...task,
+        budget: { ...budget, active: false, stopReason: "model_changed", startedAt: null },
+      },
+    } as const;
+    expect(parseDesktopCommandResult({ kind: "get_status" }, modelChangedSnapshot)).toEqual(
+      modelChangedSnapshot,
+    );
     expect(JSON.stringify(snapshot.task)).not.toContain("lease");
     expect(JSON.stringify(snapshot.task)).not.toContain("ownerUsername");
     expect(JSON.stringify(snapshot.task)).not.toContain("prompt");
@@ -1409,9 +1860,22 @@ describe("desktop protocol v1", () => {
             },
           ],
           selection: { mode: "automatic" },
+          legacyMigrationCompleted: true,
         },
       ),
-    ).toMatchObject({ models: [{ id: "live-model" }] });
+    ).toMatchObject({
+      models: [{ id: "live-model" }],
+      legacyMigrationCompleted: true,
+    });
+    expect(() =>
+      parseDesktopCommandResult(
+        { kind: "list_models" },
+        {
+          models: [],
+          selection: { mode: "automatic" },
+        },
+      ),
+    ).toThrow("invalid desktop command result");
     expect(
       parseDesktopCommandResult(
         {
@@ -1464,6 +1928,52 @@ describe("desktop protocol v1", () => {
     expect(() =>
       parseDesktopCommandResult({ kind: "get_status" }, { status: "signed_out" }),
     ).toThrow("invalid desktop command result");
+  });
+
+  it("parses model preference migration with the same bounded selection schema", () => {
+    const explicitRequest = {
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "migration-explicit",
+      command: {
+        kind: "migrate_model_preference",
+        candidate: {
+          mode: "explicit",
+          modelId: "gpt-live",
+          reasoningEffort: "high",
+        },
+      },
+    } as const;
+    expect(parseDesktopRequest(explicitRequest)).toEqual(explicitRequest);
+
+    const nullRequest = {
+      version: DESKTOP_PROTOCOL_VERSION,
+      id: "migration-null",
+      command: { kind: "migrate_model_preference", candidate: null },
+    } as const;
+    expect(parseDesktopRequest(nullRequest)).toEqual(nullRequest);
+
+    expect(() =>
+      parseDesktopRequest({
+        ...explicitRequest,
+        command: {
+          ...explicitRequest.command,
+          candidate: { ...explicitRequest.command.candidate, modelId: "../private" },
+        },
+      }),
+    ).toThrow("invalid desktop request");
+    expect(() =>
+      parseDesktopRequest({
+        ...nullRequest,
+        command: { ...nullRequest.command, localStorage: "raw-private-json" },
+      }),
+    ).toThrow("invalid desktop request");
+
+    const snapshot = {
+      models: [],
+      selection: { mode: "automatic" as const },
+      legacyMigrationCompleted: true,
+    };
+    expect(parseDesktopCommandResult(explicitRequest.command, snapshot)).toEqual(snapshot);
   });
 
   it("accepts account state events without ever including the login URL", () => {

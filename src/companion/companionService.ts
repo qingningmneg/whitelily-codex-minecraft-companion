@@ -1,23 +1,163 @@
-import { ActionExecutor } from "../actions/actionExecutor.js";
+import { setTimeout as waitForRecall } from "node:timers/promises";
+import { NavigationFailures, recallFailureMessage, requiresWalking } from "./ownerRecall.js";
+import {
+  gameModelNotice,
+  modelProvider,
+  ModelTransportError,
+  networkReason,
+  type ModelIssue,
+  type ModelReason,
+} from "../codex/modelIssue.js";
+import {
+  interpretDelivery,
+  containerLabel,
+  amendDelivery,
+  type DeliveryProgress,
+  resolveDelivery,
+  labelForDelivery,
+  deliveryUnit,
+  proposeMeal,
+  type DeliveryOffer,
+  type DeliveryDecision,
+} from "./ownerDelivery.js";
+import { plantingActions, requestsPlanting, runOwnerPlanting } from "./ownerPlanting.js";
+import {
+  fishingActions,
+  requestsFishing,
+  runOwnerFishing,
+  fishingFailureReply,
+} from "./ownerFishing.js";
+import { loggingActions, requestsLogging, runOwnerLogging } from "./ownerLogging.js";
+import { LoggingConsent } from "./loggingConsent.js";
+import { observeBlockConfirmations } from "./blockConfirmationPreview.js";
+import { followActions, ownerFollowCommand, runOwnerFollow } from "./ownerFollow.js";
+import {
+  containerTarget,
+  deliveryDisclosure,
+  runDelivery,
+  type DeliveryAccess,
+} from "./ownerDeliveryController.js";
+import { parseScout, runExploration, scoutDisclosure } from "./resourceExploration.js";
+import type { SurvivalPort } from "../autonomy/survivalController.js";
+import { parseSurvivalCommand } from "../autonomy/survivalGrant.js";
+import {
+  isAutonomyCommand,
+  isHarvestWithdrawal,
+  classifyLocalRequest,
+  type LocalRequest,
+  type GazeMode,
+  type LocalStamp,
+} from "./localOwnerRoute.js";
+import {
+  allowedByRestrictions,
+  isHarvestAction,
+  atWalkDestination,
+  asksWalkArrival,
+  claimsArrival,
+  countInstruction,
+  remainingConstraints,
+  restrictions,
+  revisedCount,
+  goalWithdrawal,
+  type TaskConstraints,
+} from "./taskCorrections.js";
+import { TurnDeadline } from "./turnDeadline.js";
+import { landmarkSelector } from "./landmarkSelector.js";
+import { searchLoadedResource, type LocalResourceSearch } from "./localResourceSearch.js";
+import type { ResourceLandmarkHint } from "../memory/resourceLandmarks.js";
+import { ActionExecutor, type AttributedActionResult } from "../actions/actionExecutor.js";
+import type { TrustedResourceActionContext } from "../resources/resourceActionGuard.js";
+import type { MaintenanceView } from "../resources/maintenanceCoordinator.js";
+import type { CraftingPlanRequest, CraftingPlanProgress } from "../resources/craftingPlan.js";
+import { LegacyMaintenanceReviewError } from "../resources/legacyMaintenanceReviewTypes.js";
+import { verifyGoalEvidence, type GoalVerification } from "./goalEvidenceVerifier.js";
+import type { PublicQueryFact } from "./publicQueryReport.js";
+import {
+  publicModelSpeech,
+  requestsPublicCoordinates,
+  type PublicSpeechInput,
+  type PublicSpeechPermit,
+} from "./publicModelSpeech.js";
+export { containsQueueStateDisclosure } from "./publicModelSpeech.js";
+import {
+  isUnresolvedEquipmentFailureReason,
+  type CompanionActionQueue,
+} from "../actions/actionQueue.js";
+import type {
+  QueuedActionExecutionContext,
+  QueuedActionRunner,
+  QueueRunnerEvent,
+} from "../actions/queuedActionRunner.js";
 import type { AutonomyReason } from "../autonomy/autonomyScheduler.js";
-import type { LocalCommand } from "../commands/commandParser.js";
-import type { CodexPort, CodexTurnResult } from "../codex/codexPort.js";
+import { MoodTracker } from "./mood.js";
+import { TranscriptBuffer, type CompanionTranscriptEntry } from "./transcript.js";
+import { announcesNextQuote, isQuoteSafetyControl } from "./quotedFollowUp.js";
+import { canQuote, RecentDialogue, type RecentDialogueLine } from "./recentDialogue.js";
+import { requestsDialoguePrivacy } from "./dialogueRecall.js";
+import { parseLocalCommand, type LocalCommand } from "../commands/commandParser.js";
+import { LOCAL_MODEL } from "../codex/directModels.js";
+import { claimsItemHandoff, heldItemReply, mealFollowUp } from "./heldItemReply.js";
+import { buildLocalFollowUp } from "./localDialogue.js";
+import type {
+  CodexPort,
+  CodexTurnResult,
+  CodexUsageRecoveryProbe,
+  LocalFollowUp,
+} from "../codex/codexPort.js";
+import type { ResolvedModelSelection } from "../codex/modelCatalog.js";
 import { selectModel } from "../codex/modelSelector.js";
-import type { CompanionMode } from "../domain/types.js";
+import {
+  GAME_ACTION_KINDS,
+  type CompanionMode,
+  type GameAction,
+  type Vec3,
+} from "../domain/types.js";
 import { SafeLogger } from "../logging/safeLogger.js";
 import { MemoryStore, type MemoryValidationSource } from "../memory/memoryStore.js";
 import { ScopedMemoryStore } from "../memory/scopedMemoryStore.js";
+import {
+  parsePreferenceRequest,
+  resolvePreferences,
+  shouldSaveAutomaticMemory,
+  withoutExpiredAddress,
+  type DialogueContext,
+} from "../memory/ownerPreferences.js";
+import {
+  EXPERIENCE_SKILL_VERSION,
+  type VerifiedExperienceStore,
+  type VerifiedExperience,
+  type VerifiedExperienceInput,
+  type ExperienceStep,
+  type ExperienceUse,
+} from "../memory/verifiedExperienceStore.js";
+import type {
+  ResourceGoal,
+  ResourceSelector,
+  ResourceSearchPage,
+} from "../resources/resourceTypes.js";
+import { searchLiveMemories } from "../world/liveMemoryQuery.js";
 import { MemoryMigration } from "../memory/memoryMigration.js";
-import { StateStore } from "../memory/stateStore.js";
+import {
+  StateStore,
+  type PersistentFarmObservation,
+  type PersistentQueueHistoryItem,
+} from "../memory/stateStore.js";
 import { ModeManager } from "../mode/modeManager.js";
 import { TOOL_ACTION_KINDS, TurnToolBudget, type ToolActionKind } from "../mcp/toolBudget.js";
 import type { MinecraftEvent, MinecraftPort } from "../minecraft/minecraftPort.js";
+import type {
+  GoalEvidenceScope,
+  ResourceEvidenceOwner,
+  ResourceEvidencePort,
+} from "../minecraft/resourceEvidencePort.js";
 import type { OwnerIdentityAccess, OwnerIdentitySnapshot } from "../identity/ownerIdentity.js";
 import { ConfirmationStore } from "../safety/confirmationStore.js";
+import { taskLimitOverridesSchema } from "../safety/taskLimitPreferences.js";
 import type { SafetyContext } from "../safety/safetyEngine.js";
 import {
   effectiveTaskLimits,
   HARD_TASK_LIMITS,
+  type TaskBudgetSnapshot,
   type TaskLease,
   type TaskLimits,
   type TaskStopReason,
@@ -25,6 +165,7 @@ import {
 import type { RuntimeAuthorityLoss } from "../runtime/runtimeEvents.js";
 import { isUnsolicitedActivityAllowed } from "../profile/behaviorPolicy.js";
 import type { CompanionProfile } from "../profile/profileSchema.js";
+import type { FarmingPreferenceAccess } from "../profile/farmingPreferenceStore.js";
 import {
   buildCompanionAutonomousTurn,
   buildCompanionRecoveryTurn,
@@ -32,17 +173,38 @@ import {
   companionTaskExecutionOutcomeSchema,
   companionTurnOutcomeSchema,
   type CompanionTurnOutcome,
+  type CompanionExecutionFeedback,
   type ProactiveKind,
+  type CompanionTaskBudgetView,
 } from "./promptBuilder.js";
 import {
   buildOwnerIntentTurn,
-  ownerIntentRepairPrompt,
+  acknowledgementContext,
+  conversationOnly,
+  hasGlobalFarmingEvidence,
+  repairIntentShape,
   parseOwnerIntentDecision,
   type IntentMemoryCandidate,
+  type OwnerIntentContext,
   type OwnerIntentDecision,
 } from "./intentRouter.js";
 import { ChatRouter } from "./chatRouter.js";
-import { TaskController, type ActiveTask, type TaskDisclosure } from "./taskController.js";
+import {
+  FarmingPermissionCoordinator,
+  type FarmingPermissionResult,
+} from "./farmingPermissionCoordinator.js";
+import { FarmObservationScheduler } from "./farmObservationScheduler.js";
+import {
+  TaskController,
+  type ActiveTask,
+  type CompletedTaskHandoff,
+  type TaskDisclosure,
+} from "./taskController.js";
+import {
+  QuestionCoordinator,
+  type QuestionInput,
+  type TrustedQuestionAnswer,
+} from "./questionCoordinator.js";
 
 const repairPrompt = "只返回符合既定结构的 JSON，不要使用 Markdown。";
 const recoveryRepairPrompt = [
@@ -54,6 +216,8 @@ const autonomousRepairPrompt = [
   repairPrompt,
   "Unsolicited autonomous turns must return task as null.",
   "Do not propose or persist a task, project, world mutation, or high-risk action.",
+  "只修正上一条答复的 JSON 格式，不得调用工具、重放动作或新增记忆。没有可靠依据时，不要声称已执行任何操作。",
+  '没有可确认的内容时，返回 {"reply":"","proactiveKind":null,"task":null,"memoryCandidates":[]}',
 ].join("\n");
 function balancedRepairPrompt(allowedKinds: readonly ProactiveKind[]): string {
   const allowed =
@@ -71,30 +235,32 @@ const unavailableMessage =
 
 const intentClarificationMessage = "你希望我陪你聊聊天，还是要我在游戏里做一件事？";
 const taskFailureMessage = "这次没能完成，请再试一次。";
-const filteredModelReply = "好，我知道了。";
-const ambiguousNaturalToolNames = new Set<ToolActionKind>(["say", "jump", "wait"]);
-const ambiguousNaturalToolNamePattern = [...ambiguousNaturalToolNames].join("|");
-const bareInternalToolNamePattern = new RegExp(
-  `\\b(?:${TOOL_ACTION_KINDS.filter((name) => !ambiguousNaturalToolNames.has(name)).join("|")})\\b`,
-  "iu",
-);
-const ambiguousToolInvocationPattern = new RegExp(
-  `(?:\`\\s*(?:${ambiguousNaturalToolNamePattern})\\s*\`)|(?:(?:\\b(?:call|invoke|execute|tool|action)\\b|(?:准备|将要|正在)?\\s*(?:调用|执行)|工具)[^\\r\\n.!?。！？]{0,32}\\b(?:${ambiguousNaturalToolNamePattern})\\b)`,
-  "iu",
-);
-const internalModelMetadataPattern =
-  /任务披露|minecraft_[a-z0-9_]+|工具调用|预算|租约|停止条件|expectedActions|allowedActions|maxToolCalls|maxBlockChanges|maxHorizontalTravel|maxDurationMs|maxDangerousOperations|leaseId|stopCondition/iu;
+const walkUnconfirmedMessage = "还没确认走到目标地点，我先停下了。";
+const legacyMaintenanceReviewMessage =
+  "旧补种记录尚未核对，暂时不能继续采收。请在软件的“旧补种责任核对”页面确认如何处理；重试不能解除这项保护。";
+const farmingPermissionQuestion = "我可以在这里种小麦吗？";
+const farmingFallbackConstraint = "不得新建农田，寻找现成的成熟小麦";
+const farmingTimeoutFallbackRepairPrompt = [
+  repairPrompt,
+  'For this permission-timeout fallback, before reporting status successfully call minecraft_find_blocks with tag:"mature_wheat" for the current task lease.',
+  "Do not wait, till_soil, plant_crop, or request wheat farming permission again.",
+  "Keep the required structured JSON output.",
+].join("\n");
+const farmingMutationKinds = new Set(["till_soil", "plant_crop"] as const);
+const wheatObservationDelayMs = 60_000;
+const modelOverloadRetryDelaysMs = [2_000, 5_000] as const;
+const recoveredIntentOnlyTaskLimits: TaskLimits = Object.freeze({
+  maxToolCalls: 0,
+  maxBlockChanges: 0,
+  maxHorizontalTravel: 0,
+  maxDurationMs: 0,
+  maxDangerousOperations: 0,
+});
 const transportFailureThreshold = 3;
 
-function containsInternalModelDisclosure(reply: string): boolean {
-  return (
-    internalModelMetadataPattern.test(reply) ||
-    bareInternalToolNamePattern.test(reply) ||
-    ambiguousToolInvocationPattern.test(reply)
-  );
-}
-
 export type CodexFailureScope = "turn" | "service";
+type CodexUnhealthyReason =
+  "model_unavailable" | "action_unavailable" | "recovery_required" | "recovery_failed";
 
 const authenticationErrorNames = new Set([
   "AuthenticationError",
@@ -113,6 +279,7 @@ const serviceTerminationErrorNames = new Set([
 const serviceTerminationErrorCodes = new Set(["CODEX_PROCESS_EXITED", "CODEX_SERVICE_TERMINATED"]);
 const transportErrorNames = new Set(["CodexTransportError"]);
 const transportErrorCodes = new Set(["ECONNREFUSED", "ECONNRESET", "EPIPE", "ETIMEDOUT"]);
+const usageLimitErrorNames = new Set(["CodexUsageLimitError"]);
 
 function errorName(error: unknown): string {
   return error instanceof Error && error.name.length > 0 ? error.name : "unknown";
@@ -171,7 +338,13 @@ export function codexFailureScope(
   error: unknown,
   consecutiveTransportFailures: number,
 ): CodexFailureScope {
-  if (isAuthenticationFailure(error) || isServiceTermination(error)) return "service";
+  if (
+    isAuthenticationFailure(error) ||
+    isServiceTermination(error) ||
+    usageLimitErrorNames.has(errorName(error))
+  ) {
+    return "service";
+  }
   if (isTransportFailure(error) && consecutiveTransportFailures >= transportFailureThreshold) {
     return "service";
   }
@@ -227,8 +400,76 @@ function autonomousMicroTaskDisclosure(reason: AutonomyReason): TaskDisclosure {
 type CompanionTaskExecutionOutcome = ReturnType<typeof companionTaskExecutionOutcomeSchema.parse>;
 type ValidatedTaskDecision = Extract<
   OwnerIntentDecision,
-  { kind: "start_task" | "continue_task" | "replace_task" }
+  { kind: "start_task" | "continue_task" | "priority_task" | "replace_task" }
 >;
+type FarmingPermissionDecision = Extract<
+  OwnerIntentDecision,
+  {
+    kind: "grant_farming_permission" | "deny_farming_permission" | "revoke_farming_permission";
+  }
+>;
+type TaskControlDecision =
+  ValidatedTaskDecision | Extract<OwnerIntentDecision, { kind: "stop_task" }>;
+
+const extendedObservationWorkflowActions = new Set<ToolActionKind>([
+  "fish",
+  "till_soil",
+  "plant_crop",
+]);
+
+function requestedLimitsForTask(task: ValidatedTaskDecision["task"]): Partial<TaskLimits> {
+  const actions = new Set<ToolActionKind>(task.allowedActions);
+  const needsExtendedObservationWindow =
+    task.allowedActions.some((action) => extendedObservationWorkflowActions.has(action)) ||
+    (actions.has("find_blocks") && actions.has("dig_block") && actions.has("place_block"));
+  if (!needsExtendedObservationWindow) return task.requestedLimits;
+  return {
+    ...task.requestedLimits,
+    maxToolCalls: task.requestedLimits.maxToolCalls ?? HARD_TASK_LIMITS.maxToolCalls,
+    maxDurationMs: task.requestedLimits.maxDurationMs ?? HARD_TASK_LIMITS.maxDurationMs,
+  };
+}
+
+function taskBudgetView(snapshot: TaskBudgetSnapshot, now: number): CompanionTaskBudgetView {
+  const elapsedDuration =
+    snapshot.startedAt === null
+      ? 0
+      : Math.min(snapshot.limits.maxDurationMs, Math.max(0, now - snapshot.startedAt));
+  const remaining = (limit: number, consumed: number) => Math.max(0, limit - consumed);
+  return {
+    limits: { ...snapshot.limits },
+    consumed: {
+      toolCalls: snapshot.toolCalls,
+      blockChanges: snapshot.blockChanges,
+      horizontalTravel: snapshot.horizontalTravel,
+      durationMs: elapsedDuration,
+      dangerousOperations: snapshot.dangerousOperations,
+    },
+    remaining: {
+      toolCalls: remaining(snapshot.limits.maxToolCalls, snapshot.toolCalls),
+      blockChanges: remaining(snapshot.limits.maxBlockChanges, snapshot.blockChanges),
+      horizontalTravel: remaining(snapshot.limits.maxHorizontalTravel, snapshot.horizontalTravel),
+      durationMs: remaining(snapshot.limits.maxDurationMs, elapsedDuration),
+      dangerousOperations: remaining(
+        snapshot.limits.maxDangerousOperations,
+        snapshot.dangerousOperations,
+      ),
+    },
+  };
+}
+
+function pendingTaskBudgetSnapshot(limits: TaskLimits): TaskBudgetSnapshot {
+  return {
+    active: true,
+    stopReason: null,
+    limits: { ...limits },
+    toolCalls: 0,
+    blockChanges: 0,
+    horizontalTravel: 0,
+    dangerousOperations: 0,
+    startedAt: null,
+  };
+}
 
 const taskLimitKeys = [
   "maxToolCalls",
@@ -239,10 +480,33 @@ const taskLimitKeys = [
 ] as const satisfies readonly (keyof TaskLimits)[];
 
 function canReuseTaskAuthority(decision: ValidatedTaskDecision, task: ActiveTask): boolean {
+  if (
+    decision.task.resourceGoal !== undefined &&
+    (!task.disclosure.resourceGoal ||
+      JSON.stringify({
+        ...decision.task.resourceGoal,
+        count: task.disclosure.resourceGoal.count,
+      }) !== JSON.stringify(task.disclosure.resourceGoal))
+  )
+    return false;
+  if (
+    decision.task.goalMode !== undefined &&
+    decision.task.goalMode !== (task.disclosure.goalMode ?? "normal_harvest")
+  )
+    return false;
   const currentActions = new Set(task.disclosure.expectedActions);
   if (!decision.task.allowedActions.every((action) => currentActions.has(action))) return false;
-  const requestedLimits = effectiveTaskLimits(decision.task.requestedLimits);
-  return taskLimitKeys.every((key) => requestedLimits[key] <= task.disclosure.limits[key]);
+  return taskLimitKeys.every(
+    (key) => (decision.task.requestedLimits[key] ?? 0) <= task.disclosure.limits[key],
+  );
+}
+
+function normalizeTaskGoal(goal: string): string {
+  return goal.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
+}
+
+function isSameRecoveredGoal(recoveredGoal: string, requestedGoal: string): boolean {
+  return normalizeTaskGoal(recoveredGoal) === normalizeTaskGoal(requestedGoal);
 }
 
 function memoryValidationSource(
@@ -268,14 +532,34 @@ function memoryValidationSource(
 }
 
 export interface CompanionServiceDependencies {
+  delivery?: DeliveryAccess;
+  survival?: SurvivalPort;
+  explorationEnabled?: boolean;
+  captureLocalWorld?: () => (() => boolean) | undefined;
+  resourceLandmarks?: {
+    observe?(page: ResourceSearchPage, worldGeneration: number): void;
+    reobserveMany?(
+      blocks: readonly import("../minecraft/minecraftPort.js").InspectedBlock[],
+      observedAt: number,
+    ): void | Promise<unknown>;
+    nearby(origin: Vec3, selector?: ResourceSelector): Promise<readonly ResourceLandmarkHint[]>;
+    clear(): Promise<boolean>;
+  };
+  verifiedExperiences?: VerifiedExperienceStore;
+  verifiedGameVersion?: () => string | undefined;
   minecraft: MinecraftPort;
   codex: CodexPort;
   mode: ModeManager;
   memories: MemoryStore | ScopedMemoryStore;
+  captureMemoryWorld?: (worldId: string) => () => boolean;
   memoryMigration?: MemoryMigration;
   state: StateStore;
   confirmations: ConfirmationStore;
   executor: ActionExecutor;
+  actionQueue: CompanionActionQueue;
+  actionRunner: QueuedActionRunner;
+  farmingPreference: FarmingPreferenceAccess;
+  resourceMaintenance?: { view(): Promise<MaintenanceView>; invalidateActiveActions(): void };
   budget: TurnToolBudget;
   taskController: TaskController;
   autonomy: CompanionAutonomyScheduler;
@@ -288,9 +572,26 @@ export interface CompanionServiceDependencies {
   reasoningEffort: string;
   onAuthorityLost?: (event: RuntimeAuthorityLoss) => void;
   requestedTaskLimits?: Partial<TaskLimits>;
-  logger?: Pick<SafeLogger, "error">;
+  readTaskLimitPreferences?: () => Promise<Partial<TaskLimits>>;
+  logger?: Pick<SafeLogger, "error"> & Partial<Pick<SafeLogger, "info">>;
   setTimer?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  setFarmingPermissionTimer?: (
+    callback: () => void,
+    milliseconds: number,
+  ) => ReturnType<typeof setTimeout>;
+  clearFarmingPermissionTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  setModelRetryTimer?: (
+    callback: () => void,
+    milliseconds: number,
+  ) => ReturnType<typeof setTimeout>;
+  clearModelRetryTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  setFarmObservationTimer?: (
+    callback: () => void,
+    milliseconds: number,
+  ) => ReturnType<typeof setTimeout>;
+  clearFarmObservationTimer?: (timer: ReturnType<typeof setTimeout>) => void;
+  farmObservationNow?: () => number;
   confirmationNow?: () => Date;
   setConfirmationTimer?: (
     callback: () => void,
@@ -320,15 +621,78 @@ interface ActiveTurn {
   cancel(): void;
 }
 
+interface CodexThreadPair {
+  readonly intentThreadId: string;
+  readonly executionThreadId: string;
+}
+
+interface AutonomousPublicationScope {
+  muted?: boolean;
+  evidence?: string;
+  isLive(): boolean;
+  readonly published: Set<string>;
+  markedKind?: ProactiveKind;
+}
+
 interface IntentStamp {
+  readonly routine?: "fish" | "plant" | "resumePlant" | "stopPlant" | "follow" | "logging";
+  readonly recent: readonly RecentDialogueLine[];
+  readonly recalled?: readonly RecentDialogueLine[];
+  readonly contextEpoch: number;
+  readonly completedBatch?: Readonly<TaskLease>;
+  readonly coordinatesRequested?: boolean;
+  readonly memoryRevision?: number;
+  readonly questionReceipt: Omit<TrustedQuestionAnswer, "kind"> | null;
   readonly generation: number;
   readonly messageSequence: number;
   readonly ownerRevision: number;
   readonly worldGeneration: number;
   readonly taskLeaseAtDispatch: Readonly<TaskLease> | null;
+  readonly farmingPermissionEpochAtDispatch: number | undefined;
+  readonly threadPair: CodexThreadPair;
+}
+
+interface SuspendedTaskGoal {
+  readonly priorityTurn: number;
+  readonly sessionCurrent: (stamp: IntentStamp) => boolean;
+  // The goal id stays stable when a nested interruption needs a fresh lease.
+  childGoalId?: string;
+  readonly constraints: TaskConstraints;
+  readonly taskLease: Readonly<TaskLease>;
+  readonly disclosure: TaskDisclosure;
 }
 
 const noOpLogger: Pick<SafeLogger, "error"> = { error: async () => undefined };
+
+function looksLikeChatCommand(line: string): boolean {
+  const normalized = line
+    .normalize("NFKC")
+    .replace(/\p{Cf}/gu, "")
+    .trimStart();
+  return /^(?:\/|!\s*[a-z])/iu.test(normalized);
+}
+
+// The game transport treats each line as a separate message. Reflow ordinary
+// model prose before chunking, checking both sides of every line break so a
+// command or private value cannot be hidden by wrapping it.
+function reflowModelReply(reply: string): string {
+  if (!/[\r\n\p{Zl}\p{Zp}]/u.test(reply)) return reply;
+  const lines = reply
+    .split(/[\r\n\p{Zl}\p{Zp}]+/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (
+    !lines.length ||
+    lines.some((line) => looksLikeChatCommand(line) || !canQuote(line, "companion")) ||
+    !canQuote(lines.join(""), "companion") ||
+    !canQuote(lines.join(" "), "companion")
+  )
+    return taskFailureMessage;
+  const text = lines.reduce((a, b) =>
+    /[\p{Script=Han}，。！？、：；]$/u.test(a) && /^\p{Script=Han}/u.test(b) ? a + b : a + " " + b,
+  );
+  return canQuote(text, "companion") ? text : taskFailureMessage;
+}
 
 function splitForMinecraft(reply: string, maxLength = 240): string[] {
   const chunks: string[] = [];
@@ -361,8 +725,245 @@ function sameTaskLease(first: TaskLease, second: TaskLease): boolean {
   return first.id === second.id && first.startedAt === second.startedAt;
 }
 
+function cloneTaskDisclosure(disclosure: TaskDisclosure): TaskDisclosure {
+  return {
+    goal: disclosure.goal,
+    ...(disclosure.resourceGoal === undefined
+      ? {}
+      : { resourceGoal: { ...disclosure.resourceGoal } }),
+    ...(disclosure.goalMode === undefined ? {} : { goalMode: disclosure.goalMode }),
+    expectedActions: [...disclosure.expectedActions],
+    limits: { ...disclosure.limits },
+    stopCondition: disclosure.stopCondition,
+  };
+}
+
 export class CompanionService {
-  private readonly logger: Pick<SafeLogger, "error">;
+  private speechAttempt:
+    | {
+        readonly turnLease: string;
+        readonly taskLease: TaskLease | undefined;
+        isLive(): boolean;
+        readonly scope: AutonomousPublicationScope | undefined;
+        readonly coordinatesRequested: boolean;
+      }
+    | undefined;
+
+  /** Capture the attempt before any async admission/dispatch; late completions stay inert. */
+  preparePublicSpeech(input: PublicSpeechInput): PublicSpeechPermit | null {
+    const attempt = this.speechAttempt;
+    const isLive = () =>
+      attempt !== undefined &&
+      this.speechAttempt === attempt &&
+      attempt.isLive() &&
+      attempt.turnLease === input.turnLease &&
+      attempt.taskLease !== undefined &&
+      sameTaskLease(attempt.taskLease, input.taskLease) &&
+      this.worldGeneration === input.worldGeneration &&
+      this.dependencies.budget.currentTaskLease(input.turnLease) !== undefined &&
+      (attempt.scope === undefined || this.canPublishProactively("chat", attempt.scope));
+    if (!isLive() || claimsItemHandoff(input.message)) return null;
+    if (
+      this.dependencies.taskController.current()?.constraints?.walkDestination &&
+      claimsArrival(input.message)
+    )
+      return null;
+    return {
+      isLive,
+      coordinatesRequested: attempt?.coordinatesRequested === true,
+      onSent: () => {
+        if (!isLive() || !attempt?.scope) return;
+        attempt.scope.published.add(input.message);
+        this.markPublication(attempt.scope, "chat");
+      },
+    };
+  }
+
+  private canPublishProactively(kind: ProactiveKind, scope?: AutonomousPublicationScope): boolean {
+    const state = this.dependencies.mode.snapshot();
+    const settings = this.dependencies.mode.getModeSettings();
+    if (state.mode === "friend" || state.paused || scope?.muted || (scope && !scope.isLive()))
+      return false;
+    if (kind === "chat" ? !settings.allowProactiveChat : !settings.allowSuggestions) return false;
+    return scope?.markedKind === kind || this.dependencies.autonomy.canSendProactively(kind);
+  }
+
+  private markPublication(scope: AutonomousPublicationScope, kind: ProactiveKind): void {
+    if (scope.markedKind !== undefined) return;
+    scope.markedKind = kind;
+    if (scope.evidence) this.lastAmbientEvidence = scope.evidence;
+    this.dependencies.autonomy.markProactiveChat();
+  }
+
+  private autonomousPublicationScope(
+    generation: number,
+    pair: CodexThreadPair,
+  ): AutonomousPublicationScope {
+    const contextEpoch = this.memoryReset;
+    const messageSequence = this.messageSequence;
+    const ownerRevision = this.dependencies.ownerIdentity?.snapshot().revision ?? 0;
+    const worldGeneration = this.worldGeneration;
+    const mode = this.dependencies.mode.getMode();
+    return {
+      published: new Set(),
+      isLive: () =>
+        this.isCurrent(generation) &&
+        contextEpoch === this.memoryReset &&
+        this.messageSequence === messageSequence &&
+        !this.hasPendingOwnerDecision() &&
+        (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) === ownerRevision &&
+        this.worldGeneration === worldGeneration &&
+        this.dependencies.mode.getMode() === mode &&
+        !this.dependencies.mode.snapshot().paused &&
+        this.intentThreadId === pair.intentThreadId &&
+        this.executionThreadId === pair.executionThreadId,
+    };
+  }
+
+  private queryReport:
+    | {
+        authority: NonNullable<CompanionService["questionTurnAuthority"]>;
+        facts: Map<string, { fact: PublicQueryFact; isFresh(): boolean }>;
+        truncated: boolean;
+      }
+    | undefined;
+
+  /** Internal validated query observations only, never a model-facing text tool. */
+  observeQueryFact(input: {
+    taskLease: TaskLease;
+    worldGeneration: number;
+    turnLease: string;
+    fact: PublicQueryFact;
+    isFresh(): boolean;
+  }): void {
+    const authority = this.questionTurnAuthority;
+    const task = this.dependencies.taskController.current();
+    if (
+      !authority ||
+      !task ||
+      !sameTaskLease(task.lease, input.taskLease) ||
+      authority.taskId !== task.id ||
+      authority.turnLease !== input.turnLease ||
+      authority.worldGeneration !== input.worldGeneration ||
+      authority.generation !== this.generation ||
+      authority.messageSequence !== this.messageSequence ||
+      authority.ownerRevision !== (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) ||
+      this.dependencies.budget.currentTaskLease(input.turnLease)?.id !== task.id ||
+      !task.disclosure.expectedActions.every((kind) =>
+        [
+          "get_state",
+          "find_block",
+          "find_blocks",
+          "inspect_block",
+          "get_inventory",
+          "search_resources",
+          "assess_resources",
+          "get_recipe",
+          "get_crafting_plan",
+          "get_furnace_state",
+        ].includes(kind),
+      )
+    )
+      return;
+    if (!this.queryReport || this.queryReport.authority !== authority)
+      this.queryReport = { authority, facts: new Map(), truncated: false };
+    if (this.queryReport.facts.size >= 12 && !this.queryReport.facts.has(input.fact.key)) {
+      this.queryReport.truncated = true;
+      return;
+    }
+    const previous = this.queryReport.facts.get(input.fact.key);
+    // An empty continuation page is not evidence that a still-fresh earlier finding vanished.
+    // Retain that page's bounded facts and its own freshness fence, never sum page counts.
+    if (
+      input.fact.loadedSearch?.continuation &&
+      !input.fact.loadedSearch.hasFindings &&
+      previous?.fact.loadedSearch?.hasFindings &&
+      previous.isFresh()
+    )
+      return;
+    this.queryReport.facts.set(input.fact.key, {
+      fact: {
+        ...input.fact,
+        ...(input.fact.loadedSearch ? { loadedSearch: { ...input.fact.loadedSearch } } : {}),
+      },
+      isFresh: input.isFresh,
+    });
+  }
+
+  private async publishQueryReport(
+    task: ActiveTask,
+    stamp: IntentStamp,
+    maximumFactChunks: 1 | 2,
+  ): Promise<void> {
+    const report = this.queryReport;
+    if (
+      !report ||
+      report.authority.taskId !== task.id ||
+      report.authority !== this.questionTurnAuthority ||
+      report.authority.messageSequence !== stamp.messageSequence ||
+      report.authority.worldGeneration !== stamp.worldGeneration
+    )
+      return;
+    const current = () => this.queryReport === report && this.isResourceGoalCurrent(task, stamp);
+    let truncated = report.truncated;
+    const packets: Array<{ text: string; sources: Set<() => boolean> }> = [];
+    // Pack short facts together without raising the vanilla non-operator burst cap.
+    // Every packet retains all contributing private freshness checks across awaits.
+    reportFacts: for (const { fact, isFresh } of report.facts.values()) {
+      const previousPacket = packets.at(-1);
+      // A fact that fits in one packet must keep its qualifiers with its claims.
+      // Start overlong facts at a packet boundary too, preserving leading provenance.
+      if (previousPacket && previousPacket.text.length + 1 + fact.text.length > 240) {
+        if (packets.length >= maximumFactChunks) {
+          truncated = true;
+          break;
+        }
+        packets.push({ text: "本次只读查询：", sources: new Set() });
+      }
+      const separator = packets.at(-1)?.sources.size ? " " : "";
+      for (const character of `${separator}${fact.text}`) {
+        let packet = packets.at(-1);
+        if (!packet || packet.text.length + character.length > 240) {
+          if (packets.length >= maximumFactChunks) {
+            truncated = true;
+            break reportFacts;
+          }
+          packet = { text: "本次只读查询：", sources: new Set() };
+          packets.push(packet);
+        }
+        packet.text += character;
+        packet.sources.add(isFresh);
+      }
+    }
+    for (const packet of packets) {
+      if (!current()) return;
+      const fresh = [...packet.sources].every((isFresh) => isFresh());
+      if (!current()) return;
+      await this.sendOwnerReply(
+        fresh ? packet.text : "查询记录已过期，不能据此确认当前资源。",
+        stamp,
+      );
+    }
+    if (truncated && current())
+      await this.sendOwnerReply("查询报告有省略，不能据此认定已列出全部结果。", stamp);
+  }
+
+  private readonly questions: QuestionCoordinator;
+  private ownerQuestionReceipts: Array<Omit<TrustedQuestionAnswer, "kind"> | null> = [];
+  private questionTurnAuthority:
+    | {
+        turnLease: string;
+        taskId: string;
+        generation: number;
+        messageSequence: number;
+        ownerRevision: number;
+        worldGeneration: number;
+      }
+    | undefined;
+  private questionPreparation: { taskId: string } | undefined;
+  private deferredQuestionReplan:
+    { taskId: string; context: string; executionFeedback?: CompanionExecutionFeedback } | undefined;
+  private readonly logger: Pick<SafeLogger, "error"> & Partial<Pick<SafeLogger, "info">>;
   private readonly setTimer: (
     callback: () => void,
     milliseconds: number,
@@ -374,13 +975,54 @@ export class CompanionService {
     milliseconds: number,
   ) => ReturnType<typeof setTimeout>;
   private readonly clearConfirmationTimer: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly setModelRetryTimer: (
+    callback: () => void,
+    milliseconds: number,
+  ) => ReturnType<typeof setTimeout>;
+  private readonly clearModelRetryTimer: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly farmingPermissionCoordinator: FarmingPermissionCoordinator;
+  private readonly farmObservationScheduler = new FarmObservationScheduler();
+  private readonly setFarmObservationTimer: (
+    callback: () => void,
+    milliseconds: number,
+  ) => ReturnType<typeof setTimeout>;
+  private readonly clearFarmObservationTimer: (timer: ReturnType<typeof setTimeout>) => void;
+  private readonly farmObservationNow: () => number;
   private unsubscribe: (() => void) | undefined;
   private unsubscribeActionResult: (() => void) | undefined;
+  private survivalRevision = 0;
+  private scout:
+    | {
+        controller: AbortController;
+        lease: TaskLease;
+        routine?: "fish" | "plant" | "follow" | "logging";
+      }
+    | undefined;
+  // Connection and death pauses can clear automatically. An owner stop survives
+  // reconnects and stop/start of this service until an explicit recovery succeeds.
+  private ownerPaused = false;
+  private modelPauseCurrent: (() => boolean) | undefined;
+  private localTail: Promise<void> = Promise.resolve();
   private mergeTimer: ReturnType<typeof setTimeout> | undefined;
   private confirmationExpiryTimer: ReturnType<typeof setTimeout> | undefined;
+  private farmObservationTimer: ReturnType<typeof setTimeout> | undefined;
+  private modelRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  private modelRetryPending = false;
+  private consecutiveModelOverloadFailures = 0;
   private mergedMessages: string[] = [];
   private generation = 0;
+  private legacyReviewEpoch = {};
   private messageSequence = 0;
+  // One turn of conversational context. Do not retain the question or a task lease.
+  private clarification:
+    | {
+        nextMessage: number;
+        generation: number;
+        ownerRevision: number;
+        worldGeneration: number;
+        intentThreadId: string;
+      }
+    | undefined;
   private worldGeneration = 0;
   private running = false;
   private starting = false;
@@ -388,41 +1030,354 @@ export class CompanionService {
   private intentThreadId: string | undefined;
   private executionThreadId: string | undefined;
   private selectedModel: string | undefined;
+  private selectedReasoningEffort: string | undefined;
   private codexHealthy = true;
+  private codexUnhealthyReason: CodexUnhealthyReason | null = null;
   private consecutiveTransportFailures = 0;
+  private lastModelIssue: ModelIssue | undefined;
   private readonly activeIntentTurns = new Set<ActiveTurn>();
   private activeExecutionTurn: ActiveTurn | undefined;
   private intentTurnTail: Promise<void> = Promise.resolve();
+  private latestOwnerIntent: { sequence: number; pending: boolean } | undefined;
   private executionTurnTail: Promise<void> = Promise.resolve();
   private confirmationTail: Promise<void> = Promise.resolve();
+  private readonly decidingConfirmations = new Set<number>();
+  private modelSwitchTail: Promise<void> = Promise.resolve();
   private recoveryFlight: Promise<void> | undefined;
+  private lookupController: AbortController | undefined;
+  private recallController: AbortController | undefined;
+  private nextRecallAt = 0;
+  // Private to one uninterrupted sequence of follow-ups. Never quoted or persisted.
+  private lastWalk:
+    | {
+        handoff: CompletedTaskHandoff;
+        destination: Readonly<Vec3>;
+        nextMessage: number;
+        expiresAt: number;
+        contextEpoch: number;
+        worldGeneration: number;
+        ownerRevision: number;
+      }
+    | undefined;
+  private walkOnlyLease: string | undefined;
+  private pendingNavigationRecall: string | undefined;
+  private readonly navigationFailures = new NavigationFailures();
+  private quotaRecovery:
+    { generation: number; probe: CodexUsageRecoveryProbe; delay: number } | undefined;
+  private quotaRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
   private unfinishedTaskSummary: string | null = null;
+  private readonly mood = new MoodTracker();
+  private readonly transcript = new TranscriptBuffer();
+  private readonly recentDialogue = new RecentDialogue();
   private readonly startupEvents: MinecraftEvent[] = [];
   private turnWorkCount = 0;
   private autonomousRequestCount = 0;
   private externallyManagedCodex = false;
   private reportedModelAuthorityLossGeneration: number | undefined;
   private worldInvalidated = false;
+  private resourceGoalEvidence:
+    | {
+        port: ResourceEvidencePort;
+        scope: GoalEvidenceScope | undefined;
+        owner: ResourceEvidenceOwner;
+      }
+    | undefined;
+  private farmingTimeoutFallback:
+    { taskLease: TaskLease; worldGeneration: number; observedMatureWheat: boolean } | undefined;
   private memoryScope: { mode: "global" | "world" | "layered"; worldId?: string } = {
     mode: "global",
   };
   private locallyContainedTaskLeaseKey: string | undefined;
+  private readonly queueBlockers = new Map<
+    "fish" | "harvest",
+    { leaseKey: string; itemId: string; reply: string }
+  >();
+  private readonly queuedConfirmations = new Map<number, string>();
+  private queuedConfirmationGeneration = 0;
   private readonly pendingConfirmationTerminalReasons = new Map<string, "failed" | "owner_stop">();
+  private readonly suspendedTaskGoals: SuspendedTaskGoal[] = [];
+  private preservedTerminal: { leaseKey: string; reason: "owner_stop" | "completed" } | undefined;
+  private pendingExecutionReplans = 0;
+  private adjustableOwnerLease?: TaskLease | undefined;
+  private persistentRuntimeStateInitialized = false;
+  private pendingPersistedFarmObservations: PersistentFarmObservation[] = [];
+  private queuePersistenceScheduled = false;
+  private statePersistenceTail: Promise<void> = Promise.resolve();
+  private experiencePersistenceTail: Promise<void> = Promise.resolve();
+  private taskExperience:
+    | {
+        lease: TaskLease;
+        worldGeneration: number;
+        taskId: string;
+        goal: ResourceGoal;
+        gameVersion: string;
+        candidates: readonly VerifiedExperience[];
+        actions: {
+          step: ExperienceStep;
+          status: AttributedActionResult["result"]["status"];
+          methodFailure: boolean;
+        }[];
+        complete: boolean;
+        overflowed: boolean;
+        verified?: VerifiedExperienceInput;
+      }
+    | undefined;
 
   constructor(private readonly dependencies: CompanionServiceDependencies) {
+    dependencies.executor.onActionResult((event) => {
+      this.observeExperienceAction(event);
+      this.observeNavigation(event);
+    });
+    this.questions = new QuestionCoordinator({
+      onExpired: () => {
+        this.dependencies.taskController.stop("timeout");
+      },
+    });
     this.logger = dependencies.logger ?? noOpLogger;
     this.setTimer = dependencies.setTimer ?? setTimeout;
     this.clearTimer = dependencies.clearTimer ?? clearTimeout;
     this.confirmationNow = dependencies.confirmationNow ?? (() => new Date());
     this.setConfirmationTimer = dependencies.setConfirmationTimer ?? setTimeout;
     this.clearConfirmationTimer = dependencies.clearConfirmationTimer ?? clearTimeout;
-    dependencies.taskController.onTerminal((reason, forceCleanup) =>
-      this.handleTaskTerminal(reason, forceCleanup),
-    );
+    this.setModelRetryTimer = dependencies.setModelRetryTimer ?? setTimeout;
+    this.clearModelRetryTimer = dependencies.clearModelRetryTimer ?? clearTimeout;
+    this.setFarmObservationTimer = dependencies.setFarmObservationTimer ?? setTimeout;
+    this.clearFarmObservationTimer = dependencies.clearFarmObservationTimer ?? clearTimeout;
+    this.farmObservationNow = dependencies.farmObservationNow ?? Date.now;
+    this.farmingPermissionCoordinator = new FarmingPermissionCoordinator({
+      actionQueue: dependencies.actionQueue,
+      executionContext: () => this.queueExecutionContext(),
+      ...(dependencies.setFarmingPermissionTimer === undefined
+        ? {}
+        : { setTimer: dependencies.setFarmingPermissionTimer }),
+      ...(dependencies.clearFarmingPermissionTimer === undefined
+        ? {}
+        : { clearTimer: dependencies.clearFarmingPermissionTimer }),
+    });
+    dependencies.taskController.onTerminal((reason, forceCleanup, task) => {
+      this.lastWalk = undefined;
+      this.handleTaskTerminal(reason, forceCleanup, task.lease);
+      const destination = task.constraints?.walkDestination;
+      if (
+        reason !== "completed" ||
+        !destination ||
+        task.disclosure.resourceGoal ||
+        task.disclosure.goalMode ||
+        !task.disclosure.expectedActions.includes("move_to")
+      )
+        return;
+      const handoff = dependencies.taskController.captureCompletedTaskHandoff(task.lease);
+      if (handoff)
+        this.lastWalk = {
+          handoff,
+          destination: { ...destination },
+          nextMessage: this.messageSequence + 1,
+          expiresAt: Date.now() + 60_000,
+          contextEpoch: this.memoryReset,
+          worldGeneration: this.worldGeneration,
+          ownerRevision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
+        };
+    });
     dependencies.confirmations.onGameActionsChanged(() => this.scheduleConfirmationExpiry());
     dependencies.confirmations.onGameActionsExpired((taskLease) =>
       this.queueFailedConfirmation(taskLease),
     );
+    dependencies.actionRunner.subscribe((event) => {
+      if (!this.running) return;
+      void this.queueExecutionReplanFromRunner(event).catch((error: unknown) =>
+        this.logger.error("queue_execution_replan_failed", { code: errorName(error) }),
+      );
+    });
+    dependencies.actionRunner.subscribeCompletedAction(({ taskLease, action }) => {
+      const task = this.dependencies.taskController.current();
+      if (
+        !this.running ||
+        !task ||
+        !sameTaskLease(task.lease, taskLease) ||
+        action.kind !== "plant_crop"
+      ) {
+        return;
+      }
+      this.scheduleFarmObservation({
+        position: { ...action.position, y: action.position.y + 1 },
+        earliestAt: this.farmObservationNow() + wheatObservationDelayMs,
+        runtimeTaskKey: taskLeaseKey(taskLease),
+      });
+    });
+    dependencies.actionQueue.subscribe(() => {
+      this.legacyReviewEpoch = {};
+      this.scheduleQueuePersistence();
+    });
+  }
+
+  async askOwner(input: {
+    turnLease: string;
+    purpose: QuestionInput["purpose"];
+    question: string;
+  }): Promise<void> {
+    const captured = this.questionTurnAuthority;
+    const askingTurn = this.activeExecutionTurn;
+    const task = this.dependencies.taskController.current();
+    const current = () =>
+      captured !== undefined &&
+      this.questionTurnAuthority === captured &&
+      captured.turnLease === input.turnLease &&
+      this.running &&
+      this.generation === captured.generation &&
+      this.messageSequence === captured.messageSequence &&
+      this.worldGeneration === captured.worldGeneration &&
+      (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) === captured.ownerRevision &&
+      this.dependencies.taskController.current()?.id === captured.taskId;
+    if (
+      !task ||
+      !current() ||
+      !task.disclosure.expectedActions.includes("ask_owner") ||
+      this.isWaitingForOwner()
+    )
+      throw new Error("RESOURCE_QUESTION_UNAVAILABLE");
+    const preparation = { taskId: task.id };
+    this.questionPreparation = preparation;
+    this.clearFarmObservationTick();
+    try {
+      this.dependencies.budget.end();
+      this.dependencies.actionRunner.suspend(task.lease, "waiting_owner");
+      this.dependencies.actionQueue.cancelTask(task.lease, "waiting_owner");
+      await this.dependencies.actionRunner.waitForIdle();
+      await this.dependencies.executor.waitForIdle();
+      if (!current()) throw new Error("RESOURCE_QUESTION_UNAVAILABLE");
+      this.unfinishedTaskSummary = JSON.stringify({ goal: task.disclosure.goal });
+      await this.persist();
+      if (!current()) throw new Error("RESOURCE_QUESTION_UNAVAILABLE");
+      const question = this.questions.open({
+        goalId: task.id,
+        ownerRevision: captured!.ownerRevision,
+        worldGeneration: captured!.worldGeneration,
+        openedAt: Date.now(),
+        originalDeadline: task.lease.startedAt + task.disclosure.limits.maxDurationMs,
+        purpose: input.purpose,
+        question: input.question,
+      });
+      this.questionPreparation = undefined;
+      try {
+        await this.sendOutcomeReply(question.question, captured!.generation, false);
+        // A published question now owns its own deadline. Retire only its originating
+        // request, even if the owner already answered during publication.
+        if (askingTurn && this.activeExecutionTurn === askingTurn) this.interruptExecutionTurn();
+      } catch (error) {
+        if (this.questions.snapshot()?.id === question.id)
+          this.questions.invalidate("question_delivery_failed");
+        throw error;
+      }
+    } finally {
+      if (this.questionPreparation === preparation) this.questionPreparation = undefined;
+      this.scheduleFarmObservationTick();
+    }
+  }
+
+  private hasPendingOwnerDecision(): boolean {
+    return (
+      this.isWaitingForOwner() ||
+      this.farmingPermissionCoordinator.isPending() ||
+      this.decidingConfirmations.size > 0 ||
+      this.dependencies.confirmations.hasPending()
+    );
+  }
+
+  private isWaitingForOwner(): boolean {
+    return (
+      this.questionPreparation !== undefined || this.questions.snapshot()?.status === "pending"
+    );
+  }
+
+  /** Schedules a future AI observation; it never reserves or performs a physical action. */
+  scheduleFarmObservation(input: {
+    position: { x: number; y: number; z: number };
+    earliestAt: number;
+    runtimeTaskKey?: string;
+  }): void {
+    this.farmObservationScheduler.schedule({
+      ...(this.memoryScope.worldId === undefined ? {} : { worldId: this.memoryScope.worldId }),
+      worldGeneration: this.worldGeneration,
+      position: input.position,
+      earliestAt: input.earliestAt,
+      purpose: "wheat_maturity",
+      ...(input.runtimeTaskKey === undefined ? {} : { runtimeTaskKey: input.runtimeTaskKey }),
+    });
+    this.scheduleFarmObservationTick();
+    if (this.running) {
+      void this.persist().catch((error: unknown) =>
+        this.logger.error("farm_observation_state_save_failed", { code: errorName(error) }),
+      );
+    }
+  }
+
+  observeImmatureWheat(position: { x: number; y: number; z: number }): void {
+    const task = this.dependencies.taskController.current();
+    if (!this.running || task === null) {
+      throw new Error("farm observation task is unavailable");
+    }
+    this.scheduleFarmObservation({
+      position,
+      earliestAt: this.farmObservationNow() + wheatObservationDelayMs,
+      runtimeTaskKey: taskLeaseKey(task.lease),
+    });
+  }
+
+  /** Converts due crop checks into an observation-and-replan turn, never a direct harvest. */
+  async runDueFarmObservations(now = Date.now()): Promise<number> {
+    if (!this.running || this.isWaitingForOwner()) return 0;
+    const generation = this.generation;
+    try {
+      const due = this.farmObservationScheduler.due(now);
+      let handled = 0;
+      for (const observation of due) {
+        if (observation.worldGeneration !== this.worldGeneration) continue;
+        const task = this.dependencies.taskController.current();
+        if (
+          observation.runtimeTaskKey === undefined ||
+          task === null ||
+          observation.runtimeTaskKey !== taskLeaseKey(task.lease)
+        ) {
+          continue;
+        }
+        handled += 1;
+        this.pendingExecutionReplans += 1;
+        try {
+          await this.queueExecutionReplanFromCurrent(
+            "小麦复查时间已到，成熟状态仍须通过当前观测确认。请按原任务目标观察后决定是否需要动作。",
+          );
+        } finally {
+          this.pendingExecutionReplans -= 1;
+        }
+        if (!this.isCurrent(generation)) return handled;
+      }
+      if (due.length > 0 && this.isCurrent(generation)) await this.persist();
+      return handled;
+    } finally {
+      if (this.isCurrent(generation)) this.scheduleFarmObservationTick();
+    }
+  }
+
+  private scheduleFarmObservationTick(): void {
+    this.clearFarmObservationTick();
+    if (!this.running || this.isWaitingForOwner()) return;
+    const dueAt = this.farmObservationScheduler.nextDueAt();
+    if (dueAt === undefined) return;
+    const milliseconds = Math.max(0, dueAt - this.farmObservationNow());
+    const timer = this.setFarmObservationTimer(() => {
+      if (this.farmObservationTimer === timer) this.farmObservationTimer = undefined;
+      void this.runDueFarmObservations(this.farmObservationNow()).catch((error: unknown) =>
+        this.logger.error("farm_observation_due_failed", { code: errorName(error) }),
+      );
+    }, milliseconds);
+    this.farmObservationTimer = timer;
+    (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+  }
+
+  private clearFarmObservationTick(): void {
+    if (this.farmObservationTimer === undefined) return;
+    this.clearFarmObservationTimer(this.farmObservationTimer);
+    this.farmObservationTimer = undefined;
   }
 
   /** Memory scope only changes future prompts; it never changes the Minecraft connection. */
@@ -436,51 +1391,281 @@ export class CompanionService {
     if (scope.mode === "global" && scope.worldId !== undefined) {
       throw new Error("global memory scope cannot include a world id");
     }
+    const previousWorldId = this.memoryScope.worldId;
+    const worldIdentityChanged = previousWorldId !== scope.worldId;
+    if (worldIdentityChanged) {
+      this.farmObservationScheduler.cancelWorld(this.worldGeneration);
+      this.scheduleFarmObservationTick();
+    }
+    if (worldIdentityChanged || scope.mode !== this.memoryScope.mode) this.resetDialogue();
     this.memoryScope = { ...scope };
+    this.restorePersistedFarmObservationsForCurrentWorld();
     this.invalidateCurrentTurn();
+    if (this.running) {
+      void this.persist().catch((error: unknown) =>
+        this.logger.error("memory_scope_state_save_failed", { code: errorName(error) }),
+      );
+    }
   }
 
   getMemoryScope(): { mode: "global" | "world" | "layered"; worldId?: string } {
     return { ...this.memoryScope };
   }
 
-  private searchMemories(query: string) {
-    const memories = this.dependencies.memories;
-    return memories instanceof ScopedMemoryStore
-      ? memories.search(query, this.memoryScope)
-      : memories.search(query);
+  private resetDialogue(scope: "all" | "recent" = "all"): void {
+    this.lastPickup = undefined;
+    this.deliveryOffer = undefined;
+    this.nextQuote = undefined;
+    this.lastWalk = undefined;
+    this.recentDialogue.clear(scope);
+    this.clarification = undefined;
+    this.memoryReset++;
   }
 
-  private async createThreadPair(generation: number, selectedModel: string): Promise<boolean> {
-    this.intentThreadId = undefined;
-    this.executionThreadId = undefined;
-    try {
-      const intentThreadId = await this.dependencies.codex.startThread({
-        cwd: this.dependencies.cwd,
-        model: selectedModel,
-        reasoningEffort: this.dependencies.reasoningEffort,
-      });
-      if (generation !== this.generation) {
-        await this.closeStaleCodex(generation);
-        return false;
+  private memoryReset = 0;
+  private memoryPublication = 0;
+  private unsubscribeMemory: (() => void) | undefined;
+  private unsubscribeBlockPreviews: (() => void) | undefined;
+  private readonly loggingConsent = new LoggingConsent();
+  private lastAmbientEvidence: string | undefined;
+
+  // Serialize context replacement with model switches. Never reuse a thread containing a forgotten preference.
+  private async refreshMemoryThreads(): Promise<void> {
+    if (this.memoryReset === this.memoryPublication || !this.running || !this.codexHealthy) return;
+    const replace = this.modelSwitchTail.then(async () => {
+      if (!this.running || !this.codexHealthy || this.memoryReset === this.memoryPublication)
+        return;
+      const previous = this.currentThreadPair();
+      if (!previous || !this.selectedModel || !this.selectedReasoningEffort) return;
+      const selection = {
+        modelId: this.selectedModel,
+        reasoningEffort: this.selectedReasoningEffort,
+      };
+      const generation = this.generation;
+      const next = await this.startThreadPair(selection);
+      if (!this.isCurrent(generation) || !this.codexHealthy) {
+        await this.retireThreadPair(next);
+        return;
       }
+      this.publishThreadPair(next, selection);
+      await this.retireThreadPair(previous);
+    });
+    this.modelSwitchTail = replace.catch(() => undefined);
+    await replace;
+  }
+
+  private currentPreferenceScope() {
+    const { mode, worldId } = this.memoryScope;
+    if (!worldId || mode === "global") return { mode: "global" as const };
+    try {
+      const live = this.dependencies.captureMemoryWorld?.(worldId);
+      if (live?.()) return { mode, worldId };
+    } catch {
+      /* A stale binding cannot identify a world. */
+    }
+    return mode === "world" ? null : { mode: "global" as const };
+  }
+
+  private async dialogueContext(
+    speaker: DialogueContext["speaker"],
+    hasNewEvidence = true,
+    stamp?: IntentStamp,
+  ): Promise<DialogueContext> {
+    const memories = this.dependencies.memories;
+    const conversation =
+      stamp && stamp.contextEpoch === this.memoryReset && stamp.recent.length
+        ? { recent: stamp.recent }
+        : {};
+    if (!(memories instanceof ScopedMemoryStore))
+      return { speaker, hasNewEvidence, preferences: {}, ...conversation };
+    const records = (await memories.export()).records;
+    const scope = this.currentPreferenceScope();
+    const owner = this.dependencies.ownerUsername();
+    const preferences = scope ? resolvePreferences(records, owner, scope) : {};
+    return { speaker, hasNewEvidence, preferences, ...conversation };
+  }
+
+  private async saveOwnerPreference(text: string, stamp: IntentStamp): Promise<boolean> {
+    const request = parsePreferenceRequest(text);
+    const store = this.dependencies.memories;
+    if (!request) return false;
+    const worldId = request.scope === "world" ? this.memoryScope.worldId : undefined;
+    const ownerKey = this.dependencies.ownerUsername().toLowerCase();
+    const current = () =>
+      this.isIntentCurrent(stamp) && ownerKey === this.dependencies.ownerUsername().toLowerCase();
+    if (request.key === "gameplay" && store instanceof MemoryStore) {
+      // The legacy store has no preference metadata. Accept only a verified owner
+      // phrase and keep the original stale-turn and sensitive-content checks.
+      const summary = "玩家喜欢" + request.value;
+      const saved = await store
+        .addBatch([{ category: "preference", summary, importance: 4 }], current, {
+          ownerText: text,
+        })
+        .catch(() => []);
+      if (current())
+        await this.sendOutcomeReply(
+          saved.length === 1 ? "好呀，我记住啦。" : "这次没能保存偏好，请核对记忆设置。",
+          stamp.generation,
+          false,
+        );
+      return true;
+    }
+    if (
+      !(store instanceof ScopedMemoryStore) ||
+      stamp.memoryRevision === undefined ||
+      (request.scope === "global"
+        ? this.memoryScope.mode === "world"
+        : !worldId || this.currentPreferenceScope()?.worldId !== worldId)
+    ) {
+      if (current())
+        await this.sendOutcomeReply(
+          "当前记忆范围不支持这项设置。要切换存档记忆范围吗？",
+          stamp.generation,
+          false,
+        );
+      return true;
+    }
+    try {
+      const live = worldId ? this.dependencies.captureMemoryWorld?.(worldId) : undefined;
+      await store.applyPreference(
+        { ...request, ownerKey, worldId, sourceTurn: stamp.messageSequence },
+        stamp.memoryRevision,
+        () => {
+          if (!current() || (worldId && !live?.())) throw new Error("Preference scope changed");
+        },
+      );
+    } catch (error) {
+      if (current())
+        await this.sendOutcomeReply(
+          error instanceof Error && error.message.includes("Pinned")
+            ? "这条偏好已固定。要先在记忆里取消固定吗？"
+            : "这次没能保存偏好，请核对记忆设置。",
+          stamp.generation,
+          false,
+        );
+      return true;
+    }
+    // Our successful write publishes exactly one context reset. A later
+    // edit or deletion also invalidates this acknowledgement.
+    if (
+      this.isIntentCurrent(stamp, stamp.contextEpoch + 1) &&
+      ownerKey === this.dependencies.ownerUsername().toLowerCase()
+    )
+      await this.sendOutcomeReply(
+        request.key === "address"
+          ? "记住了，" + request.value + "。"
+          : request.key === "gameplay"
+            ? "好呀，我记住啦。"
+            : "记住了，我会按这个习惯和你交流。",
+        stamp.generation,
+        false,
+      );
+    return true;
+  }
+
+  private async visibleMemories(query: string) {
+    const store = this.dependencies.memories;
+    if (!(store instanceof ScopedMemoryStore)) return query ? store.search(query) : store.list();
+    const scope = this.currentPreferenceScope();
+    if (!scope) return [];
+    const records = await store.search(query, scope);
+    const owner = this.dependencies.ownerUsername().toLowerCase();
+    return records.filter((record) => !record.preference || record.preference.ownerKey === owner);
+  }
+
+  private searchMemories(query: string) {
+    return searchLiveMemories(
+      this.dependencies.memories,
+      query,
+      { ...this.memoryScope },
+      this.dependencies.captureMemoryWorld,
+    );
+  }
+
+  private async startThreadPair(selection: ResolvedModelSelection): Promise<CodexThreadPair> {
+    let intentThreadId: string | undefined;
+    try {
+      intentThreadId = await this.dependencies.codex.startThread({
+        cwd: this.dependencies.cwd,
+        model: selection.modelId,
+        reasoningEffort: selection.reasoningEffort,
+        toolAccess: "none",
+      });
       const executionThreadId = await this.dependencies.codex.startThread({
         cwd: this.dependencies.cwd,
-        model: selectedModel,
-        reasoningEffort: this.dependencies.reasoningEffort,
+        model: selection.modelId,
+        reasoningEffort: selection.reasoningEffort,
+        toolAccess: "minecraft",
       });
-      if (generation !== this.generation) {
-        await this.closeStaleCodex(generation);
-        return false;
-      }
-      this.intentThreadId = intentThreadId;
-      this.executionThreadId = executionThreadId;
-      return true;
+      return Object.freeze({ intentThreadId, executionThreadId });
     } catch (error) {
-      this.intentThreadId = undefined;
-      this.executionThreadId = undefined;
+      if (intentThreadId !== undefined) {
+        await this.rollbackStagedThreads([intentThreadId], error);
+      }
       throw error;
     }
+  }
+
+  private async rollbackStagedThreadPair(pair: CodexThreadPair, cause: unknown): Promise<never> {
+    return this.rollbackStagedThreads([pair.intentThreadId, pair.executionThreadId], cause);
+  }
+
+  private async rollbackStagedThreads(
+    threadIds: readonly string[],
+    cause: unknown,
+  ): Promise<never> {
+    const results = await Promise.allSettled(
+      threadIds.map(async (threadId) => this.dependencies.codex.closeThread(threadId)),
+    );
+    const cleanupFailures = results
+      .filter((result): result is PromiseRejectedResult => result.status === "rejected")
+      .map((result) => result.reason as unknown);
+    if (cleanupFailures.length > 0) {
+      throw new AggregateError(
+        [cause, ...cleanupFailures],
+        "Companion model switch rollback failed",
+      );
+    }
+    throw cause;
+  }
+
+  private async retireThreadPair(pair: CodexThreadPair): Promise<void> {
+    await Promise.all([
+      this.retireThread(pair.intentThreadId),
+      this.retireThread(pair.executionThreadId),
+    ]);
+  }
+
+  private async retireThread(threadId: string): Promise<void> {
+    try {
+      await this.dependencies.codex.closeThread(threadId);
+    } catch (error) {
+      try {
+        await this.logger.error("codex_thread_retire_failed", {
+          code: "thread_archive_failed",
+        });
+      } catch {
+        // Thread retirement diagnostics cannot change the active authority.
+      }
+    }
+  }
+
+  private currentThreadPair(): CodexThreadPair | undefined {
+    if (!this.intentThreadId || !this.executionThreadId) return undefined;
+    return Object.freeze({
+      intentThreadId: this.intentThreadId,
+      executionThreadId: this.executionThreadId,
+    });
+  }
+
+  private publishThreadPair(pair: CodexThreadPair, selection: ResolvedModelSelection): void {
+    this.intentThreadId = pair.intentThreadId;
+    this.executionThreadId = pair.executionThreadId;
+    // Only fresh, empty threads can acknowledge a reset that occurred during an outage.
+    this.memoryPublication = this.memoryReset;
+    this.selectedModel = selection.modelId;
+    this.selectedReasoningEffort = selection.reasoningEffort;
+    this.lastModelIssue = undefined;
   }
 
   async start(preselectedModel?: string): Promise<void> {
@@ -502,13 +1687,27 @@ export class CompanionService {
       await this.dependencies.memoryMigration?.migrateLegacyOnce();
       const persisted = await this.dependencies.state.load();
       if (generation !== this.generation) return;
+      if (!this.persistentRuntimeStateInitialized) {
+        this.dependencies.actionQueue.restoreTerminalHistory(persisted.queueHistory);
+        this.pendingPersistedFarmObservations = persisted.farmObservations.map((value) => ({
+          ...value,
+        }));
+        this.persistentRuntimeStateInitialized = true;
+        this.restorePersistedFarmObservationsForCurrentWorld();
+      }
       this.dependencies.confirmations.clear();
       this.dependencies.executor.stopAll();
+      this.dependencies.actionRunner.start();
       this.dependencies.mode.resetModeFromProfile();
       this.dependencies.mode.completeTask();
       this.unfinishedTaskSummary = persisted.unfinishedTaskSummary;
       this.worldInvalidated = persisted.worldInvalidated;
-      if (this.ownerChangedDuringStartup || this.worldInvalidated || this.unfinishedTaskSummary) {
+      if (
+        this.ownerPaused ||
+        this.ownerChangedDuringStartup ||
+        this.worldInvalidated ||
+        this.unfinishedTaskSummary
+      ) {
         this.dependencies.mode.pause();
       } else this.dependencies.mode.resume();
 
@@ -519,28 +1718,92 @@ export class CompanionService {
       } else {
         this.selectedModel = preselectedModel;
       }
-      if (!(await this.createThreadPair(generation, this.selectedModel))) return;
+      const selection = Object.freeze({
+        modelId: this.selectedModel,
+        reasoningEffort: this.dependencies.reasoningEffort,
+      });
+      const pair = await this.startThreadPair(selection);
+      if (generation !== this.generation) {
+        await this.retireThreadPair(pair);
+        await this.closeStaleCodex(generation);
+        return;
+      }
+      this.publishThreadPair(pair, selection);
       this.consecutiveTransportFailures = 0;
       this.codexHealthy = this.unfinishedTaskSummary === null;
+      this.codexUnhealthyReason = this.codexHealthy ? null : "recovery_required";
       this.running = true;
+      this.unsubscribeBlockPreviews = observeBlockConfirmations(
+        this.dependencies.confirmations,
+        this.dependencies.taskController,
+        this.dependencies.minecraft,
+      );
+      if (this.dependencies.memories instanceof ScopedMemoryStore) {
+        this.unsubscribeMemory = this.dependencies.memories.onContextReset((change) => {
+          if (change === "preference_added") this.memoryReset++;
+          else this.resetDialogue();
+          this.interruptActive();
+          // An edited or erased record may still appear in a task goal or a
+          // pending question. Retire that model context along with its lease.
+          // An explicit owner preference has its own guarded handoff instead.
+          if (change === "invalidate") {
+            this.dependencies.taskController.stop("model_changed");
+            this.clearSuspendedTaskGoals("memory context invalidated");
+            if (this.unfinishedTaskSummary !== null) {
+              this.unfinishedTaskSummary = null;
+              this.dependencies.mode.completeTask();
+              void this.persist().catch((error: unknown) =>
+                this.logger.error("memory_reset_state_save_failed", { code: errorName(error) }),
+              );
+            }
+          }
+        });
+      }
+      this.scheduleFarmObservationTick();
       void this.refreshOwnerPresence();
       this.scheduleConfirmationExpiry();
       this.unsubscribeActionResult = this.dependencies.executor.onResult((result) => {
+        this.legacyReviewEpoch = {};
         if (!this.running || result.status !== "failed") return;
         try {
           this.dependencies.autonomy.notifyActionFailed();
         } catch {
           // Scheduler observation must never affect the action result.
         }
-        if (this.dependencies.taskController.current() === null) return;
-        const error = new Error();
-        error.name = "MinecraftToolError";
-        void this.failTaskOnly(this.generation, error, taskFailureMessage).catch(
-          (failure: unknown) =>
+        const containFailure = () => {
+          // A live execution turn receives the failed tool result and can recover safely.
+          // Fail closed only when no model turn is present to handle the action outcome.
+          if (!this.running || this.activeExecutionTurn !== undefined) return;
+          const active = this.dependencies.taskController.current();
+          if (!active) return;
+          // A local routine handles its own result, including the exact reason for stopping.
+          if (this.scout && sameTaskLease(this.scout.lease, active.lease)) return;
+          const error = new Error();
+          error.name = "MinecraftToolError";
+          void this.failTaskOnly(this.generation, error).catch((failure: unknown) =>
             this.logger.error("task_failure_containment_failed", {
               code: errorName(failure),
             }),
-        );
+          );
+        };
+        // The queued confirmation handler owns settlement and the next observation.
+        if (this.queuedConfirmations.size > 0) return;
+        const queuedActionIsRunning = this.dependencies.actionQueue
+          .snapshot()
+          .items.some((item) => item.status === "running");
+        if (!queuedActionIsRunning) {
+          containFailure();
+          return;
+        }
+        // Let QueuedActionRunner publish its failure event before treating an action failure as
+        // task-terminal. A queued failure owns the next observation-and-replan turn.
+        void Promise.resolve()
+          .then(() => undefined)
+          .then(() => undefined)
+          .then(() => {
+            if (this.pendingExecutionReplans > 0) return;
+            containFailure();
+          });
       });
       this.dependencies.autonomy.start();
       while (this.startupEvents.length > 0) {
@@ -551,6 +1814,8 @@ export class CompanionService {
       this.starting = false;
     } catch (error) {
       this.running = false;
+      this.unsubscribeBlockPreviews?.();
+      this.unsubscribeBlockPreviews = undefined;
       this.intentThreadId = undefined;
       this.executionThreadId = undefined;
       this.startupEvents.splice(0);
@@ -569,11 +1834,126 @@ export class CompanionService {
     }
   }
 
+  switchModel(
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ): Promise<void> {
+    const queued = this.modelSwitchTail.then(() =>
+      this.performModelSwitch(selection, commitPreference),
+    );
+    this.modelSwitchTail = queued.then(
+      () => undefined,
+      () => undefined,
+    );
+    return queued;
+  }
+
+  actionCapabilityLost(): void {
+    if (!this.running || this.codexUnhealthyReason === "action_unavailable") return;
+    const failedTask = this.dependencies.taskController.current();
+    if (failedTask) this.locallyContainedTaskLeaseKey = taskLeaseKey(failedTask.lease);
+    this.codexHealthy = false;
+    this.codexUnhealthyReason = "action_unavailable";
+    this.dependencies.survival?.revoke("failed");
+    this.dependencies.taskController.stop("failed");
+    this.dependencies.confirmations.clear();
+    this.dependencies.executor.stopAll();
+    this.dependencies.budget.end();
+    this.dependencies.mode.pause();
+    this.dependencies.autonomy.stop();
+    this.invalidateCurrentTurn();
+    this.intentThreadId = undefined;
+    this.executionThreadId = undefined;
+    this.unfinishedTaskSummary = null;
+    void this.persist().catch((error: unknown) =>
+      this.logger.error("action_authority_state_save_failed", { code: errorName(error) }),
+    );
+  }
+
+  private async performModelSwitch(
+    selection: ResolvedModelSelection,
+    commitPreference: () => Promise<void>,
+  ): Promise<void> {
+    if (!this.running) throw new Error("CompanionService is not running");
+    const switchingFromUnavailableModel =
+      !this.codexHealthy && this.codexUnhealthyReason === "model_unavailable";
+    if (!this.codexHealthy && !switchingFromUnavailableModel) {
+      if (this.codexUnhealthyReason === "action_unavailable") {
+        throw new Error("Companion action capability is unavailable");
+      }
+      throw new Error("Companion model authority is unavailable");
+    }
+    const previousPair = this.currentThreadPair();
+    if (
+      (!previousPair && !switchingFromUnavailableModel) ||
+      !this.selectedModel ||
+      !this.selectedReasoningEffort
+    ) {
+      throw new Error("Companion model authority is unavailable");
+    }
+
+    this.dependencies.taskController.stop("model_changed");
+    this.invalidateCurrentTurn();
+    this.dependencies.budget.end();
+    const generation = this.generation;
+    const stagedPair = await this.startThreadPair(selection);
+    if (!this.modelSwitchAuthorityIsCurrent(generation, switchingFromUnavailableModel)) {
+      await this.rollbackStagedThreadPair(
+        stagedPair,
+        new Error("Companion model authority changed during switch"),
+      );
+    }
+    try {
+      await commitPreference();
+    } catch (error) {
+      await this.rollbackStagedThreadPair(stagedPair, error);
+    }
+    if (!this.modelSwitchAuthorityIsCurrent(generation, switchingFromUnavailableModel)) {
+      await this.rollbackStagedThreadPair(
+        stagedPair,
+        new Error("Companion model authority changed during switch"),
+      );
+    }
+
+    this.publishThreadPair(stagedPair, selection);
+    this.codexHealthy = true;
+    this.codexUnhealthyReason = null;
+    if (previousPair) await this.retireThreadPair(previousPair);
+  }
+
+  private modelSwitchAuthorityIsCurrent(
+    generation: number,
+    switchingFromUnavailableModel: boolean,
+  ): boolean {
+    if (!this.isCurrent(generation)) return false;
+    if (switchingFromUnavailableModel) {
+      return !this.codexHealthy && this.codexUnhealthyReason === "model_unavailable";
+    }
+    return this.codexHealthy && this.codexUnhealthyReason === null;
+  }
+
   async stop(): Promise<void> {
     if (!this.running && !this.starting) return;
+    this.clearSuspendedTaskGoals("process exit");
+    this.dependencies.survival?.revoke("process_exit");
+    this.stopGaze();
+    this.cancelScout("process_exit");
+    this.loggingConsent.cancel();
+    this.unsubscribeBlockPreviews?.();
+    this.unsubscribeBlockPreviews = undefined;
     this.running = false;
+    this.nextQuote = undefined;
+    this.lastWalk = undefined;
+    this.recentDialogue.clear();
+    this.unsubscribeMemory?.();
+    this.unsubscribeMemory = undefined;
+    this.modelPauseCurrent = undefined;
+    this.lookupController?.abort();
+    this.recallController?.abort();
+    this.clearQuotaRecovery();
     this.generation += 1;
     this.clearConfirmationExpiry();
+    this.clearFarmObservationTick();
     this.dependencies.autonomy.stop();
     this.unsubscribeActionResult?.();
     this.unsubscribeActionResult = undefined;
@@ -612,6 +1992,8 @@ export class CompanionService {
             confirmation,
           ];
     await Promise.all([...pendingWork, stoppingCodex]);
+    await this.statePersistenceTail.catch(() => undefined);
+    await this.experiencePersistenceTail;
   }
 
   applyProfile(profile: CompanionProfile): void {
@@ -658,31 +2040,56 @@ export class CompanionService {
   }
 
   ownerIdentityChanged(_snapshot: OwnerIdentitySnapshot): void {
+    this.resetDialogue();
     this.dependencies.taskController.stop("owner_changed");
+    this.farmObservationScheduler.cancelWorld(this.worldGeneration);
+    this.pendingPersistedFarmObservations = [];
+    this.clearFarmObservationTick();
+    this.unfinishedTaskSummary = null;
     this.dependencies.confirmations.clear();
     this.dependencies.executor.stopAll();
     if (this.starting && !this.running) this.invalidateStartupOwnerWork();
     else this.invalidateCurrentTurn();
     this.dependencies.mode.pause();
     void this.refreshOwnerPresence();
+    void this.persist().catch((error: unknown) =>
+      this.logger.error("owner_change_state_save_failed", { code: errorName(error) }),
+    );
   }
 
   private async handleEvent(event: MinecraftEvent): Promise<void> {
     if (!this.running) return;
+    const previousWorldGeneration = this.worldGeneration;
     if (
       event.kind === "connected" ||
       event.kind === "disconnected" ||
       event.kind === "world_changed"
     ) {
+      // The initial connection has no prior game conversation to retire.
+      if (event.kind !== "connected" || this.messageSequence || this.worldGeneration)
+        this.resetDialogue();
+      this.clearSuspendedTaskGoals("world generation changed");
       this.worldGeneration += 1;
     }
     if (event.kind === "chat") {
       const route = this.dependencies.chatRouter.route(event);
       if (route.kind === "ignore") return;
       if (route.kind === "command") {
+        if (this.acceptQuotation(event.message, "game")) return;
         await this.handleCommand(route.command);
         return;
       }
+      if (
+        route.text !== event.message &&
+        (this.loggingConsent.waiting ||
+          requestsLogging(route.text) ||
+          classifyLocalRequest(route.text) ||
+          (this.dependencies.delivery &&
+            interpretDelivery(route.text, this.currentDeliveryOffer()).kind !== "none") ||
+          isAutonomyCommand(route.text) ||
+          isHarvestWithdrawal(route.text))
+      )
+        return;
       this.onOwnerMessage(route.text);
       return;
     }
@@ -698,11 +2105,16 @@ export class CompanionService {
       await this.persist();
       return;
     }
-    if (event.kind === "hostile_nearby") {
+    if (event.kind === "hostile_nearby" || event.kind === "hostile_close") {
+      this.stopGaze();
+      this.cancelScout("failed");
       this.dependencies.autonomy.notifyThreat();
       return;
     }
     if (event.kind === "world_changed") {
+      this.farmObservationScheduler.cancelWorld(previousWorldGeneration);
+      this.pendingPersistedFarmObservations = [];
+      this.scheduleFarmObservationTick();
       this.worldInvalidated = true;
       this.dependencies.taskController.stop("world_changed");
       this.invalidateCurrentTurn();
@@ -715,6 +2127,10 @@ export class CompanionService {
       return;
     }
     if (event.kind === "death" || event.kind === "disconnected") {
+      if (event.kind === "disconnected") {
+        this.farmObservationScheduler.cancelWorld(previousWorldGeneration);
+        this.clearFarmObservationTick();
+      }
       this.dependencies.taskController.stop("disconnect");
       this.invalidateCurrentTurn();
       this.dependencies.confirmations.clear();
@@ -731,34 +2147,1104 @@ export class CompanionService {
       this.dependencies.mode.resetModeFromProfile();
       this.dependencies.autonomy.notifyModeChanged();
       this.dependencies.mode.completeTask();
-      if (this.worldInvalidated || this.unfinishedTaskSummary) this.dependencies.mode.pause();
+      if (
+        this.ownerPaused ||
+        !this.codexHealthy ||
+        this.worldInvalidated ||
+        this.unfinishedTaskSummary
+      )
+        this.dependencies.mode.pause();
       else this.dependencies.mode.resume();
       await this.persist();
     }
   }
 
-  private onOwnerMessage(message: string): void {
+  private observeNavigation(event: AttributedActionResult): void {
+    if (
+      !this.dependencies.minecraft.teleportToOwner ||
+      !this.running ||
+      this.worldInvalidated ||
+      this.recallController ||
+      this.recoveryFlight ||
+      this.dependencies.mode.snapshot().paused ||
+      this.mergeTimer !== undefined ||
+      this.activeIntentTurns.size > 0 ||
+      !event.taskLease ||
+      (this.scout?.routine === "follow" && sameTaskLease(this.scout.lease, event.taskLease)) ||
+      event.worldGeneration !== this.worldGeneration ||
+      !this.dependencies.taskController.isLeaseLive(event.taskLease) ||
+      (event.action.kind !== "move_to" && event.action.kind !== "follow_owner")
+    )
+      return;
+    const key = taskLeaseKey(event.taskLease);
+    this.pendingNavigationRecall = undefined;
+    if (this.walkOnlyLease === key || !this.navigationFailures.observe(key, event.result)) return;
+    // Let the runner (or the approval handler) record the real failure before
+    // retiring the lease. Cancelling now would rewrite the final move as cancelled.
+    const itemId =
+      event.queueItemId ??
+      (event.confirmationId === undefined
+        ? undefined
+        : this.queuedConfirmations.get(event.confirmationId));
+    if (itemId !== undefined) {
+      this.pendingNavigationRecall = itemId;
+      return;
+    }
+    this.locallyContainedTaskLeaseKey = key;
+    void this.recallOwner("blocked").catch((error: unknown) =>
+      this.logger.error("navigation_recall_failed", { code: errorName(error) }),
+    );
+  }
+
+  private modelPauseAllowsLocal(): boolean {
+    return (
+      this.running &&
+      !this.ownerPaused &&
+      !this.codexHealthy &&
+      this.codexUnhealthyReason === "model_unavailable" &&
+      !this.worldInvalidated &&
+      !this.recoveryFlight &&
+      !this.hasActiveTask() &&
+      this.dependencies.mode.snapshot().paused &&
+      this.modelPauseCurrent?.() === true
+    );
+  }
+
+  private localStamp(): LocalStamp {
+    return {
+      generation: this.generation,
+      worldGeneration: this.worldGeneration,
+      ownerRevision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
+      owner: this.dependencies.ownerUsername(),
+      sequence: this.messageSequence,
+      degraded: !this.codexHealthy,
+    };
+  }
+
+  private isLocalCurrent(stamp: LocalStamp): boolean {
+    return stamp.sequence === this.messageSequence && this.isLocalSessionCurrent(stamp);
+  }
+
+  private isLocalSessionCurrent(stamp: LocalStamp): boolean {
+    return (
+      this.isCurrent(stamp.generation) &&
+      !this.recoveryFlight &&
+      !this.worldInvalidated &&
+      stamp.worldGeneration === this.worldGeneration &&
+      stamp.ownerRevision === (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) &&
+      stamp.owner === this.dependencies.ownerUsername() &&
+      (stamp.degraded
+        ? this.modelPauseAllowsLocal()
+        : this.codexHealthy && !this.dependencies.mode.snapshot().paused)
+    );
+  }
+
+  private async waitForSafeHandoff(current: () => boolean): Promise<boolean> {
+    try {
+      await this.dependencies.executor.waitForIdle();
+      return current();
+    } catch (error) {
+      if (!(error instanceof Error && error.message === "ACTION_CLEANUP_PENDING")) throw error;
+      if (current()) await this.say("上一个动作还没确认停止，请稍后再试。这次请求不会自动重试。");
+      return false;
+    }
+  }
+
+  private gaze: { controller: AbortController; timer?: ReturnType<typeof setTimeout> } | undefined;
+
+  private stopGaze(): void {
+    const gaze = this.gaze;
+    if (!gaze) return;
+    this.gaze = undefined;
+    if (gaze.timer !== undefined) clearTimeout(gaze.timer);
+    gaze.controller.abort();
+  }
+
+  private async startGaze(mode: GazeMode, stamp: LocalStamp): Promise<void> {
+    const { minecraft, executor } = this.dependencies;
+    this.stopGaze();
+    const answer = async (text: string) => {
+      if (!this.isLocalCurrent(stamp)) return;
+      await this.say(text);
+      if (this.isLocalCurrent(stamp)) this.recentDialogue.append("companion", text, Date.now());
+    };
+    if (mode === "stop") return answer("好，我不再盯着你了。");
+    if (
+      !minecraft.faceOwner ||
+      this.worldInvalidated ||
+      !(await this.dependencies.compatibilityVerified?.())
+    )
+      return answer("现在没法确认游戏连接，我还不能转向你。");
+    if (!(await this.waitForSafeHandoff(() => this.isLocalCurrent(stamp)))) return;
+    const gaze: NonNullable<typeof this.gaze> = { controller: new AbortController() };
+    this.gaze = gaze;
+    const { signal } = gaze.controller;
+    // Tracking owns no movement or inventory actions. Yield to tasks that need
+    // the camera, and never carry a target across an owner or world change.
+    const tick = async (first: boolean): Promise<void> => {
+      if (signal.aborted) return;
+      if (
+        !this.isLocalSessionCurrent(stamp) ||
+        this.recallController ||
+        this.scout ||
+        (this.hasActiveTask() && !this.autonomousRequestCount)
+      ) {
+        this.stopGaze();
+        return;
+      }
+      const schedule = () => {
+        gaze.timer = setTimeout(() => {
+          void tick(false).catch(() => {
+            if (!signal.aborted) this.stopGaze();
+          });
+        }, 50);
+        gaze.timer.unref?.();
+      };
+      if (executor.isBusy() || this.hasActiveTask() || this.activeExecutionTurn) {
+        if (!first) return schedule();
+        this.stopGaze();
+        return answer("我还在做别的动作，暂时没法转头。");
+      }
+      const result = await minecraft.faceOwner!(stamp.owner, signal).catch(
+        () => "unconfirmed" as const,
+      );
+      if (signal.aborted) return;
+      if (result !== "aligned" || mode === "once") this.stopGaze();
+      else schedule();
+      if (!first) return;
+      if (result === "missing") return answer("现在看不到你，等你走近一点再叫我看你吧。");
+      if (result === "overlap") return answer("我们离得太近了，稍微分开一点我才能看向你。");
+      if (result !== "aligned") return answer("刚才没能转向你，请稍后再试。");
+      await answer(mode === "once" ? "我看向你了。" : "嗯，我看着你呢。");
+    };
+    await tick(true);
+  }
+
+  private enqueueLocal(request: LocalRequest, stamp: LocalStamp): void {
+    this.interruptIntentTurns();
+    this.turnWorkCount++;
+    this.localTail = this.localTail
+      .then(async () => {
+        if (!this.isLocalCurrent(stamp)) return;
+        this.mood.record("owner_message");
+        if (request.kind === "recall") {
+          await this.recallOwner("owner", stamp.degraded);
+          return;
+        }
+        const task = this.dependencies.taskController.current();
+        const attempt = this.speechAttempt;
+        if (
+          task &&
+          attempt?.scope &&
+          attempt.taskLease &&
+          sameTaskLease(task.lease, attempt.taskLease)
+        ) {
+          this.interruptExecutionTurn();
+          this.dependencies.taskController.stop("owner_stop");
+          this.dependencies.budget.end();
+        } else if (!task && this.autonomousRequestCount && this.activeExecutionTurn) {
+          this.interruptExecutionTurn();
+        }
+        if (request.kind === "gaze") {
+          await this.startGaze(request.mode, stamp);
+          return;
+        }
+        if (this.hasActiveTask() || this.activeExecutionTurn || this.isWaitingForOwner()) {
+          await this.say("我还在处理当前任务，稍后再查。");
+          return;
+        }
+        if (await this.waitForSafeHandoff(() => this.isLocalCurrent(stamp)))
+          await this.runLocalSearch(request.query, stamp);
+      })
+      .catch((error: unknown) =>
+        this.logger.error("local_owner_request_failed", { code: errorName(error) }),
+      )
+      .finally(() => {
+        this.turnWorkCount--;
+      });
+  }
+
+  private async recallOwner(trigger: "owner" | "blocked", degraded = false): Promise<void> {
+    const { minecraft, mode, taskController, executor, actionRunner } = this.dependencies;
+    if (!minecraft.teleportToOwner || !this.running || this.recallController) return;
+    const permitted = () =>
+      degraded ? this.modelPauseAllowsLocal() : this.codexHealthy && !mode.snapshot().paused;
+    if (this.recoveryFlight || this.worldInvalidated || !permitted()) {
+      if (trigger === "owner") await this.say("当前会话已暂停或世界已切换，请先恢复后再叫我过来。");
+      return;
+    }
+    const username = this.dependencies.ownerUsername();
+    const ownerRevision = this.dependencies.ownerIdentity?.snapshot().revision;
+    const world = this.worldGeneration;
+    const sequence = this.messageSequence;
+    const blocked = trigger === "blocked";
+    const prefix = blocked ? "连续两次寻路受阻，我已停止原任务。" : "";
+    // Retire the lease before stopAll calls its generic owner-stop callback.
+    if (!degraded) {
+      this.invalidateCurrentTurn();
+      if (blocked) taskController.stop("failed");
+      this.revokeCurrentTask("owner_stop");
+    } else {
+      this.dependencies.confirmations.clear();
+    }
+    this.clearSuspendedTaskGoals("owner recall");
+    this.unfinishedTaskSummary = null;
+    const generation = this.generation;
+    const controller = new AbortController();
+    this.recallController = controller;
+    const current = () =>
+      !controller.signal.aborted &&
+      this.isCurrent(generation) &&
+      !this.worldInvalidated &&
+      permitted() &&
+      !this.recoveryFlight &&
+      this.worldGeneration === world &&
+      this.messageSequence === sequence &&
+      this.dependencies.ownerIdentity?.snapshot().revision === ownerRevision &&
+      this.dependencies.ownerUsername() === username &&
+      !taskController.current();
+    try {
+      let message: string;
+      try {
+        await Promise.all([this.persist(), actionRunner.waitForIdle(), executor.waitForIdle()]);
+        if (!current()) return;
+        if (
+          !(await this.dependencies.compatibilityVerified?.()) ||
+          (degraded && !(await minecraft.isOwnerOnline(username))) ||
+          (blocked && !(await this.dependencies.safetyPresetAllows?.()))
+        ) {
+          message = "当前存档或安全设置不允许这次传送。";
+        } else if (Date.now() < this.nextRecallAt) {
+          message = "刚刚尝试过传送，请稍等几秒再叫我。";
+        } else {
+          if (!current() || executor.isBusy()) return;
+          this.nextRecallAt = Date.now() + 4000;
+          await minecraft.teleportToOwner(username, controller.signal);
+          message = "我已经到你身边了。";
+        }
+      } catch (error) {
+        message = recallFailureMessage(error);
+      }
+      if (current()) await this.say(prefix + message);
+    } finally {
+      if (this.recallController === controller) this.recallController = undefined;
+    }
+  }
+
+  private cancelScout(reason: TaskStopReason): void {
+    const scout = this.scout;
+    if (!scout) return;
+    scout.controller.abort();
+    if (this.dependencies.taskController.isLeaseLive(scout.lease))
+      this.dependencies.taskController.stop(reason);
+    this.dependencies.executor.stopAll({ preserveTask: true });
+  }
+
+  private needsOwnerDecisionFirst(text: string, source: "desktop" | "game"): boolean {
+    if (!this.hasPendingOwnerDecision()) return false;
+    const kind = parseSurvivalCommand(text, source)?.kind;
+    return kind !== "off" && kind !== "status" && kind !== "review";
+  }
+
+  private activeDrop: DeliveryProgress | undefined;
+  private lastPickup:
+    | {
+        stamp: LocalStamp;
+        world: () => boolean;
+        expiresAt: number;
+        reply: string;
+      }
+    | undefined;
+  private deliveryOffer?:
+    | {
+        offer: DeliveryOffer;
+        stamp: LocalStamp;
+        expiresAt: number;
+        world: () => boolean;
+        question: string;
+      }
+    | undefined;
+  private currentDeliveryOffer(): DeliveryOffer | null {
+    const pending = this.deliveryOffer;
+    if (
+      !pending ||
+      !this.isLocalCurrent(pending.stamp) ||
+      !pending.world() ||
+      Date.now() >= pending.expiresAt
+    )
+      return null;
+    const last = this.transcript.snapshot().at(-1);
+    return last?.role === "companion" && last.text === pending.question ? pending.offer : null;
+  }
+
+  private async routeDelivery(
+    decision: DeliveryDecision,
+    stamp: LocalStamp,
+    world: (() => boolean) | undefined,
+  ) {
+    const { delivery, minecraft, taskController, budget, executor, safetyContextProvider } =
+      this.dependencies;
+    if (!delivery || stamp.degraded || !this.isLocalCurrent(stamp)) return;
+    const current = () => this.isLocalCurrent(stamp) && world?.() === true;
+    const respond = async (reply: string, offer?: DeliveryOffer) => {
+      if (!this.isLocalCurrent(stamp)) return;
+      await this.say(reply);
+      if (!this.isLocalCurrent(stamp)) return;
+      this.recentDialogue.append("companion", reply, Date.now());
+      if (offer && world && current())
+        this.deliveryOffer = {
+          offer,
+          stamp,
+          expiresAt: Date.now() + 60_000,
+          world,
+          question: reply,
+        };
+    };
+    if (decision.kind === "unsupported")
+      return respond(
+        "暂不支持把物品存入" +
+          decision.container +
+          "，我没有打开或改动它。可以指定普通箱子、木桶或普通熔炉。",
+      );
+    if (decision.kind === "receipt") {
+      const pickup = this.lastPickup;
+      if (
+        pickup &&
+        current() &&
+        pickup.world() &&
+        delivery.scope() &&
+        pickup.stamp.owner === stamp.owner &&
+        pickup.stamp.ownerRevision === stamp.ownerRevision &&
+        pickup.stamp.generation === stamp.generation &&
+        pickup.stamp.worldGeneration === stamp.worldGeneration &&
+        Date.now() < pickup.expiresAt
+      )
+        return respond(pickup.reply);
+      this.lastPickup = undefined;
+      return respond("我这里没有能核实的近期拾取记录，不能确定你捡到了什么。");
+    }
+    if (decision.kind === "cancel") return respond("好，已停止，不再转移物品。");
+    if (
+      !current() ||
+      !(await this.dependencies.compatibilityVerified?.()) ||
+      !(await this.dependencies.safetyPresetAllows?.()) ||
+      !delivery.scope() ||
+      !(await minecraft.isOwnerOnline(stamp.owner)) ||
+      !current()
+    ) {
+      return respond("暂时不能交付，请核对主人在线状态、当前存档、兼容性和标准权限。");
+    }
+    if (
+      this.hasPendingOwnerDecision() ||
+      this.hasActiveTask() ||
+      this.activeExecutionTurn ||
+      this.scout
+    )
+      return respond("还有未完成的任务或确认，请处理完再交付。");
+    if (!(await this.waitForSafeHandoff(current))) return;
+    if (decision.kind === "locate") {
+      const { locate, label, missing } = containerTarget(minecraft, decision.destination);
+      if (!locate || budget.snapshot().active || executor.isBusy())
+        return respond("现在无法核对容器位置。");
+      const limits = {
+        ...effectiveTaskLimits(this.dependencies.requestedTaskLimits),
+        maxBlockChanges: 0,
+        maxHorizontalTravel: 0,
+        maxDangerousOperations: 0,
+      };
+      const task = taskController.start(
+        {
+          goal: "寻找" + label,
+          expectedActions: ["find_block"],
+          limits,
+          stopCondition: "只查看一次位置，不走动或打开容器。",
+        },
+        limits,
+      );
+      const token = budget.begin(task.lease, { allowedActions: ["find_block"] });
+      let ok = false;
+      let reply = "这次没能核实位置。";
+      try {
+        if (current() && budget.consume("find_block", token).ok) {
+          const p = locate();
+          if (!p) {
+            reply = missing;
+            ok = true;
+          } else if ([p.x, p.y, p.z].every(Number.isSafeInteger)) {
+            reply = label + "在（" + [p.x, p.y, p.z].join(", ") + "）。";
+            ok = true;
+          }
+        }
+      } catch {
+        // A world may unload before its containers can be enumerated.
+      } finally {
+        if (budget.checkLease(token).ok) budget.end();
+        if (taskController.isLeaseLive(task.lease))
+          taskController.stop(ok ? "completed" : "failed");
+      }
+      if (current()) await respond(reply);
+      return;
+    }
+    const stock = (await minecraft.snapshot(stamp.owner)).inventorySummary;
+    if (!current()) return;
+    const propose = (offer: DeliveryOffer) =>
+      respond(
+        "要我把 " +
+          offer.count +
+          " " +
+          deliveryUnit(offer.itemName!) +
+          labelForDelivery(offer.itemName!) +
+          (offer.destination === "owner"
+            ? "丢给你吗？"
+            : "存入" + containerLabel(offer.destination) + "吗？"),
+        offer,
+      );
+    if (decision.kind === "amend") {
+      const { progress, total } = decision;
+      if (progress.attempted !== progress.dropped)
+        return respond("已停止，刚才有没有丢出去还没核实。我不会再丢。");
+      if (progress.dropped >= total)
+        return respond(
+          "已经丢出 " +
+            progress.dropped +
+            " " +
+            deliveryUnit(progress.itemName) +
+            "，不能收回，我不再丢了。",
+        );
+      if (progress.dropped !== progress.received)
+        return respond("已停止，刚才的物品还没确认由你捡到。");
+      return propose({
+        destination: "owner",
+        itemName: progress.itemName,
+        count: total - progress.dropped,
+      });
+    }
+    if (decision.kind === "meal") {
+      const meal = proposeMeal(stock, decision.choice);
+      if (!meal?.itemName)
+        return respond(
+          decision.choice === "鱼"
+            ? "背包里没有现成的熟鱼。想让我去钓的话，可以说“帮我钓鱼”。"
+            : "背包里没找到合适的现成食物。你可以让我去找吃的。",
+        );
+      if (decision.choice) return propose(meal);
+      const label = labelForDelivery(meal.itemName);
+      const unit = deliveryUnit(meal.itemName);
+      return respond(
+        decision.delegated
+          ? "那就选" + label + "，可以直接吃。先丢给你 1 " + unit + "，好吗？"
+          : "饿了呀，我包里有" + label + "。要我丢给你 1 " + unit + "吗？",
+        meal,
+      );
+    }
+    const request = resolveDelivery(decision, stock);
+    if (request.kind === "clarify")
+      return respond(request.reply, {
+        destination: request.destination,
+        ...(request.itemName ? { itemName: request.itemName } : {}),
+      });
+    if (request.kind !== "request") return;
+    const { destination, itemName, count } = request;
+    if (request.confirm) return propose({ destination, itemName, count });
+    if (
+      this.hasPendingOwnerDecision() ||
+      this.hasActiveTask() ||
+      executor.isBusy() ||
+      this.activeExecutionTurn ||
+      this.scout
+    )
+      return respond("当前还有任务，请稍后再试。");
+    // Never answer from an older receipt if the next handoff fails or is interrupted.
+    if (destination === "owner") this.lastPickup = undefined;
+    const disclosure = deliveryDisclosure(request, this.dependencies.requestedTaskLimits);
+    const task = taskController.start(disclosure, disclosure.limits);
+    this.walkOnlyLease = taskLeaseKey(task.lease);
+    const controller = new AbortController();
+    this.scout = { controller, lease: task.lease };
+    const live = () =>
+      current() &&
+      !this.hasPendingOwnerDecision() &&
+      !controller.signal.aborted &&
+      taskController.isLeaseLive(task.lease);
+    const progress: DeliveryProgress = { itemName, attempted: 0, dropped: 0, received: 0 };
+    if (destination === "owner") this.activeDrop = progress;
+    let result: Awaited<ReturnType<typeof runDelivery>> | undefined;
+    let publish = false;
+    try {
+      await respond(
+        "我先核对 " +
+          count +
+          " " +
+          deliveryUnit(itemName) +
+          labelForDelivery(itemName) +
+          (destination === "owner"
+            ? "，再当面丢给你。"
+            : "，再去找" + containerLabel(destination) + "。"),
+      );
+      if (!live()) return;
+      result = await runDelivery(
+        request,
+        {
+          minecraft,
+          executor,
+          taskController,
+          budget,
+          safetyContextProvider,
+          taskLease: task.lease,
+          worldGeneration: stamp.worldGeneration,
+          ownerUsername: stamp.owner,
+          signal: controller.signal,
+          isCurrent: live,
+        },
+        delivery,
+        progress,
+      );
+      publish = live();
+    } finally {
+      if (this.activeDrop === progress) this.activeDrop = undefined;
+      if (this.scout?.controller === controller) this.scout = undefined;
+      if (taskController.isLeaseLive(task.lease))
+        taskController.stop(publish && result?.completed ? "completed" : "failed");
+    }
+    if (publish && current()) {
+      if (world && destination === "owner" && result.completed && progress.received === count) {
+        this.lastPickup = {
+          stamp,
+          world,
+          expiresAt: Date.now() + 15 * 60_000,
+          reply:
+            "刚才我确认你捡到了 " +
+            count +
+            " " +
+            deliveryUnit(itemName) +
+            labelForDelivery(itemName) +
+            "。",
+        };
+      }
+      await respond(result.reply);
+    }
+  }
+
+  private async routeAutonomyCommand(
+    text: string,
+    source: "desktop" | "game",
+    stamp: LocalStamp,
+  ): Promise<void> {
+    if (stamp.degraded || !this.isLocalCurrent(stamp)) return;
+    const respond = async (reply: string) => {
+      if (!this.isLocalCurrent(stamp)) return;
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else await this.say(reply);
+    };
+    if (this.needsOwnerDecisionFirst(text, source)) {
+      await respond("还有待确认的事项，请处理后重新发令。");
+      return;
+    }
+    if (/^!survival\b/iu.test(text)) {
+      const controller = this.dependencies.survival;
+      const reply = controller
+        ? await controller.command(
+            text,
+            source,
+            () => this.isLocalCurrent(stamp) && !this.needsOwnerDecisionFirst(text, source),
+          )
+        : "自主生存未启用。";
+      await respond(reply);
+      return;
+    }
+    const request = parseScout(text);
+    const {
+      minecraft,
+      executor,
+      taskController,
+      budget,
+      safetyContextProvider,
+      resourceLandmarks,
+    } = this.dependencies;
+    const worldCurrent = this.dependencies.captureLocalWorld?.();
+    const current = () => this.isLocalCurrent(stamp) && worldCurrent?.() === true;
+    if (
+      !request ||
+      !this.dependencies.explorationEnabled ||
+      !current() ||
+      !(await this.dependencies.compatibilityVerified?.()) ||
+      !(await this.dependencies.safetyPresetAllows?.()) ||
+      !(await minecraft.isOwnerOnline(stamp.owner)) ||
+      !current()
+    ) {
+      await respond("这次步行探索未启动，请核对探索开关、当前存档、权限和半径。");
+      return;
+    }
+    if (
+      this.hasActiveTask() ||
+      executor.isBusy() ||
+      this.hasPendingOwnerDecision() ||
+      this.activeExecutionTurn ||
+      this.scout
+    ) {
+      await respond("当前还有任务，请稍后再开始探索。");
+      return;
+    }
+    const disclosure = scoutDisclosure(this.dependencies.requestedTaskLimits);
+    const task = taskController.start(disclosure, disclosure.limits);
+    this.walkOnlyLease = taskLeaseKey(task.lease);
+    const controller = new AbortController();
+    this.scout = { controller, lease: task.lease };
+    const live = () =>
+      current() &&
+      !this.hasPendingOwnerDecision() &&
+      !controller.signal.aborted &&
+      taskController.isLeaseLive(task.lease);
+    let result: Awaited<ReturnType<typeof runExploration>> | undefined;
+    let publish = false;
+    try {
+      result = await runExploration(request, {
+        minecraft,
+        executor,
+        budget,
+        taskController,
+        taskLease: task.lease,
+        worldGeneration: stamp.worldGeneration,
+        ownerUsername: stamp.owner,
+        safetyContextProvider,
+        signal: controller.signal,
+        isCurrent: live,
+        resourceLandmarks,
+      });
+      publish = live();
+    } catch {
+      publish = live();
+    } finally {
+      if (this.scout?.controller === controller) this.scout = undefined;
+      if (taskController.isLeaseLive(task.lease))
+        taskController.stop(publish && result?.completed ? "completed" : "failed");
+    }
+    if (publish && current()) await respond(result?.reply ?? "无法核实路线，已停止探索。");
+  }
+
+  private withdrawHarvest(): void {
+    const task = this.dependencies.taskController.current();
+    const merged = this.mergedMessages.join("\n");
+    const last = this.latestOwnerIntent;
+    const current = last?.sequence === this.messageSequence ? last : undefined;
+
+    // A model request may still be queued, before there is a cancellable turn.
+    // Its preceding task was already suspended on receipt. Do not leave it in limbo.
+    const unclassified = !!merged && !classifyLocalRequest(merged) && !isAutonomyCommand(merged);
+    const cancel =
+      task?.disclosure.expectedActions.some(isHarvestAction) || unclassified || current?.pending;
+    if (unclassified) this.clearMergedMessages();
+    if (current && (!task || cancel)) {
+      this.messageSequence++;
+      this.interruptIntentTurns();
+    }
+    if (
+      this.suspendedTaskGoals.some((goal) => goal.disclosure.expectedActions.some(isHarvestAction))
+    )
+      this.clearSuspendedTaskGoals("owner withdrew harvest");
+    if (task && cancel) this.dependencies.taskController.stop("owner_stop");
+  }
+
+  // Reserve and consume at receipt, before command routing or the merge timer.
+  // Neither utterance is model input, a pending answer or replayable consent.
+  private nextQuote: { at: number; owner: string; revision: number } | undefined;
+
+  private acceptQuotation(text: string, source: "game" | "desktop"): boolean {
+    const pending = this.nextQuote;
+    this.nextQuote = undefined;
+    if (isQuoteSafetyControl(text)) return false;
+    const now = Date.now();
+    const quoted =
+      pending &&
+      now >= pending.at &&
+      now - pending.at <= 15 * 60_000 &&
+      pending.owner === this.dependencies.ownerUsername() &&
+      pending.revision === (this.dependencies.ownerIdentity?.snapshot().revision ?? 0);
+    if (!quoted) {
+      if (!announcesNextQuote(text)) return false;
+      this.nextQuote = {
+        at: now,
+        owner: this.dependencies.ownerUsername(),
+        revision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
+      };
+    }
+    this.transcript.append("owner", text);
+    const reply = quoted ? "收到，这句我只当作转述。" : "好，下一句我会当作转述。";
+    if (source === "desktop") this.transcript.append("companion", reply);
+    else if (this.canAdmitOwnerMessage()) void this.say(reply).catch(() => undefined);
+    return true;
+  }
+
+  private onOwnerMessage(message: string, source: "desktop" | "game" = "game"): void {
+    const previous = this.currentDeliveryOffer();
+    this.deliveryOffer = undefined;
+    if (this.acceptQuotation(message, source)) return;
+    // Only direct, complete owner text can resolve a live local preview.
+    // This path precedes the generic "logging in progress" acknowledgement.
+    if (this.loggingConsent.waiting) {
+      if (this.canAdmitOwnerMessage() && this.loggingConsent.answer(message)) {
+        this.transcript.append("owner", message);
+        return;
+      }
+      this.loggingConsent.cancel();
+    }
+    if (
+      this.gaze &&
+      /^(?:停下|停止|停一下|停|算了|取消)(?:吧)?[。！!]?$/u.test(message.trim()) &&
+      !this.hasActiveTask()
+    ) {
+      this.stopGaze();
+      this.transcript.append("owner", message);
+      void this.say("好，我不再盯着你了。").catch(() => undefined);
+      return;
+    }
+    // Progress checks keep the existing task, cancellation signal and limits.
+    const localTask = this.scout;
+    const follow = ownerFollowCommand(message);
+    if (
+      follow === "stop" &&
+      localTask?.routine !== "follow" &&
+      !this.hasActiveTask() &&
+      !this.hasPendingOwnerDecision()
+    ) {
+      this.transcript.append("owner", message);
+      void this.say("我现在没有在跟随。").catch(() => undefined);
+      return;
+    }
+    if (
+      localTask?.routine &&
+      !localTask.controller.signal.aborted &&
+      this.dependencies.taskController.isLeaseLive(localTask.lease) &&
+      (/^(?:停下|停下来|停止|停|算了|取消|停一下|别动|原地待命)(?:吧|呀)?[。!！]?$/u.test(
+        message.trim(),
+      ) ||
+        (localTask.routine === "follow" && follow === "stop") ||
+        (localTask.routine === "logging" &&
+          /^(?:别砍了|不要砍了|停止砍树|停止伐木|不砍了|先别砍了)(?:吧|呀)?[。!！]?$/u.test(
+            message.trim(),
+          )) ||
+        (localTask.routine === "fish" &&
+          /^(?:别钓了|不要钓了|停止钓鱼)(?:吧|呀)?[。!！]?$/u.test(message.trim())) ||
+        (localTask.routine === "plant" &&
+          /^(?:别种了|不要种了|停止种植)(?:吧|呀)?[。!！]?$/u.test(message.trim())))
+    ) {
+      this.transcript.append("owner", message);
+      this.cancelScout("owner_stop");
+      const reply =
+        localTask.routine === "logging"
+          ? "好，已停止砍树。"
+          : localTask.routine === "follow"
+            ? "好，我停下了，不再跟着你。"
+            : localTask.routine === "fish"
+              ? "好，已停止钓鱼。"
+              : "好，已停止种植。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    if (
+      localTask?.routine &&
+      !localTask.controller.signal.aborted &&
+      this.dependencies.taskController.isLeaseLive(localTask.lease) &&
+      this.canAdmitOwnerMessage() &&
+      ((localTask.routine === "follow" && follow === "start") ||
+        (localTask.routine === "logging" &&
+          /^(?:砍完了吗|砍好了吗|砍到了吗|还在砍吗|继续|继续砍|继续砍树|可以呀?|好的?|好呀|行)[?？!！。]?$/u.test(
+            message.trim(),
+          )) ||
+        /^(?:现在怎么样了?|进度如何|进度怎么样了?|好了吗|完成了吗|钓到了吗|种好了吗|到哪一步了|跟上了吗|还在跟着我吗|在干嘛|干嘛呢|(?:干嘛呢[,，]?)?怎么停下来?了|怎么不动了|怎么还会模型超时)[?？。]?$/u.test(
+          message.trim(),
+        ))
+    ) {
+      this.transcript.append("owner", message);
+      const reply =
+        localTask.routine === "logging"
+          ? "还在处理刚才那棵树，等核对完背包再告诉你拿到了多少原木。"
+          : localTask.routine === "follow"
+            ? "还在跟着你。离得近时我会停下来等你。"
+            : localTask.routine === "fish"
+              ? "还在钓鱼，等核实背包里的鱼获后告诉你。"
+              : "还在处理播种，看到幼苗后我会告诉你。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    const delivery = this.dependencies.delivery
+      ? (amendDelivery(message, this.activeDrop) ?? interpretDelivery(message, previous))
+      : undefined;
+    if (delivery?.kind === "receipt" && this.activeDrop && this.canAdmitOwnerMessage()) {
+      this.transcript.append("owner", message);
+      const reply = "还在核对这次交付，等我确认你捡到了多少。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    const deliveryRequested =
+      delivery &&
+      delivery.kind !== "none" &&
+      (delivery.kind !== "cancel" || previous || this.scout);
+    const deliveryWorld = deliveryRequested ? this.dependencies.captureLocalWorld?.() : undefined;
+    const hadPendingDecision = this.hasPendingOwnerDecision();
+
+    const automation = isAutonomyCommand(message);
+    const survival = this.dependencies.survival;
+    const withdraw = isHarvestWithdrawal(message);
+    if (message.trim() === "!survival off" || withdraw) {
+      // Local revocations bypass the model. Do not leave the withdrawn proposal
+      // as the last visible question for a later short reply.
+      this.lastWalk = undefined;
+      this.recentDialogue.clear();
+      this.clarification = undefined;
+      this.survivalRevision++;
+      if (withdraw) {
+        survival?.revoke("owner_stop", "harvest");
+        this.withdrawHarvest();
+      } else survival?.revoke("owner_stop");
+      // Invalidate only pending survival requests. A recall or a pending answer
+      // retains its original receipt and is never promoted out of a mixed line.
+      if (
+        this.mergedMessages.length &&
+        this.mergedMessages.every((line) => /^!survival\b/iu.test(line.trim()))
+      )
+        this.clearMergedMessages();
+      this.transcript.append("owner", message);
+      const reply = withdraw
+        ? "已撤销采收授权，种植许可不变。"
+        : "已关闭自主生存和撤退，未核实的操作记录会保留。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    // A decision resolved during the merge window cannot revive an earlier request.
+    if (automation && this.needsOwnerDecisionFirst(message, source)) {
+      const reply = "还有待确认的事项，请处理后重新发令。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    if (
+      automation &&
+      (this.hasActiveTask() ||
+        this.activeExecutionTurn ||
+        this.isWaitingForOwner() ||
+        this.recallController ||
+        this.lookupController ||
+        this.activeIntentTurns.size)
+    ) {
+      const reply = "我还在处理当前任务，稍后再试。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    const local = classifyLocalRequest(message);
+    if (
+      local?.kind === "gaze" &&
+      localTask?.routine !== "follow" &&
+      !this.autonomousRequestCount &&
+      (this.hasActiveTask() || this.isWaitingForOwner())
+    ) {
+      // A request to turn the head must not discard a cast, delivery or pending decision.
+      this.transcript.append("owner", message);
+      if (local.mode === "stop") this.stopGaze();
+      const reply =
+        local.mode === "stop" ? "好，我不再盯着你了。" : "我还在处理当前任务，等空下来再看你。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    if (
+      local?.kind === "gaze" ||
+      local?.kind === "recall" ||
+      deliveryRequested ||
+      automation ||
+      follow === "start" ||
+      requestsLogging(message)
+    )
+      this.stopGaze();
+    if (
+      local?.kind === "search" &&
+      this.dependencies.taskController.current() &&
+      !this.autonomousRequestCount &&
+      this.codexHealthy &&
+      !this.dependencies.mode.snapshot().paused
+    ) {
+      this.transcript.append("owner", message);
+      void this.say("我还在处理当前任务，稍后再查。").catch(() => undefined);
+      return;
+    }
+    survival?.interrupt();
+    this.cancelScout("owner_stop");
+    this.lookupController?.abort();
+    this.recallController?.abort();
+    this.pendingNavigationRecall = undefined;
+    this.messageSequence += 1;
+    if (
+      !this.codexHealthy &&
+      (!this.modelPauseAllowsLocal() || (!local && !this.mergedMessages.length))
+    ) {
+      this.transcript.append("owner", message);
+      return;
+    }
+    const question = this.questions.snapshot();
+    this.ownerQuestionReceipts.push(
+      question?.status === "pending"
+        ? {
+            questionId: question.id,
+            ownerRevision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
+            worldGeneration: this.worldGeneration,
+            receivedAt: Date.now(),
+          }
+        : null,
+    );
+    const activeTask = this.dependencies.taskController.current();
+    if (activeTask && requiresWalking(message)) this.walkOnlyLease = taskLeaseKey(activeTask.lease);
+    if (activeTask) this.dependencies.actionRunner.suspend(activeTask.lease, "owner_message");
+    else this.dependencies.executor.stopAll({ preserveTask: true });
+    // Record the owner's line as soon as it arrives. Routing can drop a message
+    // (unhealthy model, paused mode, a newer message superseding it), and
+    // merged chat lines must still appear separately in the transcript.
+    this.transcript.append("owner", message);
     this.mergedMessages.push(message);
     if (this.mergeTimer !== undefined) return;
     const expectedGeneration = this.generation;
+    const original = this.localStamp();
+    const dialogue = this.recentDialogue.reserveOwnerTurn(Date.now());
+    const epoch = this.memoryReset;
+    const survivalRevision = this.survivalRevision;
     this.mergeTimer = this.setTimer(() => {
       this.mergeTimer = undefined;
       const combined = this.mergedMessages.splice(0).join("\n");
-      if (combined) {
-        this.messageSequence += 1;
-        this.enqueueTurn(combined, expectedGeneration, this.captureIntentStamp());
+      const receipts = this.ownerQuestionReceipts.splice(0);
+      const receipt = receipts.at(-1) ?? null;
+      const questionReceipt =
+        receipt &&
+        receipts.every(
+          (item) =>
+            item?.questionId === receipt.questionId &&
+            item.ownerRevision === receipt.ownerRevision &&
+            item.worldGeneration === receipt.worldGeneration,
+        )
+          ? receipt
+          : null;
+      if (combined.split("\n").some(isAutonomyCommand)) {
+        if (!combined.includes("\n") && this.isLocalCurrent(original) && !original.degraded) {
+          this.turnWorkCount++;
+          this.localTail = this.localTail
+            .then(() => {
+              if (
+                /^!survival\b/iu.test(combined.trim()) &&
+                survivalRevision !== this.survivalRevision
+              )
+                return;
+              return this.routeAutonomyCommand(combined.trim(), source, original);
+            })
+            .catch((error: unknown) =>
+              this.logger.error("local_autonomy_request_failed", { code: errorName(error) }),
+            )
+            .finally(() => {
+              this.turnWorkCount--;
+            });
+        }
+        return;
+      }
+      if (deliveryRequested && delivery && !combined.includes("\n")) {
+        if (this.isLocalCurrent(original) && !original.degraded && epoch === this.memoryReset) {
+          dialogue.admit(combined);
+          this.interruptIntentTurns();
+          this.clarification = undefined;
+          this.turnWorkCount++;
+          this.localTail = this.localTail
+            .then(async () => {
+              if (hadPendingDecision && delivery.kind !== "cancel") {
+                if (this.isLocalCurrent(original))
+                  await this.say("还有待确认的事项，请处理后重新发令。");
+                return;
+              }
+              return this.routeDelivery(delivery, original, deliveryWorld);
+            })
+            .catch(async (error: unknown) => {
+              this.logger.error("local_delivery_failed", { code: errorName(error) });
+              if (this.isLocalCurrent(original))
+                await this.say("暂时无法核实物品，已停止交付。").catch(() => undefined);
+            })
+            .finally(() => {
+              this.turnWorkCount--;
+            });
+        }
+        return;
+      }
+      const request = classifyLocalRequest(combined);
+      if (request && (request.kind !== "recall" || this.dependencies.minecraft.teleportToOwner)) {
+        if (this.isLocalCurrent(original)) {
+          if (request.kind === "gaze") {
+            this.clarification = undefined;
+            if (epoch === this.memoryReset) dialogue.admit(combined);
+          } else if (this.clarification || dialogue.recent.length) {
+            // A same-world search or summon retires offers and confirmations.
+            // Only explicit, speech-only recall may still quote prior facts.
+            this.resetDialogue("recent");
+          }
+          this.enqueueLocal(request, original);
+        } else if (
+          request.kind === "recall" &&
+          this.isCurrent(original.generation) &&
+          this.worldInvalidated
+        )
+          void this.say("当前会话已暂停或世界已切换，请先恢复后再叫我过来。").catch(
+            () => undefined,
+          );
+        return;
+      }
+      if (combined && !original.degraded && this.codexHealthy && this.currentThreadPair()) {
+        if (original.worldGeneration !== this.worldGeneration) return;
+        // Retire the old snapshot before capturing the privacy request itself.
+        if (
+          epoch === this.memoryReset &&
+          this.isCurrent(expectedGeneration) &&
+          original.ownerRevision === (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) &&
+          requestsDialoguePrivacy(combined)
+        )
+          this.resetDialogue();
+        // The next short reply may arrive while we read memory. Retain this
+        // accepted utterance even if that reply supersedes its model work.
+        // The snapshot reserved at receipt still excludes the current batch.
+        const sameDialogue = epoch === this.memoryReset;
+        this.enqueueTurn(
+          combined,
+          expectedGeneration,
+          this.captureIntentStamp(
+            questionReceipt,
+            sameDialogue ? dialogue.recent : [],
+            () => {
+              if (
+                sameDialogue &&
+                this.isCurrent(expectedGeneration) &&
+                this.canAdmitOwnerMessage() &&
+                original.ownerRevision ===
+                  (this.dependencies.ownerIdentity?.snapshot().revision ?? 0)
+              )
+                dialogue.admit(combined);
+            },
+            sameDialogue ? dialogue.recall(combined) : [],
+          ),
+        );
       }
     }, 750);
   }
 
   private enqueueTurn(text: string, generation: number, capturedStamp: Promise<IntentStamp>): void {
     this.interruptIntentTurns();
+    const intent = { sequence: this.messageSequence, pending: true };
+    this.latestOwnerIntent = intent;
     this.intentTurnTail = this.intentTurnTail
       .catch(() => undefined)
       .then(() => this.performTurn(text, generation, capturedStamp))
       .catch((error: unknown) =>
         this.logger.error("companion_turn_failed", { code: String(error) }),
-      );
+      )
+      .finally(() => {
+        intent.pending = false;
+      });
   }
 
   private async performTurn(
@@ -772,7 +3258,8 @@ export class CompanionService {
         !this.isCurrent(generation) ||
         !this.intentThreadId ||
         !this.executionThreadId ||
-        this.dependencies.mode.snapshot().paused
+        (this.dependencies.mode.snapshot().paused &&
+          !this.canAcceptFreshWorldInvalidatedOwnerTurn())
       )
         return;
       const stamp = await capturedStamp;
@@ -783,22 +3270,382 @@ export class CompanionService {
     }
   }
 
+  private async runLocalSearch(request: LocalResourceSearch, stamp: LocalStamp): Promise<void> {
+    const { minecraft, resourceLandmarks } = this.dependencies;
+    const controller = new AbortController();
+    this.lookupController = controller;
+    const current = () =>
+      this.isLocalCurrent(stamp) &&
+      !controller.signal.aborted &&
+      !this.hasActiveTask() &&
+      !this.recoveryFlight &&
+      !this.recallController;
+    try {
+      let reply = "暂时无法核实这片区域的物资。";
+      try {
+        if (
+          current() &&
+          (await this.dependencies.compatibilityVerified?.()) &&
+          (await minecraft.isOwnerOnline(this.dependencies.ownerUsername())) &&
+          current()
+        ) {
+          const reader = minecraft.getResourceReader?.();
+          if (reader) {
+            reply = await searchLoadedResource(request, reader, controller.signal, (page) => {
+              if (current()) resourceLandmarks?.observe?.(page, stamp.worldGeneration);
+            });
+          }
+        }
+      } catch (error) {
+        if (!current()) return;
+        this.logger.error("local_resource_search_failed", { code: errorName(error) });
+      }
+      if (current()) await this.say(reply);
+    } finally {
+      if (this.lookupController === controller) this.lookupController = undefined;
+    }
+  }
+
+  private pendingPlanting: { lease: TaskLease; text: string } | undefined;
+  private lastPracticalFailure:
+    { stamp: LocalStamp; contextEpoch: number; reply: string; expires: number } | undefined;
+  private rememberPracticalFailure(reply: string) {
+    this.lastPracticalFailure = {
+      stamp: this.localStamp(),
+      contextEpoch: this.memoryReset,
+      reply,
+      expires: Date.now() + 10 * 60_000,
+    };
+  }
+
+  private async routePracticalRequest(text: string, stamp: IntentStamp): Promise<boolean> {
+    const d = this.dependencies;
+    const pending = this.pendingPlanting;
+    if (
+      pending &&
+      stamp.taskLeaseAtDispatch &&
+      sameTaskLease(pending.lease, stamp.taskLeaseAtDispatch) &&
+      stamp.farmingPermissionEpochAtDispatch !== undefined &&
+      this.farmingPermissionCoordinator.isPendingEpoch(stamp.farmingPermissionEpochAtDispatch) &&
+      stamp.recent.at(-1)?.role === "companion" &&
+      stamp.recent.at(-1)?.text === farmingPermissionQuestion
+    ) {
+      const yes = /^(?:可以呀?|好(?:的|呀)?|同意|允许|行|可以种|允许种小麦)[。!！]?$/u.test(
+        text.trim(),
+      );
+      if (yes || /^(?:不行|不可以|不同意|不允许|别种了|不要种)[。!！]?$/u.test(text.trim())) {
+        await this.applyFarmingPermissionDecision(
+          yes
+            ? { kind: "grant_farming_permission", scope: "pending_request", reply: null }
+            : { kind: "deny_farming_permission", reply: null },
+          stamp,
+        );
+        return true;
+      }
+    }
+    const direct = requestsLogging(text)
+      ? "logging"
+      : ownerFollowCommand(text) === "start"
+        ? "follow"
+        : undefined;
+    // An explicit new physical command can replace a still-running task, but
+    // never answers a pending question or resumes a suspended parent.
+    const available = () =>
+      this.isIdleDialogue(stamp) ||
+      (!!direct &&
+        !stamp.questionReceipt &&
+        !this.suspendedTaskGoals.length &&
+        !this.hasPendingOwnerDecision() &&
+        !this.isWaitingForOwner() &&
+        (stamp.taskLeaseAtDispatch
+          ? !!this.dependencies.taskController.isLeaseLive(stamp.taskLeaseAtDispatch)
+          : !this.hasActiveTask()));
+    if (!available() || this.worldInvalidated || this.dependencies.mode.snapshot().paused)
+      return false;
+    const failure = this.lastPracticalFailure;
+    if (
+      failure &&
+      failure.expires > Date.now() &&
+      failure.contextEpoch === stamp.contextEpoch &&
+      failure.stamp.worldGeneration === stamp.worldGeneration &&
+      failure.stamp.generation === stamp.generation &&
+      failure.stamp.ownerRevision === stamp.ownerRevision &&
+      failure.stamp.sequence + 1 === stamp.messageSequence &&
+      /^(?:为什么没(?:有)?完成|怎么没(?:有)?完成|怎么回事|为什么失败了?|种菜也不行吗|为什么)(?:呀|呢|啊)?[?？。]?$/u.test(
+        text.trim(),
+      )
+    ) {
+      await this.sendOwnerReply(failure.reply, stamp);
+      return true;
+    }
+    const routine =
+      direct ?? (requestsFishing(text) ? "fish" : requestsPlanting(text) ? "plant" : undefined);
+    if (!routine || !d.compatibilityVerified || !d.safetyPresetAllows) return false;
+    if (
+      !(await d.compatibilityVerified()) ||
+      !(await d.safetyPresetAllows()) ||
+      !(await d.minecraft.isOwnerOnline(d.ownerUsername()))
+    ) {
+      if (this.isIntentCurrent(stamp))
+        await this.sendOwnerReply("请核对主人在线状态、存档兼容性和标准权限后再试。", stamp);
+      return true;
+    }
+    if (!this.isIntentCurrent(stamp) || !available()) return true;
+    this.questions.invalidate("task_decision");
+    await this.applyTaskDecision(
+      {
+        kind: "start_task",
+        naturalReply: routine === "logging" ? "我先去确认树干和周围的方块。" : null,
+        memoryCandidates: [],
+        task: {
+          goal:
+            routine === "logging"
+              ? "步行寻找指定的树，砍一棵并核实背包里的原木"
+              : routine === "follow"
+                ? "跟随主人，遇阻时传送到主人身边，靠近后等待主人继续移动"
+                : routine === "fish"
+                  ? "在附近钓一次鱼并核实鱼获"
+                  : "在附近种下一株小麦并核实幼苗",
+          allowedActions:
+            routine === "logging"
+              ? loggingActions
+              : routine === "follow"
+                ? followActions
+                : routine === "fish"
+                  ? fishingActions
+                  : plantingActions,
+          requestedLimits: { ...d.requestedTaskLimits },
+        },
+      },
+      text,
+      { ...stamp, routine },
+    );
+    return true;
+  }
+
   private async routeOwnerMessage(text: string, stamp: IntentStamp): Promise<void> {
+    this.mood.record("owner_message");
+    if ((await this.routePracticalRequest(text, stamp)) || !this.isIntentCurrent(stamp)) return;
     const decision = await this.resolveOwnerIntent(text, stamp);
-    if (!decision || !this.isIntentCurrent(stamp)) return;
-    switch (decision.kind) {
-      case "chat":
-        await this.persistIntentMemories(decision.memoryCandidates, text, stamp);
-        if (this.isIntentCurrent(stamp))
-          await this.sendOutcomeReply(decision.reply, stamp.generation, false);
+    if (!this.isIntentCurrent(stamp)) return;
+    const current = this.dependencies.taskController.current();
+    const withdrawn = (current || this.suspendedTaskGoals.length > 0) && goalWithdrawal(text);
+    if (withdrawn && decision?.kind !== "stop_task") {
+      const newTask =
+        decision?.kind === "start_task" ||
+        decision?.kind === "replace_task" ||
+        decision?.kind === "priority_task";
+      if (
+        withdrawn === "stop" ||
+        !newTask ||
+        (current?.disclosure.resourceGoal &&
+          current.disclosure.resourceGoal.itemName === decision.task.resourceGoal?.itemName)
+      ) {
+        await this.applyTaskDecision(
+          {
+            kind: "stop_task",
+            reply: withdrawn === "stop" ? "已停止原任务。" : "原目标已停止，请说明新的目标。",
+          },
+          text,
+          stamp,
+        );
         return;
+      }
+    }
+    if (!decision) return;
+    // Keep permission on the direct dispatch only. Replans and later messages get no grant.
+    const direct = requestsPublicCoordinates(text)
+      ? { ...stamp, coordinatesRequested: true }
+      : stamp;
+    switch (decision.kind) {
+      case "answer_question": {
+        const receipt = stamp.questionReceipt;
+        const task = this.dependencies.taskController.current();
+        if (!receipt || !task) return;
+        if (
+          !(await this.waitForSafeHandoff(
+            () =>
+              this.isIntentCurrent(stamp) &&
+              this.dependencies.taskController.current()?.id === task.id,
+          ))
+        )
+          return;
+        if (
+          !this.isIntentCurrent(stamp) ||
+          this.dependencies.taskController.current()?.id !== task.id ||
+          !this.questions.answer({ ...receipt, kind: "answer" }).resume
+        )
+          return;
+        this.interruptExecutionTurn();
+        const deferred = this.deferredQuestionReplan;
+        this.deferredQuestionReplan = undefined;
+        this.queueValidatedTask(
+          {
+            kind: "continue_task",
+            naturalReply: decision.reply,
+            task: {
+              goal: task.disclosure.goal,
+              ...(task.disclosure.resourceGoal === undefined
+                ? {}
+                : { resourceGoal: { ...task.disclosure.resourceGoal } }),
+              ...(task.disclosure.goalMode === undefined
+                ? {}
+                : { goalMode: task.disclosure.goalMode }),
+              allowedActions: task.disclosure.expectedActions.filter(
+                (value): value is ToolActionKind =>
+                  (TOOL_ACTION_KINDS as readonly string[]).includes(value),
+              ),
+              requestedLimits: {},
+            },
+            memoryCandidates: [],
+          },
+          deferred?.taskId === task.id ? `${text}\n${deferred.context}` : text,
+          direct,
+          deferred?.taskId === task.id ? deferred.executionFeedback : undefined,
+        );
+        this.scheduleFarmObservationTick();
+        return;
+      }
+      case "chat": {
+        const session =
+          stamp.taskLeaseAtDispatch && !this.hasPendingOwnerDecision()
+            ? this.dependencies.mode.captureSessionAuthorityEpoch()
+            : undefined;
+        if (await this.saveOwnerPreference(text, stamp)) {
+          if (session) await this.resumeAfterPreference(stamp, session);
+          return;
+        }
+        await this.persistIntentMemories(decision.memoryCandidates, text, stamp);
+        if (this.isIntentCurrent(stamp)) await this.sendChatReply(text, decision.reply, direct);
+        if (this.isIntentCurrent(stamp) && this.questions.snapshot()?.status !== "pending")
+          this.queueCurrentTaskReplan(stamp);
+        return;
+      }
       case "clarify":
         if (this.isIntentCurrent(stamp)) {
-          await this.sendOutcomeReply(decision.question, stamp.generation, false);
+          await this.sendOwnerReply(decision.question, direct);
+          if (this.isIntentCurrent(stamp) && this.isIdleDialogue(stamp)) {
+            this.clarification = {
+              nextMessage: stamp.messageSequence + 1,
+              generation: stamp.generation,
+              ownerRevision: stamp.ownerRevision,
+              worldGeneration: stamp.worldGeneration,
+              intentThreadId: stamp.threadPair.intentThreadId,
+            };
+          }
         }
         return;
-      default:
-        await this.applyTaskDecision(decision, text, stamp);
+      case "grant_farming_permission":
+      case "deny_farming_permission":
+      case "revoke_farming_permission":
+        this.questions.invalidate("permission_decision");
+        await this.applyFarmingPermissionDecision(decision, stamp);
+        return;
+      default: {
+        const control =
+          decision.kind === "stop_task" &&
+          !decision.reply?.trim() &&
+          this.followsClarification(stamp)
+            ? { ...decision, reply: "好，先放下这件事。" }
+            : decision;
+        this.questions.invalidate("task_decision");
+        await this.applyTaskDecision(control, text, direct);
+      }
+    }
+  }
+
+  private isIdleDialogue(stamp: IntentStamp): boolean {
+    return (
+      !stamp.taskLeaseAtDispatch &&
+      !stamp.questionReceipt &&
+      !this.hasActiveTask() &&
+      !this.suspendedTaskGoals.length &&
+      this.unfinishedTaskSummary === null &&
+      !this.hasPendingOwnerDecision()
+    );
+  }
+
+  private followsClarification(stamp: IntentStamp): boolean {
+    const prior = this.clarification;
+    return (
+      !!prior &&
+      prior.nextMessage === stamp.messageSequence &&
+      prior.generation === stamp.generation &&
+      prior.ownerRevision === stamp.ownerRevision &&
+      prior.worldGeneration === stamp.worldGeneration &&
+      prior.intentThreadId === stamp.threadPair.intentThreadId &&
+      this.isIdleDialogue(stamp)
+    );
+  }
+
+  private async applyFarmingPermissionDecision(
+    decision: FarmingPermissionDecision,
+    stamp: IntentStamp,
+  ): Promise<void> {
+    if (!this.isIntentCurrent(stamp)) return;
+    const permissionEpoch = stamp.farmingPermissionEpochAtDispatch;
+    const answersActiveTicket =
+      permissionEpoch !== undefined &&
+      this.farmingPermissionCoordinator.isPendingEpoch(permissionEpoch);
+    switch (decision.kind) {
+      case "grant_farming_permission": {
+        const answersPendingRequest = decision.scope === "pending_request";
+        if (answersPendingRequest && !answersActiveTicket) return;
+        const claimsActiveTicket = decision.scope === "global" && answersActiveTicket;
+        if (claimsActiveTicket && !this.farmingPermissionCoordinator.claim(permissionEpoch!)) {
+          return;
+        }
+        try {
+          await this.dependencies.farmingPreference.setAllowed(
+            () =>
+              this.isIntentCurrent(stamp) &&
+              (!answersPendingRequest ||
+                this.farmingPermissionCoordinator.isPendingEpoch(permissionEpoch!)),
+          );
+        } catch (error) {
+          if (claimsActiveTicket) {
+            this.farmingPermissionCoordinator.fail(permissionEpoch!, "permission grant failed");
+          }
+          throw error;
+        }
+        const resolvedActiveTicket =
+          answersActiveTicket &&
+          this.farmingPermissionCoordinator.resolve("allowed", permissionEpoch);
+        if ((answersPendingRequest || claimsActiveTicket) && !resolvedActiveTicket) {
+          return;
+        }
+        if (!this.isIntentCurrent(stamp)) return;
+        if (decision.reply) await this.sendOutcomeReply(decision.reply, stamp.generation, false);
+        if (this.isIntentCurrent(stamp)) {
+          this.queueFarmingPermissionReplan(stamp, "小麦种植权限已明确允许，请重新观察后规划。");
+        }
+        return;
+      }
+      case "deny_farming_permission":
+        if (!answersActiveTicket) return;
+        if (!this.farmingPermissionCoordinator.resolve("denied", permissionEpoch)) return;
+        if (decision.reply) await this.sendOutcomeReply(decision.reply, stamp.generation, false);
+        if (this.isIntentCurrent(stamp)) {
+          this.queueFarmingPermissionReplan(stamp, farmingFallbackConstraint);
+        }
+        return;
+      case "revoke_farming_permission": {
+        await this.dependencies.farmingPreference.setDenied();
+        if (!this.isIntentCurrent(stamp)) return;
+        this.farmingPermissionCoordinator.cancel("permission revoked");
+        const task = this.dependencies.taskController.current();
+        if (task) {
+          this.dependencies.actionQueue.cancelKinds(
+            task.lease,
+            farmingMutationKinds,
+            "farming permission revoked",
+          );
+        }
+        if (decision.reply) await this.sendOutcomeReply(decision.reply, stamp.generation, false);
+        if (this.isIntentCurrent(stamp)) {
+          this.queueFarmingPermissionReplan(stamp, farmingFallbackConstraint);
+        }
+      }
     }
   }
 
@@ -807,9 +3654,39 @@ export class CompanionService {
     stamp: IntentStamp,
   ): Promise<OwnerIntentDecision | undefined> {
     let prompt: string;
+    let localFollowUp: LocalFollowUp | undefined;
+    let acknowledgement: ReturnType<typeof acknowledgementContext>;
+    let speechOnly: boolean;
+    let verifiedSelection: string | undefined;
+    let availableMeal: string | undefined;
+    let dialogue: DialogueContext;
     try {
       const activeTask = this.dependencies.taskController.current();
-      prompt = buildOwnerIntentTurn({
+      const recoveredTaskGoal =
+        activeTask === null && this.unfinishedTaskSummary !== null
+          ? this.dependencies.mode.snapshot().taskId
+          : null;
+      const followsClarification = this.followsClarification(stamp);
+      dialogue = await this.dialogueContext("owner", true, stamp);
+      // The short window is authoritative for adjacent clarifications. Older
+      // quotations are only available for a fresh, idle question about the past.
+      if (
+        stamp.recalled?.length &&
+        stamp.contextEpoch === this.memoryReset &&
+        this.isIdleDialogue(stamp) &&
+        !followsClarification &&
+        !recoveredTaskGoal &&
+        !this.farmingPermissionCoordinator.isPending() &&
+        this.questions.snapshot()?.status !== "pending"
+      ) {
+        const recalled = stamp.recalled.filter(
+          (q) => !dialogue.recent?.some((r) => r.role === "owner" && r.text === q.text),
+        );
+        if (recalled.length) dialogue = { ...dialogue, recalled };
+      }
+      const input: OwnerIntentContext = {
+        followsClarification,
+        dialogue,
         ownerMessage: text,
         mode: this.dependencies.mode.getMode(),
         profile: this.dependencies.mode.getProfile(),
@@ -818,33 +3695,125 @@ export class CompanionService {
         activeTask: activeTask
           ? {
               goal: activeTask.disclosure.goal,
+              ...(activeTask.disclosure.resourceGoal === undefined
+                ? {}
+                : { resourceGoal: { ...activeTask.disclosure.resourceGoal } }),
+              ...(activeTask.disclosure.goalMode === undefined
+                ? {}
+                : { goalMode: activeTask.disclosure.goalMode }),
               allowedActions: activeTask.disclosure.expectedActions,
               limits: activeTask.disclosure.limits,
             }
-          : null,
-      });
+          : recoveredTaskGoal
+            ? {
+                goal: recoveredTaskGoal,
+                allowedActions: [],
+                limits: recoveredIntentOnlyTaskLimits,
+              }
+            : null,
+        farmingPermission: {
+          status: this.dependencies.farmingPreference.snapshot().status,
+          pending: this.farmingPermissionCoordinator.isPending(),
+        },
+        mood: this.mood.snapshot(),
+        ownerQuestion:
+          this.questions.snapshot()?.status === "pending"
+            ? {
+                purpose: this.questions.snapshot()!.purpose,
+                question: this.questions.snapshot()!.question,
+              }
+            : null,
+      };
+      acknowledgement = acknowledgementContext(input);
+      speechOnly = !!conversationOnly(input);
+      if (this.isIdleDialogue(stamp) && !speechOnly) {
+        verifiedSelection = mealFollowUp(
+          text,
+          input.world,
+          input.dialogue?.recent ?? [],
+          !!acknowledgement,
+        );
+        if (/饿|想吃|点吃的|找吃的/u.test(text))
+          availableMeal = heldItemReply("食物", input.world, input.dialogue?.recent ?? []);
+      }
+      prompt = buildOwnerIntentTurn(input);
+      if (this.selectedModel === LOCAL_MODEL) localFollowUp = buildLocalFollowUp(input, prompt);
     } catch (error) {
       if (this.isIntentCurrent(stamp)) {
-        await this.failTaskOnly(stamp.generation, error, taskFailureMessage);
+        await this.failTaskOnly(stamp.generation, error);
       }
       return undefined;
     }
+    let nextPrompt = prompt;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = await this.sendAttempt(
         "intent",
-        attempt === 0 ? prompt : ownerIntentRepairPrompt,
+        nextPrompt,
         stamp.generation,
         true,
         undefined,
         false,
         undefined,
         () => this.isIntentCurrent(stamp),
+        stamp.threadPair,
+        undefined,
+        false,
+        attempt === 0 ? localFollowUp : undefined,
       );
       if (!result || !this.isIntentCurrent(stamp)) return undefined;
+      const parsed = this.parseJson(result.text);
       try {
-        return parseOwnerIntentDecision(this.parseJson(result.text));
+        const decision = parseOwnerIntentDecision(parsed);
+        if (verifiedSelection)
+          return { kind: "chat", reply: verifiedSelection, memoryCandidates: [] };
+        if (availableMeal && decision.kind === "chat" && claimsItemHandoff(decision.reply))
+          return { kind: "chat", reply: availableMeal, memoryCandidates: [] };
+        if (
+          speechOnly &&
+          decision.kind !== "clarify" &&
+          !(decision.kind === "chat" && decision.memoryCandidates.length === 0)
+        ) {
+          return { kind: "chat", reply: "好，我们就聊天，我不动手。", memoryCandidates: [] };
+        }
+        const ungroundedGrant =
+          decision.kind === "grant_farming_permission" &&
+          decision.scope === "global" &&
+          !hasGlobalFarmingEvidence(text);
+        // A speech turn must not expand a social response into a physical action.
+        const limitedReply =
+          (acknowledgement === "conversation" || acknowledgement === "openChoice") &&
+          decision.kind === "start_task" &&
+          decision.task.allowedActions.every(
+            (action) =>
+              action === "say" || (acknowledgement === "openChoice" && action === "get_inventory"),
+          ) &&
+          !decision.task.resourceGoal &&
+          !decision.memoryCandidates.length;
+        const ungroundedReply =
+          (acknowledgement === "unbound" ||
+            acknowledgement === "conversation" ||
+            acknowledgement === "openChoice") &&
+          !limitedReply &&
+          decision.kind !== "clarify" &&
+          !(decision.kind === "chat" && !decision.memoryCandidates.length);
+        const newTaskFromPendingReply =
+          acknowledgement === "current" &&
+          (decision.kind === "start_task" ||
+            decision.kind === "replace_task" ||
+            decision.kind === "priority_task");
+        if (ungroundedGrant || ungroundedReply || newTaskFromPendingReply) {
+          return { kind: "clarify", question: "你指的是哪件事？" };
+        }
+        if (decision.kind === "chat")
+          return { ...decision, reply: withoutExpiredAddress(text, decision.reply, dialogue) };
+        if (decision.kind === "clarify")
+          return {
+            ...decision,
+            question: withoutExpiredAddress(text, decision.question, dialogue),
+          };
+        return decision;
       } catch {
-        // One context-free schema-repair turn is allowed before natural clarification.
+        nextPrompt = repairIntentShape(parsed);
       }
     }
     if (!this.isIntentCurrent(stamp)) return undefined;
@@ -853,7 +3822,7 @@ export class CompanionService {
     } catch {
       // Diagnostic observers cannot suppress the fixed clarification.
     }
-    if (this.isIntentCurrent(stamp)) await this.say(intentClarificationMessage);
+    if (this.isIntentCurrent(stamp)) await this.sendOwnerReply(intentClarificationMessage, stamp);
     return undefined;
   }
 
@@ -863,7 +3832,7 @@ export class CompanionService {
     stamp: IntentStamp,
   ): Promise<void> {
     const candidates = memoryCandidates
-      .filter((candidate) => candidate.importance >= 3)
+      .filter(shouldSaveAutomaticMemory)
       .map((candidate) => ({ ...candidate }));
     if (candidates.length === 0) return;
     await this.dependencies.memories.addBatch(candidates, () => this.isIntentCurrent(stamp), {
@@ -871,8 +3840,9 @@ export class CompanionService {
     });
   }
 
-  private isIntentCurrent(stamp: IntentStamp): boolean {
+  private isIntentCurrent(stamp: IntentStamp, contextEpoch = stamp.contextEpoch): boolean {
     if (
+      contextEpoch !== this.memoryReset ||
       !this.isCurrent(stamp.generation) ||
       stamp.messageSequence !== this.messageSequence ||
       stamp.worldGeneration !== this.worldGeneration
@@ -886,25 +3856,57 @@ export class CompanionService {
     }
   }
 
-  private async captureIntentStamp(): Promise<IntentStamp> {
+  private async captureIntentStamp(
+    questionReceipt: Omit<TrustedQuestionAnswer, "kind"> | null = null,
+    recent: readonly RecentDialogueLine[] = this.recentDialogue.snapshot(Date.now()),
+    admit?: () => void,
+    recalled: readonly RecentDialogueLine[] = [],
+  ): Promise<IntentStamp> {
+    const contextEpoch = this.memoryReset;
+    const messageSequence = this.messageSequence;
+    const ownerRevision = this.dependencies.ownerIdentity?.snapshot().revision ?? 0;
+    const worldGeneration = this.worldGeneration;
     const taskLease = this.dependencies.taskController.current()?.lease ?? null;
+    const taskLeaseAtDispatch =
+      taskLease === null
+        ? null
+        : Object.freeze({ id: taskLease.id, startedAt: taskLease.startedAt });
+    const farmingPermissionEpochAtDispatch = this.farmingPermissionCoordinator.pendingEpoch();
+    await this.modelSwitchTail;
+    // Until a pending model switch settles only the latest batch is eligible.
+    if (messageSequence === this.messageSequence && contextEpoch === this.memoryReset) admit?.();
+    await this.refreshMemoryThreads();
+    const memoryRevision =
+      this.dependencies.memories instanceof ScopedMemoryStore
+        ? (await this.dependencies.memories.export()).revision
+        : undefined;
+    const threadPair = this.currentThreadPair();
+    if (!threadPair) throw new Error("Companion model authority is unavailable");
     return Object.freeze({
+      recent,
+      ...(recalled.length ? { recalled } : {}),
+      contextEpoch,
+      questionReceipt,
+      ...(memoryRevision === undefined ? {} : { memoryRevision }),
       generation: this.generation,
-      messageSequence: this.messageSequence,
-      ownerRevision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
-      worldGeneration: this.worldGeneration,
-      taskLeaseAtDispatch:
-        taskLease === null
-          ? null
-          : Object.freeze({ id: taskLease.id, startedAt: taskLease.startedAt }),
+      messageSequence,
+      ownerRevision,
+      worldGeneration,
+      taskLeaseAtDispatch,
+      farmingPermissionEpochAtDispatch,
+      threadPair,
     });
   }
 
   private isTaskDecisionCurrent(
-    decision: Exclude<OwnerIntentDecision, { kind: "chat" | "clarify" }>,
+    decision: TaskControlDecision,
     stamp: IntentStamp,
+    completedHandoff?: CompletedTaskHandoff,
   ): boolean {
     if (!this.isIntentCurrent(stamp)) return false;
+    if (completedHandoff !== undefined) {
+      return decision.kind === "replace_task" && completedHandoff.isCurrent();
+    }
     if (decision.kind === "start_task") return true;
     const currentLease = this.dependencies.taskController.current()?.lease ?? null;
     if (stamp.taskLeaseAtDispatch === null || currentLease === null) {
@@ -914,13 +3916,39 @@ export class CompanionService {
   }
 
   private async applyTaskDecision(
-    decision: Exclude<OwnerIntentDecision, { kind: "chat" | "clarify" }>,
+    decision: TaskControlDecision,
     text: string,
     stamp: IntentStamp,
   ): Promise<void> {
-    if (!this.isTaskDecisionCurrent(decision, stamp)) return;
+    const completedHandoff =
+      decision.kind === "replace_task" &&
+      stamp.taskLeaseAtDispatch !== null &&
+      stamp.questionReceipt === null &&
+      this.suspendedTaskGoals.length === 0 &&
+      !this.isWaitingForOwner()
+        ? this.dependencies.taskController.captureCompletedTaskHandoff(stamp.taskLeaseAtDispatch)
+        : undefined;
+    if (!this.isTaskDecisionCurrent(decision, stamp, completedHandoff)) return;
+    if (this.worldInvalidated) {
+      if (decision.kind !== "start_task" || !this.canAcceptFreshWorldInvalidatedOwnerTurn()) {
+        return;
+      }
+      this.worldInvalidated = false;
+      this.dependencies.mode.resume();
+      try {
+        await this.persist();
+      } catch {
+        await this.restoreWorldFenceAfterRejectedActivation();
+        return;
+      }
+      if (!this.isTaskDecisionCurrent(decision, stamp, completedHandoff)) {
+        await this.restoreWorldFenceAfterRejectedActivation();
+        return;
+      }
+    }
     if (decision.kind === "stop_task") {
       this.revokeCurrentTask("owner_stop");
+      this.clearSuspendedTaskGoals("owner stop");
       this.unfinishedTaskSummary = null;
       if (this.isIntentCurrent(stamp)) await this.persist();
       if (decision.reply && this.isIntentCurrent(stamp)) {
@@ -929,11 +3957,25 @@ export class CompanionService {
       return;
     }
 
+    let decisionForExecution: ValidatedTaskDecision = decision;
+    const priority = decision.kind === "priority_task";
+    if (priority && !this.dependencies.taskController.current()) {
+      this.clearSuspendedTaskGoals("priority task without parent");
+      return;
+    }
+    const suspendParent = priority && !goalWithdrawal(text);
+    const replaces =
+      decision.kind === "start_task" ||
+      decision.kind === "replace_task" ||
+      (priority && !suspendParent);
+
     if (
-      (decision.kind === "start_task" || decision.kind === "replace_task") &&
+      completedHandoff === undefined &&
+      replaces &&
       (this.dependencies.taskController.current() !== null || this.autonomousRequestCount > 0)
     ) {
       this.revokeCurrentTask("owner_stop");
+      this.clearSuspendedTaskGoals("task replaced");
       this.unfinishedTaskSummary = null;
       if (this.isIntentCurrent(stamp)) await this.persist();
       if (!this.isIntentCurrent(stamp)) return;
@@ -941,44 +3983,831 @@ export class CompanionService {
     if (decision.kind === "continue_task") {
       const currentTask = this.dependencies.taskController.current();
       if (!currentTask) {
-        await this.sendOutcomeReply(
-          "当前没有可继续的任务，请说明要开始的新任务。",
-          stamp.generation,
-          false,
-        );
-        return;
+        const recoveredIntentOnlyGoal =
+          this.unfinishedTaskSummary === null ? null : this.dependencies.mode.snapshot().taskId;
+        if (recoveredIntentOnlyGoal === null) {
+          await this.sendOutcomeReply(
+            "当前没有可继续的任务，请说明要开始的新任务。",
+            stamp.generation,
+            false,
+          );
+          return;
+        }
+        if (!isSameRecoveredGoal(recoveredIntentOnlyGoal, decision.task.goal)) {
+          await this.sendOutcomeReply(
+            "继续请求与恢复任务不一致，请明确替换任务。",
+            stamp.generation,
+            false,
+          );
+          return;
+        }
+        decisionForExecution = { ...decision, kind: "start_task" };
+      } else {
+        const proposed = decision.task.resourceGoal;
+        const previous = currentTask.disclosure.resourceGoal;
+        const quantity = previous ? countInstruction(text) : null;
+        const unexpectedChange =
+          previous && proposed && previous.count !== proposed.count && !quantity;
+        if (!canReuseTaskAuthority(decision, currentTask) || unexpectedChange) {
+          await this.sendOutcomeReply(
+            "继续请求超出当前任务权限，请明确替换任务。",
+            stamp.generation,
+            false,
+          );
+          return;
+        }
+        this.interruptExecutionTurn();
+        const requested = restrictions(text, decision.task.constraints);
+        if (requested.noHarvest || requested.walkOnly) {
+          this.dependencies.confirmations.clearGameActions();
+          this.dependencies.actionQueue.cancelTask(currentTask.lease, "owner narrowed task");
+          this.dependencies.taskController.restrict(
+            currentTask.lease,
+            stamp.messageSequence,
+            requested,
+          );
+          if (requested.walkOnly) this.walkOnlyLease = taskLeaseKey(currentTask.lease);
+        }
+        if (previous && quantity) {
+          this.dependencies.confirmations.clearGameActions();
+          const progress = await this.verifyCompletedResourceGoal(currentTask, stamp);
+          if (!this.isTaskDecisionCurrent(decision, stamp)) return;
+          const edit =
+            proposed && revisedCount(text, proposed.count, progress?.verification.verifiedCount);
+          if (!edit) {
+            this.revokeCurrentTask("owner_stop");
+            this.clearSuspendedTaskGoals("ambiguous resource correction");
+            this.unfinishedTaskSummary = null;
+            await this.persist();
+            if (this.isIntentCurrent(stamp))
+              await this.sendOutcomeReply(
+                "我先停下了。请核对背包，再说明总共要多少。",
+                stamp.generation,
+                false,
+              );
+            return;
+          }
+          const revisingCraft = previous.origin === "self_craft" && edit.total !== previous.count;
+          // Verification drained the queue. Hand off the exact live scope in the
+          // same synchronous section as the quantity edit, before any persistence.
+          const scope = revisingCraft ? this.liveCraftScope(currentTask) : undefined;
+          const revised = this.dependencies.taskController.restrict(
+            currentTask.lease,
+            stamp.messageSequence,
+            requested,
+            edit.total,
+          );
+          if (revisingCraft && (!scope || !this.bindResourceGoalEvidence(revised, scope))) {
+            if (!this.isTaskDecisionCurrent(decision, stamp)) return;
+            this.revokeCurrentTask("owner_stop");
+            this.clearSuspendedTaskGoals("unverified craft revision");
+            this.unfinishedTaskSummary = null;
+            await this.persist();
+            if (this.isIntentCurrent(stamp))
+              await this.sendOutcomeReply(
+                "我无法核实改数量前的制作记录，先停下了，避免重复制作。",
+                stamp.generation,
+                false,
+              );
+            return;
+          }
+          if (this.taskExperience) this.taskExperience.goal = { ...previous, count: edit.total };
+          // A disconnect can interrupt the replan before its first outcome replaces the old goal.
+          const goal = revised.disclosure.goal;
+          const summary = JSON.stringify({ goal });
+          if (this.unfinishedTaskSummary !== null && this.unfinishedTaskSummary !== summary) {
+            this.unfinishedTaskSummary = summary;
+            const mode = this.dependencies.mode.snapshot();
+            if (!mode.paused && mode.taskId !== null && mode.taskId !== goal)
+              this.dependencies.mode.startTask(goal);
+            await this.persist();
+            if (!this.isTaskDecisionCurrent(decision, stamp)) return;
+          }
+          text +=
+            "\n已核对当前进度，修订后总数 " +
+            edit.total +
+            "，还需 " +
+            edit.additionalCount +
+            "。只补缺口，保留原限制与维护责任。";
+        }
       }
-      if (!canReuseTaskAuthority(decision, currentTask)) {
-        await this.sendOutcomeReply(
-          "继续请求超出当前任务权限，请明确替换任务。",
-          stamp.generation,
-          false,
+    }
+    if (suspendParent) {
+      const currentTask = this.dependencies.taskController.current();
+      if (currentTask) {
+        this.interruptExecutionTurn();
+        this.dependencies.confirmations.clearGameActions();
+        const prior = this.dependencies.taskController.restrict(
+          currentTask.lease,
+          currentTask.constraints?.sourceTurn ?? stamp.messageSequence,
+          {
+            walkOnly: this.walkOnlyLease === taskLeaseKey(currentTask.lease),
+            noHarvest: false,
+          },
         );
-        return;
+        const constraints = remainingConstraints(
+          prior.constraints!,
+          this.dependencies.taskController.budgetSnapshot(),
+          Date.now(),
+        );
+        if (constraints) {
+          const modeCurrent = this.dependencies.mode.captureSessionAuthorityEpoch();
+          this.suspendedTaskGoals.push({
+            priorityTurn: stamp.messageSequence,
+            sessionCurrent: (child) =>
+              child.generation === stamp.generation &&
+              child.worldGeneration === stamp.worldGeneration &&
+              child.ownerRevision === stamp.ownerRevision &&
+              modeCurrent(),
+            constraints,
+            taskLease: Object.freeze({ ...currentTask.lease }),
+            disclosure: cloneTaskDisclosure(currentTask.disclosure),
+          });
+          this.preservedTerminal = {
+            leaseKey: taskLeaseKey(currentTask.lease),
+            reason: "owner_stop",
+          };
+        }
+        this.dependencies.taskController.stop("owner_stop");
+        this.dependencies.budget.end();
+        this.dependencies.mode.completeTask();
       }
-      this.interruptExecutionTurn();
     }
 
+    if (completedHandoff && !this.isTaskDecisionCurrent(decision, stamp, completedHandoff)) return;
+    // A second revocation may arrive while the new task is preparing its first snapshot.
+    const preparation = priority
+      ? { isCurrent: this.dependencies.taskController.captureAuthorityEpoch() }
+      : completedHandoff;
+    this.queueValidatedTask(decisionForExecution, text, stamp, undefined, preparation);
+  }
+
+  private canAcceptFreshWorldInvalidatedOwnerTurn(): boolean {
+    return (
+      this.worldInvalidated &&
+      !this.ownerPaused &&
+      this.unfinishedTaskSummary === null &&
+      this.dependencies.taskController.current() === null
+    );
+  }
+
+  private async restoreWorldFenceAfterRejectedActivation(): Promise<void> {
+    this.worldInvalidated = true;
+    this.dependencies.mode.pause();
+    try {
+      await this.persist();
+    } catch (error) {
+      await this.logger.error("world_fence_restore_failed", { code: errorName(error) });
+    }
+  }
+
+  private async resumeAfterPreference(stamp: IntentStamp, session: () => boolean): Promise<void> {
+    const lease = stamp.taskLeaseAtDispatch;
+    if (!lease) return;
+    // A preference acknowledgement is local. Replan only from a fresh stamp,
+    // never from model output belonging to the retired context.
+    const contextEpoch = this.memoryReset;
+    const current = () =>
+      this.isIntentCurrent(stamp, contextEpoch) &&
+      session() &&
+      this.codexHealthy &&
+      !this.dependencies.mode.snapshot().paused &&
+      this.dependencies.taskController.isLeaseLive(lease) &&
+      !this.hasPendingOwnerDecision();
+    if (!current()) return;
+    this.interruptExecutionTurn();
+    if (!(await this.waitForSafeHandoff(current))) return;
+    await this.dependencies.actionRunner.waitForIdle();
+    if (!current()) return;
+
+    // A preference write retires the previous model context. Only the original
+    // task may continue, after physical cleanup and a fresh observation.
+    const fresh = await this.captureIntentStamp();
+    if (
+      !current() ||
+      !fresh.taskLeaseAtDispatch ||
+      !sameTaskLease(lease, fresh.taskLeaseAtDispatch)
+    )
+      return;
+    this.dependencies.actionQueue.cancelPendingPhysicalActions(lease, "preference replan");
+    this.queueCurrentTaskReplan(fresh, { isCurrent: current });
+  }
+
+  private queueCurrentTaskReplan(stamp: IntentStamp, preparation?: CompletedTaskHandoff): void {
+    const task = this.dependencies.taskController.current();
+    if (
+      !task ||
+      stamp.taskLeaseAtDispatch === null ||
+      !sameTaskLease(task.lease, stamp.taskLeaseAtDispatch)
+    ) {
+      return;
+    }
+    this.interruptExecutionTurn();
+    const allowedActions = task.disclosure.expectedActions.filter(
+      (action): action is ToolActionKind =>
+        (TOOL_ACTION_KINDS as readonly string[]).includes(action),
+    );
+    this.queueValidatedTask(
+      {
+        kind: "continue_task",
+        naturalReply: null,
+        task: {
+          goal: task.disclosure.goal,
+          ...(task.disclosure.resourceGoal === undefined
+            ? {}
+            : { resourceGoal: { ...task.disclosure.resourceGoal } }),
+          ...(task.disclosure.goalMode === undefined ? {} : { goalMode: task.disclosure.goalMode }),
+          allowedActions,
+          requestedLimits: { ...task.disclosure.limits },
+        },
+        memoryCandidates: [],
+      },
+      `主人消息已处理，请重新观察当前世界并规划当前目标：${task.disclosure.goal}`,
+      stamp,
+      undefined,
+      preparation,
+    );
+  }
+
+  private queueFarmingPermissionReplan(
+    stamp: IntentStamp,
+    context: string,
+    interruptActiveTurn = true,
+    executionFeedback?: CompanionExecutionFeedback,
+  ): Promise<void> {
+    const task = this.dependencies.taskController.current();
+    if (
+      !task ||
+      stamp.taskLeaseAtDispatch === null ||
+      !sameTaskLease(task.lease, stamp.taskLeaseAtDispatch)
+    ) {
+      return Promise.resolve();
+    }
+    if (this.isWaitingForOwner()) {
+      this.deferredQuestionReplan = {
+        taskId: task.id,
+        context,
+        ...(executionFeedback === undefined ? {} : { executionFeedback }),
+      };
+      return Promise.resolve();
+    }
+    if (interruptActiveTurn) this.interruptExecutionTurn();
+    if (this.pendingPlanting && sameTaskLease(task.lease, this.pendingPlanting.lease)) {
+      if (this.farmingPermissionCoordinator.isPending()) return Promise.resolve();
+      context = this.pendingPlanting.text;
+      stamp = {
+        ...stamp,
+        routine:
+          this.dependencies.farmingPreference.snapshot().status === "allowed"
+            ? "resumePlant"
+            : "stopPlant",
+      };
+      this.pendingPlanting = undefined;
+    }
+    const allowedActions = task.disclosure.expectedActions.filter(
+      (action): action is ToolActionKind =>
+        (TOOL_ACTION_KINDS as readonly string[]).includes(action),
+    );
+    return this.queueValidatedTask(
+      {
+        kind: "continue_task",
+        naturalReply: null,
+        task: {
+          goal: task.disclosure.goal,
+          ...(task.disclosure.resourceGoal === undefined
+            ? {}
+            : { resourceGoal: { ...task.disclosure.resourceGoal } }),
+          ...(task.disclosure.goalMode === undefined ? {} : { goalMode: task.disclosure.goalMode }),
+          allowedActions,
+          requestedLimits: { ...task.disclosure.limits },
+        },
+        memoryCandidates: [],
+      },
+      context,
+      stamp,
+      executionFeedback,
+    );
+  }
+
+  private async queueFarmingPermissionReplanFromCurrent(context: string): Promise<void> {
+    await this.queueExecutionReplanFromCurrent(context);
+  }
+
+  private async queueExecutionReplanFromCurrent(
+    context: string,
+    interruptActiveTurn = true,
+    executionFeedback?: CompanionExecutionFeedback,
+    completedBatch?: Readonly<TaskLease>,
+  ): Promise<void> {
+    if (!this.running || this.dependencies.taskController.current() === null) return;
+    if (this.isWaitingForOwner()) {
+      this.deferredQuestionReplan = {
+        taskId: this.dependencies.taskController.current()!.id,
+        context,
+        ...(executionFeedback === undefined ? {} : { executionFeedback }),
+      };
+      return;
+    }
+    try {
+      const stamp = await this.captureIntentStamp();
+      if (!this.isIntentCurrent(stamp)) return;
+      if (
+        completedBatch &&
+        (!stamp.taskLeaseAtDispatch || !sameTaskLease(completedBatch, stamp.taskLeaseAtDispatch))
+      )
+        return;
+      await this.queueFarmingPermissionReplan(
+        completedBatch ? { ...stamp, completedBatch } : stamp,
+        context,
+        interruptActiveTurn,
+        executionFeedback,
+      );
+    } catch (error) {
+      await this.logger.error("execution_replan_failed", { code: errorName(error) });
+    }
+  }
+
+  private queueExecutionReplanAfterModelInterruption(taskLease: Readonly<TaskLease>): void {
+    const task = this.dependencies.taskController.current();
+    if (!this.running || !task || !sameTaskLease(task.lease, taskLease)) return;
+    this.pendingExecutionReplans += 1;
+    void this.queueExecutionReplanFromCurrent(
+      "上一执行回合达到运行时边界，请先重新观察当前世界和剩余累计预算，再继续当前目标。不得复用旧坐标。",
+      false,
+    ).finally(() => {
+      this.pendingExecutionReplans -= 1;
+    });
+  }
+
+  private queueExecutionReplanAfterModelOverload(taskLease: Readonly<TaskLease>): boolean {
+    const task = this.dependencies.taskController.current();
+    if (
+      !this.running ||
+      !task ||
+      !sameTaskLease(task.lease, taskLease) ||
+      this.modelRetryTimer !== undefined
+    ) {
+      return false;
+    }
+    const delay = modelOverloadRetryDelaysMs[this.consecutiveModelOverloadFailures];
+    if (delay === undefined) return false;
+    this.consecutiveModelOverloadFailures += 1;
+    this.pendingExecutionReplans += 1;
+    this.modelRetryPending = true;
+    try {
+      const timer = this.setModelRetryTimer(() => {
+        if (this.modelRetryTimer !== timer) return;
+        this.modelRetryTimer = undefined;
+        this.modelRetryPending = false;
+        const current = this.dependencies.taskController.current();
+        if (!this.running || !current || !sameTaskLease(current.lease, taskLease)) {
+          this.pendingExecutionReplans -= 1;
+          return;
+        }
+        void this.queueExecutionReplanFromCurrent(
+          "模型服务端暂时繁忙，请在短暂等待后重新观察当前世界和剩余累计预算，再继续当前目标。不得复用旧坐标。",
+          false,
+        ).finally(() => {
+          this.pendingExecutionReplans -= 1;
+        });
+      }, delay);
+      this.modelRetryTimer = timer;
+      (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
+      return true;
+    } catch {
+      this.modelRetryPending = false;
+      this.pendingExecutionReplans -= 1;
+      this.consecutiveModelOverloadFailures -= 1;
+      return false;
+    }
+  }
+
+  private clearScheduledModelRetry(): void {
+    if (this.modelRetryTimer === undefined) return;
+    this.clearModelRetryTimer(this.modelRetryTimer);
+    this.modelRetryTimer = undefined;
+    if (this.modelRetryPending) {
+      this.modelRetryPending = false;
+      this.pendingExecutionReplans -= 1;
+    }
+  }
+
+  private queueBlockerReply(lease: TaskLease, kind?: "fish" | "harvest"): string | undefined {
+    if (!this.queueBlockers.size) return;
+    const key = taskLeaseKey(lease);
+    const items = this.dependencies.actionQueue.snapshot().items;
+    let latest = -1;
+    let reply: string | undefined;
+    for (const [type, blocker] of this.queueBlockers) {
+      if (blocker.leaseKey !== key || (kind && kind !== type)) continue;
+      const index = items.findIndex((item) => item.id === blocker.itemId);
+      if (index <= latest) continue;
+      // A move or equipment change is not proof of a catch. Also account for
+      // successes earlier in the same batch as a new failure.
+      if (
+        items
+          .slice(index + 1)
+          .some(
+            (item) =>
+              item.status === "completed" &&
+              (type === "fish"
+                ? item.kind === "fish"
+                : item.kind === "harvest_crop" || item.kind === "plant_crop"),
+          )
+      )
+        continue;
+      latest = index;
+      reply = blocker.reply;
+    }
+    return reply;
+  }
+
+  private async queueExecutionReplanFromRunner(event: QueueRunnerEvent): Promise<void> {
+    const task = this.dependencies.taskController.current();
+    if (!task || !sameTaskLease(task.lease, event.taskLease)) return;
+    const recallItem = this.pendingNavigationRecall;
+    this.pendingNavigationRecall = undefined;
+    if (
+      event.kind === "action_failed" &&
+      recallItem !== undefined &&
+      this.dependencies.actionQueue
+        .snapshot()
+        .items.some(
+          (item) =>
+            item.id === recallItem && item.status === "failed" && item.reason === event.reason,
+        )
+    ) {
+      if (this.dependencies.taskController.isLeaseLive(task.lease))
+        await this.recallOwner("blocked");
+      return;
+    }
+    if (event.kind === "confirmation_required") {
+      const pending = this.dependencies.confirmations.inspectGameAction(
+        event.confirmationId,
+        task.lease,
+      );
+      if (!pending.ok) return;
+      this.queuedConfirmations.set(event.confirmationId, event.itemId);
+      this.queuedConfirmationGeneration += 1;
+      this.interruptExecutionTurn();
+      this.unfinishedTaskSummary = JSON.stringify({ goal: task.disclosure.goal });
+      this.dependencies.mode.startTask(task.disclosure.goal);
+      // The rest of a batch was planned before the wait. Reobserve after approval.
+      this.dependencies.actionQueue.cancelWaiting(task.lease, "replan after confirmation");
+      const action = pending.action;
+      const target =
+        action.kind === "move_to"
+          ? `长途步行到（${action.position.x}, ${action.position.y}, ${action.position.z}）`
+          : `执行 ${action.kind}`;
+      this.transcript.append(
+        "companion",
+        `要我${target}吗？请在两分钟内输入 !allow ${event.confirmationId} 同意，或 !deny ${event.confirmationId} 取消。`,
+      );
+      await Promise.all([this.persist(), this.say("这一步需要你确认，请在白百合桌面查看详情。")]);
+      return;
+    }
+    if (
+      event.kind === "action_failed" ||
+      event.kind === "budget_boundary" ||
+      event.kind === "world_stale"
+    ) {
+      this.dependencies.actionQueue.cancelPendingPhysicalActions(
+        task.lease,
+        "discarded before observation replan",
+      );
+    }
+    const context =
+      event.kind === "batch_completed"
+        ? "上一批次已完成，请先观察当前世界再规划下一组动作。"
+        : event.kind === "action_failed"
+          ? "动作批次失败，请先观察当前世界再决定安全的下一步。"
+          : event.kind === "world_stale"
+            ? "世界观察已过期，请先重新观察后规划。"
+            : "预算边界已到，请重新观察并在允许的范围内决定是否继续。";
+    const latestFailure =
+      event.kind === "action_failed"
+        ? [...this.dependencies.actionQueue.snapshot().items]
+            .reverse()
+            .find((item) => item.status === "failed")
+        : undefined;
+    const action = latestFailure?.kind;
+    if (event.kind === "action_failed" && latestFailure) {
+      const legacy =
+        (action === "harvest_crop" || action === "dig_block") &&
+        event.reason === "RESOURCE_LEGACY_MAINTENANCE_UNASSOCIATED";
+      const reply = legacy
+        ? legacyMaintenanceReviewMessage
+        : action === "fish"
+          ? fishingFailureReply(event.reason)
+          : undefined;
+      if (reply) {
+        const kind = legacy ? "harvest" : "fish";
+        if (this.queueBlockers.get(kind)?.itemId === latestFailure.id) return;
+        const repeated = this.queueBlockerReply(task.lease, kind) !== undefined;
+        this.queueBlockers.set(kind, {
+          leaseKey: taskLeaseKey(task.lease),
+          itemId: latestFailure.id,
+          reply,
+        });
+        if (repeated) {
+          const error = new Error();
+          error.name = legacy ? "LegacyHarvestBlocked" : "FishingSiteUnavailable";
+          await this.failTaskOnly(this.generation, error);
+          return;
+        }
+      } else if (action === "fish") {
+        this.queueBlockers.delete("fish");
+      }
+    }
+    const executionFeedback =
+      event.kind === "action_failed" &&
+      action !== undefined &&
+      (GAME_ACTION_KINDS as readonly string[]).includes(action)
+        ? {
+            lastActionFailure: {
+              action: action as GameAction["kind"],
+              reason: event.reason,
+            },
+            ...(isUnresolvedEquipmentFailureReason(event.reason)
+              ? { requiredNextBatchFirstAction: "equip_item" as const }
+              : {}),
+          }
+        : undefined;
+    this.pendingExecutionReplans += 1;
+    try {
+      await this.queueExecutionReplanFromCurrent(
+        context,
+        event.kind !== "batch_completed",
+        executionFeedback,
+        event.kind === "batch_completed" ? event.taskLease : undefined,
+      );
+    } finally {
+      this.pendingExecutionReplans -= 1;
+    }
+  }
+
+  private beginFarmingPermissionRequest(plotSummary: string): boolean {
+    if (
+      this.dependencies.farmingPreference.snapshot().status !== "unknown" ||
+      this.farmingPermissionCoordinator.isPending()
+    ) {
+      return false;
+    }
+    const context = this.queueExecutionContext();
+    if (!context) return false;
+    this.dependencies.actionRunner.suspend(context.taskLease, "farming permission requested");
+    const result = this.farmingPermissionCoordinator.request({
+      plotSummary,
+      requestedAt: Date.now(),
+    });
+    void result
+      .then((permissionResult) => this.handleFarmingPermissionResult(permissionResult, context))
+      .catch((error: unknown) =>
+        this.logger.error("farming_permission_result_failed", { code: errorName(error) }),
+      );
+    return true;
+  }
+
+  observeMatureWheatSearch(observation: {
+    readonly taskLease: TaskLease;
+    readonly worldGeneration: number;
+  }): void {
+    const fallback = this.farmingTimeoutFallback;
+    const task = this.dependencies.taskController.current();
+    if (
+      !fallback ||
+      fallback.worldGeneration !== observation.worldGeneration ||
+      !sameTaskLease(fallback.taskLease, observation.taskLease) ||
+      !task ||
+      !sameTaskLease(task.lease, observation.taskLease) ||
+      this.worldGeneration !== observation.worldGeneration
+    ) {
+      return;
+    }
+    fallback.observedMatureWheat = true;
+  }
+
+  isActionAllowedForTimeoutFallback(input: {
+    readonly taskLease: TaskLease;
+    readonly worldGeneration: number;
+    readonly action: GameAction;
+  }): boolean {
+    if (!this.timeoutFallbackRequiresMatureWheat(input.taskLease, input.worldGeneration)) {
+      return true;
+    }
+    return (
+      input.action.kind !== "wait" &&
+      input.action.kind !== "till_soil" &&
+      input.action.kind !== "plant_crop"
+    );
+  }
+
+  isDirectActionAllowedForFarmingPermission(input: {
+    readonly taskLease: TaskLease;
+    readonly worldGeneration: number;
+    readonly action: GameAction;
+  }): boolean {
+    const task = this.dependencies.taskController.current();
+    const forbidden =
+      input.action.kind === "wait" ||
+      input.action.kind === "till_soil" ||
+      input.action.kind === "plant_crop";
+    if (
+      forbidden &&
+      this.farmingPermissionCoordinator.isPending() &&
+      task !== null &&
+      sameTaskLease(task.lease, input.taskLease)
+    ) {
+      return false;
+    }
+    return this.isActionAllowedForTimeoutFallback(input);
+  }
+
+  private timeoutFallbackRequiresMatureWheat(
+    taskLease: TaskLease,
+    worldGeneration: number,
+  ): boolean {
+    const fallback = this.farmingTimeoutFallback;
+    return (
+      fallback !== undefined &&
+      sameTaskLease(fallback.taskLease, taskLease) &&
+      fallback.worldGeneration === worldGeneration
+    );
+  }
+
+  private clearTimeoutFallback(taskLease: TaskLease, worldGeneration: number): void {
+    if (this.timeoutFallbackRequiresMatureWheat(taskLease, worldGeneration)) {
+      this.farmingTimeoutFallback = undefined;
+    }
+  }
+
+  private async handleFarmingPermissionResult(
+    result: FarmingPermissionResult,
+    request: { readonly taskLease: TaskLease; readonly worldGeneration: number },
+  ): Promise<void> {
+    if (result !== "timeout" && result !== "failed") return;
+    if (result === "timeout") {
+      const task = this.dependencies.taskController.current();
+      if (
+        !task ||
+        !sameTaskLease(task.lease, request.taskLease) ||
+        this.worldGeneration !== request.worldGeneration
+      ) {
+        return;
+      }
+      this.dependencies.actionQueue.cancelPendingPhysicalActions(
+        task.lease,
+        "farming permission timeout",
+      );
+      this.farmingTimeoutFallback = {
+        taskLease: { ...task.lease },
+        worldGeneration: this.worldGeneration,
+        observedMatureWheat: false,
+      };
+    }
+    await this.queueFarmingPermissionReplanFromCurrent(farmingFallbackConstraint);
+  }
+
+  private queueValidatedTask(
+    decision: ValidatedTaskDecision,
+    ownerText: string,
+    stamp: IntentStamp,
+    executionFeedback?: CompanionExecutionFeedback,
+    completedHandoff?: CompletedTaskHandoff,
+  ): Promise<void> {
     const queued = this.executionTurnTail
       .catch(() => undefined)
-      .then(() => this.startValidatedTask(decision, text, stamp))
+      .then(() =>
+        this.startValidatedTask(decision, ownerText, stamp, executionFeedback, completedHandoff),
+      )
       .catch((error: unknown) =>
         this.logger.error("companion_task_turn_failed", { code: String(error) }),
       );
     this.executionTurnTail = queued;
+    return queued;
+  }
+
+  private clearSuspendedTaskGoals(reason: string): void {
+    this.preservedTerminal = undefined;
+    for (const suspended of this.suspendedTaskGoals.splice(0)) {
+      this.dependencies.actionQueue.cancelTask(suspended.taskLease, reason);
+    }
+  }
+
+  private async resumeLatestSuspendedGoal(child: ActiveTask, stamp: IntentStamp): Promise<void> {
+    const suspended = this.suspendedTaskGoals.at(-1);
+    if (!suspended || !child.constraints || suspended.childGoalId !== child.constraints.goalId)
+      return;
+    const completion = this.dependencies.taskController.captureCompletedTaskHandoff(child.lease);
+    const current = () =>
+      !!completion?.isCurrent() &&
+      suspended.sessionCurrent(stamp) &&
+      this.isIntentCurrent(stamp) &&
+      suspended.constraints.expiresAt > Date.now() &&
+      !this.worldInvalidated &&
+      !this.dependencies.mode.snapshot().paused;
+    if (!current()) {
+      this.clearSuspendedTaskGoals("invalid priority completion");
+      return;
+    }
+    this.suspendedTaskGoals.pop();
+    this.dependencies.actionQueue.cancelTask(suspended.taskLease, "priority task replan");
+    const allowedActions = suspended.disclosure.expectedActions.filter(
+      (action): action is ToolActionKind =>
+        (TOOL_ACTION_KINDS as readonly string[]).includes(action),
+    );
+    await this.startValidatedTask(
+      {
+        kind: "start_task",
+        naturalReply: null,
+        task: {
+          goal: suspended.disclosure.goal,
+          ...(suspended.disclosure.resourceGoal === undefined
+            ? {}
+            : { resourceGoal: { ...suspended.disclosure.resourceGoal } }),
+          ...(suspended.disclosure.goalMode === undefined
+            ? {}
+            : { goalMode: suspended.disclosure.goalMode }),
+          allowedActions,
+          requestedLimits: {
+            ...suspended.constraints.remaining,
+            maxDurationMs: suspended.constraints.expiresAt - Date.now(),
+          },
+        },
+        memoryCandidates: [],
+      },
+      `优先帮助任务已完成，${suspended.constraints.walkOnly ? "保留步行限制，" : ""}请重新观察当前世界并规划原目标：${suspended.disclosure.goal}`,
+      stamp,
+      undefined,
+      { isCurrent: current },
+      suspended.constraints,
+    );
   }
 
   private async startValidatedTask(
     decision: ValidatedTaskDecision,
     ownerText: string,
     stamp: IntentStamp,
+    executionFeedback?: CompanionExecutionFeedback,
+    completedHandoff?: CompletedTaskHandoff,
+    inherited?: TaskConstraints,
   ): Promise<void> {
+    const requestedPolicy = restrictions(ownerText, decision.task.constraints);
+    const previousPolicy =
+      inherited ??
+      (decision.kind === "continue_task"
+        ? this.dependencies.taskController.current()?.constraints
+        : undefined);
+    const policy = {
+      ...requestedPolicy,
+      noHarvest: requestedPolicy.noHarvest || !!previousPolicy?.noHarvest,
+      walkOnly: requestedPolicy.walkOnly || !!previousPolicy?.walkOnly,
+    };
+    if (policy.noHarvest)
+      decision = {
+        ...decision,
+        task: {
+          ...decision.task,
+          allowedActions: decision.task.allowedActions.filter((kind) =>
+            allowedByRestrictions(kind, policy),
+          ),
+        },
+      };
     this.turnWorkCount += 1;
+    let requestedLimits =
+      decision.kind === "continue_task"
+        ? decision.task.requestedLimits
+        : requestedLimitsForTask(decision.task);
     let task: ActiveTask | undefined;
     let prepared: TaskDisclosure | undefined;
     let taskStopReason: TaskStopReason = "failed";
+    let keepTaskAlive = false;
+    let resumeSuspendedGoal = false;
+    let localRoutineLease: TaskLease | undefined;
+    const top = this.suspendedTaskGoals.at(-1);
+    const pendingParent =
+      decision.kind === "priority_task" && top?.priorityTurn === stamp.messageSequence
+        ? top
+        : undefined;
+    const confirmationGeneration = this.queuedConfirmationGeneration;
+    const isPreparationCurrent = () =>
+      this.isIntentCurrent(stamp) &&
+      (!pendingParent ||
+        (pendingParent === this.suspendedTaskGoals.at(-1) &&
+          pendingParent.sessionCurrent(stamp))) &&
+      (completedHandoff === undefined || completedHandoff.isCurrent());
+    const hasNewerPendingExecutionReplan = () =>
+      decision.kind === "continue_task" && this.pendingExecutionReplans > 1;
+    // A child replan can synchronously restore its parent before its own counter
+    // unwinds. Only a later replan can supply another turn for this walk.
+    const enclosingReplans = inherited
+      ? this.pendingExecutionReplans
+      : decision.kind === "continue_task"
+        ? Math.min(1, this.pendingExecutionReplans)
+        : 0;
+    const hasLaterWalkReplan = () => this.pendingExecutionReplans > enclosingReplans;
     try {
-      if (!this.isIntentCurrent(stamp)) return;
+      if (!isPreparationCurrent()) return;
       if (decision.kind === "continue_task") {
         const currentTask = this.dependencies.taskController.current();
         if (
@@ -988,93 +4817,647 @@ export class CompanionService {
         )
           return;
         task = currentTask;
+        // A guarded continuation has not taken over the task yet. If an approval
+        // arrives during the snapshot, its owner must retain the live lease.
+        keepTaskAlive = completedHandoff !== undefined;
+        if (this.isWaitingForOwner()) {
+          keepTaskAlive = true;
+          return;
+        }
       } else {
+        // A continuation or a suspended parent retains the budget it already owns.
+        // Only explicit desktop choices override the model's per-task suggestions.
+        if (
+          !inherited &&
+          !pendingParent &&
+          this.dependencies.readTaskLimitPreferences &&
+          (await this.dependencies.compatibilityVerified?.()) &&
+          (await this.dependencies.safetyPresetAllows?.())
+        ) {
+          if (!isPreparationCurrent()) return;
+          const overrides = taskLimitOverridesSchema.parse(
+            await this.dependencies.readTaskLimitPreferences(),
+          );
+          if (!isPreparationCurrent()) return;
+          requestedLimits = { ...requestedLimits, ...overrides };
+        }
         const disclosure: TaskDisclosure = {
           goal: decision.task.goal,
+          ...(decision.task.resourceGoal === undefined
+            ? {}
+            : { resourceGoal: { ...decision.task.resourceGoal } }),
+          ...(decision.task.goalMode === undefined ? {} : { goalMode: decision.task.goalMode }),
           expectedActions: [...decision.task.allowedActions],
-          limits: effectiveTaskLimits(decision.task.requestedLimits),
+          limits: effectiveTaskLimits(requestedLimits),
           stopCondition: "完成、失败、安全边界或预算耗尽时停止",
         };
-        prepared = this.dependencies.taskController.prepare(
-          disclosure,
-          decision.task.requestedLimits,
-        );
+        prepared = this.dependencies.taskController.prepare(disclosure, requestedLimits);
       }
       await this.persistIntentMemories(decision.memoryCandidates, ownerText, stamp);
-      if (!this.isIntentCurrent(stamp)) return;
+      if (!isPreparationCurrent()) return;
       let prompt: string;
+      let arrivedAfterBatch = false;
+      let legacyReview = false;
+      const sameSession = this.dependencies.mode.captureSessionAuthorityEpoch();
+      const walkSessionCurrent = () =>
+        sameSession() &&
+        !this.dependencies.mode.snapshot().paused &&
+        !this.worldInvalidated &&
+        this.codexHealthy;
+      let experienceCandidates: readonly VerifiedExperience[] = [];
+      const experienceGameVersion = this.dependencies.verifiedGameVersion?.();
       try {
         const currentDisclosure = task?.disclosure;
         const plan =
           decision.kind === "continue_task" && currentDisclosure
             ? {
                 goal: currentDisclosure.goal,
+                ...(currentDisclosure.resourceGoal === undefined
+                  ? {}
+                  : { resourceGoal: { ...currentDisclosure.resourceGoal } }),
+                ...(currentDisclosure.goalMode === undefined
+                  ? {}
+                  : { goalMode: currentDisclosure.goalMode }),
                 allowedActions: decision.task.allowedActions.filter((action) =>
                   currentDisclosure.expectedActions.includes(action),
                 ),
                 requestedLimits: decision.task.requestedLimits,
               }
-            : decision.task;
+            : { ...decision.task, requestedLimits };
+        let budgetSnapshot: TaskBudgetSnapshot;
+        if (task) {
+          budgetSnapshot = this.dependencies.taskController.budgetSnapshot();
+        } else {
+          if (!prepared) throw new Error("validated task disclosure is missing");
+          budgetSnapshot = pendingTaskBudgetSnapshot(prepared.limits);
+        }
+        if (plan.resourceGoal && experienceGameVersion && this.dependencies.verifiedExperiences) {
+          try {
+            experienceCandidates = task
+              ? (this.taskExperience?.candidates ?? [])
+              : await this.dependencies.verifiedExperiences.query({
+                  goal: plan.resourceGoal,
+                  gameVersion: experienceGameVersion,
+                  skillVersion: EXPERIENCE_SKILL_VERSION,
+                });
+          } catch (error) {
+            this.reportExperienceFailure("verified_experience_read_failed", errorName(error));
+          }
+        }
+        const world = await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername());
+        const resourceLandmarks = plan.allowedActions.includes("search_resources")
+          ? await this.dependencies.resourceLandmarks
+              ?.nearby(world.botPosition, landmarkSelector(plan.goal, plan.resourceGoal?.itemName))
+              .catch(() => [])
+          : undefined;
+        // Only an explicit owner endpoint belongs here, never coordinates from a model's goal text.
+        const walkDestination =
+          task?.constraints?.walkDestination ??
+          inherited?.walkDestination ??
+          policy.walkDestination;
+        // The runner serializes batch completion behind the original execution turn.
+        // When a single owner-specified walk has arrived, recheck it locally instead
+        // of granting the model another movement lease.
+        arrivedAfterBatch = !!(
+          stamp.completedBatch &&
+          task &&
+          sameTaskLease(stamp.completedBatch, task.lease) &&
+          task.constraints?.walkDestination &&
+          !plan.resourceGoal &&
+          !plan.goalMode &&
+          plan.allowedActions.includes("move_to") &&
+          atWalkDestination(world.botPosition, task.constraints.walkDestination)
+        );
         const input = {
+          ...(walkDestination ? { walkDestination } : {}),
+          ...(resourceLandmarks?.length ? { resourceLandmarks } : {}),
+          verifiedExperiences: experienceCandidates,
           mode: this.dependencies.mode.getMode(),
           profile: this.dependencies.mode.getProfile(),
-          world: await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername()),
+          world,
+          dialogue: await this.dialogueContext("owner", true, stamp),
           memories: (await this.searchMemories(ownerText)).slice(0, 8),
           ownerMessage: ownerText,
           plan,
+          taskBudget: taskBudgetView(budgetSnapshot, Date.now()),
+          farmingPermission: {
+            status: this.dependencies.farmingPreference.snapshot().status,
+            pending: this.farmingPermissionCoordinator.isPending(),
+          },
+          queueSnapshot: this.dependencies.actionQueue.snapshot(),
+          ...(this.dependencies.resourceMaintenance === undefined
+            ? {}
+            : { maintenance: await this.dependencies.resourceMaintenance.view() }),
+          ...(executionFeedback === undefined ? {} : { executionFeedback }),
         };
+        legacyReview =
+          input.maintenance?.reasonCodes.includes("RESOURCE_LEGACY_MAINTENANCE_UNASSOCIATED") ??
+          false;
         prompt = buildCompanionTaskExecutionTurn(input);
       } catch (error) {
-        if (this.isIntentCurrent(stamp)) {
-          await this.failTaskOnly(stamp.generation, error, taskFailureMessage);
+        if (isPreparationCurrent()) {
+          await this.failTaskOnly(stamp.generation, error);
         }
         return;
       }
 
-      if (!this.isIntentCurrent(stamp)) return;
+      if (!isPreparationCurrent()) return;
       if (task) {
         if (this.dependencies.taskController.current()?.id !== task.id) return;
+        keepTaskAlive = false;
       } else {
         if (!prepared) throw new Error("validated task disclosure is missing");
         if (this.dependencies.taskController.current() !== null) return;
         this.locallyContainedTaskLeaseKey = undefined;
-        task = this.dependencies.taskController.start(prepared, prepared.limits);
+        if (inherited && inherited.expiresAt <= Date.now()) return;
+        task = this.dependencies.taskController.start(prepared, prepared.limits, inherited);
+        task = this.dependencies.taskController.restrict(
+          task.lease,
+          inherited?.sourceTurn ?? stamp.messageSequence,
+          policy,
+        );
+        this.adjustableOwnerLease = inherited || pendingParent ? undefined : { ...task.lease };
+        if (pendingParent) pendingParent.childGoalId = task.constraints!.goalId;
+        if (
+          task.disclosure.resourceGoal &&
+          experienceGameVersion &&
+          experienceGameVersion === this.dependencies.verifiedGameVersion?.() &&
+          this.dependencies.verifiedExperiences
+        ) {
+          this.taskExperience = {
+            lease: { ...task.lease },
+            worldGeneration: this.worldGeneration,
+            taskId: `${task.id}/${task.startedAt}`,
+            goal: { ...task.disclosure.resourceGoal },
+            gameVersion: experienceGameVersion,
+            candidates: structuredClone(experienceCandidates),
+            actions: [],
+            complete: true,
+            overflowed: false,
+          };
+        }
+      }
+      // The task controller owns the zero-duration expiry and its single audit event.
+      // Do not start a provider turn or reserve actions during this interval.
+      if (task.disclosure.limits.maxDurationMs === 0) {
+        keepTaskAlive = true;
+        return;
+      }
+      if (policy.walkOnly || requiresWalking(task.disclosure.goal)) {
+        this.walkOnlyLease = taskLeaseKey(task.lease);
       }
       if (decision.naturalReply && this.isIntentCurrent(stamp)) {
-        await this.sendOutcomeReply(decision.naturalReply, stamp.generation, false);
+        const premature = task.constraints?.walkDestination && claimsArrival(decision.naturalReply);
+        await this.sendOwnerReply(premature ? "好，我知道了。" : decision.naturalReply, stamp);
       }
       if (!this.isIntentCurrent(stamp)) return;
+      if (hasNewerPendingExecutionReplan()) {
+        keepTaskAlive = true;
+        return;
+      }
 
       let outcome: CompanionTaskExecutionOutcome | undefined;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
+      let practicalReply: string | undefined;
+      if (stamp.routine && !inherited && !pendingParent) {
+        const {
+          minecraft,
+          executor,
+          budget,
+          taskController,
+          safetyContextProvider,
+          farmingPreference,
+        } = this.dependencies;
+        const lease = task.lease;
+        const current = () =>
+          this.isIntentCurrent(stamp) &&
+          walkSessionCurrent() &&
+          taskController.isLeaseLive(lease) &&
+          !this.hasPendingOwnerDecision();
+        if (!current() || executor.isBusy() || this.dependencies.actionQueue.hasActiveTask(lease))
+          return;
+        const ownerUsername = this.dependencies.ownerUsername();
+        const checked =
+          (await this.dependencies.compatibilityVerified?.()) &&
+          (await this.dependencies.safetyPresetAllows?.()) &&
+          (await minecraft.isOwnerOnline(ownerUsername));
+        if (!current()) return;
+        const ctx = {
+          minecraft,
+          executor,
+          budget,
+          taskController,
+          taskLease: lease,
+          worldGeneration: stamp.worldGeneration,
+          ownerUsername,
+          safetyContextProvider,
+          isCurrent: () =>
+            current() &&
+            (stamp.routine === "logging" ||
+              stamp.routine === "follow" ||
+              stamp.routine === "fish" ||
+              farmingPreference.snapshot().status === "allowed"),
+        };
+        const status = farmingPreference.snapshot().status;
+        if (checked && stamp.routine === "plant" && status === "unknown") {
+          this.pendingPlanting = { lease: { ...lease }, text: ownerText };
+          outcome = {
+            status: "active",
+            reply: "",
+            memoryCandidates: [],
+            farmingPermissionRequest: { plotSummary: "在附近种下一株小麦" },
+          };
+        } else {
+          localRoutineLease = lease;
+          this.scout = {
+            controller: new AbortController(),
+            lease,
+            routine:
+              stamp.routine === "stopPlant" || stamp.routine === "resumePlant"
+                ? "plant"
+                : stamp.routine,
+          };
+          const result = !checked
+            ? { status: "stopped" as const, reply: "暂时无法核实主人在线状态或当前世界权限。" }
+            : stamp.routine === "logging"
+              ? await runOwnerLogging(
+                  ownerText,
+                  { ...ctx, signal: this.scout.controller.signal },
+                  (blocks) =>
+                    this.loggingConsent.ask(
+                      minecraft,
+                      blocks,
+                      this.scout!.controller.signal,
+                      ctx.isCurrent,
+                      (line) => this.sendOwnerReply(line, stamp),
+                    ),
+                )
+              : stamp.routine === "follow"
+                ? await runOwnerFollow(
+                    { ...ctx, signal: this.scout.controller.signal },
+                    async () => {
+                      if (current())
+                        await this.sendOwnerReply(
+                          "好，我跟着你走。路不通时我会尝试传送到你身边，你停下时我就在旁边等你。",
+                          stamp,
+                        );
+                    },
+                    {
+                      prepare: async (signal) => {
+                        const wait = this.nextRecallAt - Date.now();
+                        if (wait > 0)
+                          await waitForRecall(Math.min(4000, wait), undefined, { signal });
+                        if (
+                          !current() ||
+                          signal.aborted ||
+                          policy.walkOnly ||
+                          this.walkOnlyLease === taskLeaseKey(lease)
+                        )
+                          return false;
+                        return (
+                          !!(await this.dependencies.compatibilityVerified?.()) &&
+                          !!(await this.dependencies.safetyPresetAllows?.()) &&
+                          (await minecraft.isOwnerOnline(ownerUsername)) &&
+                          current() &&
+                          !signal.aborted &&
+                          this.dependencies.ownerUsername() === ownerUsername &&
+                          !this.recallController &&
+                          Date.now() >= this.nextRecallAt
+                        );
+                      },
+                      reserve: () => {
+                        this.nextRecallAt = Date.now() + 4000;
+                      },
+                      notify: async (line) => {
+                        if (current()) await this.sendOwnerReply(line, stamp);
+                      },
+                    },
+                  )
+                : stamp.routine === "fish"
+                  ? await runOwnerFishing({ ...ctx, signal: this.scout.controller.signal })
+                  : stamp.routine === "stopPlant" || status !== "allowed"
+                    ? { status: "stopped" as const, reply: "我还没有小麦种植许可，先不动这块地。" }
+                    : await runOwnerPlanting(ownerText, ctx, legacyReview);
+          if (!current()) return;
+          this.scout = undefined;
+          const verified = result ?? {
+            status: "stopped" as const,
+            reply: "还没核实播种条件，这次没有种下。",
+          };
+          practicalReply = verified.reply;
+          outcome = { ...verified, memoryCandidates: [], farmingPermissionRequest: null };
+        }
+      }
+      if (arrivedAfterBatch) {
+        if (
+          !walkSessionCurrent() ||
+          this.isWaitingForOwner() ||
+          this.farmingPermissionCoordinator.isPending() ||
+          this.dependencies.actionQueue.hasActiveTask(task.lease) ||
+          this.dependencies.executor.isBusy()
+        ) {
+          keepTaskAlive = true;
+          return;
+        }
+        outcome = {
+          status: "completed",
+          reply: "",
+          memoryCandidates: [],
+          farmingPermissionRequest: null,
+        };
+      }
+      for (let attempt = 0; !outcome && attempt < 2; attempt += 1) {
+        if (this.isWaitingForOwner()) {
+          keepTaskAlive = true;
+          return;
+        }
+        const requiresMatureWheat = this.timeoutFallbackRequiresMatureWheat(
+          task.lease,
+          stamp.worldGeneration,
+        );
         const result = await this.sendAttempt(
           "execution",
-          attempt === 0 ? prompt : repairPrompt,
+          attempt === 0
+            ? prompt
+            : requiresMatureWheat
+              ? farmingTimeoutFallbackRepairPrompt
+              : repairPrompt,
           stamp.generation,
           true,
           task,
           true,
           decision.task.allowedActions,
           () => this.isIntentCurrent(stamp),
+          stamp.threadPair,
+          undefined,
+          !inherited && stamp.coordinatesRequested === true,
         );
-        if (!result || !this.isIntentCurrent(stamp)) return;
+        // The originating model reply is stale even if approval and the
+        // physical action both finished before that reply arrived.
+        if (confirmationGeneration !== this.queuedConfirmationGeneration) {
+          keepTaskAlive = true;
+          return;
+        }
+        const supersededByNewerReplan = hasNewerPendingExecutionReplan();
+        if (!result || !this.isIntentCurrent(stamp) || supersededByNewerReplan) {
+          keepTaskAlive =
+            this.isWaitingForOwner() ||
+            supersededByNewerReplan ||
+            (!result && this.isIntentCurrent(stamp) && this.pendingExecutionReplans > 0);
+          return;
+        }
         const parsed = companionTaskExecutionOutcomeSchema.safeParse(this.parseJson(result.text));
         if (!parsed.success || !this.memoryCandidatesValid(parsed.data, ownerText)) continue;
+        if (
+          requiresMatureWheat &&
+          (!this.farmingTimeoutFallback?.observedMatureWheat ||
+            parsed.data.farmingPermissionRequest != null)
+        ) {
+          continue;
+        }
         outcome = parsed.data;
+        const question = this.questions.snapshot();
+        const waitingForOwner =
+          question?.status === "pending" &&
+          question.goalId === task.id &&
+          question.worldGeneration === this.worldGeneration;
+        if (outcome.status === "waiting_owner" && !waitingForOwner) {
+          outcome = undefined;
+          continue;
+        }
+        if (waitingForOwner)
+          outcome = { ...outcome, status: "waiting_owner", farmingPermissionRequest: null };
+        if (requiresMatureWheat) this.clearTimeoutFallback(task.lease, stamp.worldGeneration);
         break;
       }
       if (!outcome) {
         const error = new Error();
         error.name = "CodexInvalidStructureError";
-        await this.failTaskOnly(stamp.generation, error, taskFailureMessage);
+        await this.failTaskOnly(stamp.generation, error);
         task = undefined;
         return;
       }
 
-      taskStopReason = "completed";
-      await this.persistTaskExecutionOutcome(task.disclosure.goal, outcome, stamp, ownerText);
-      if (!this.isIntentCurrent(stamp)) return;
-      await this.sendOutcomeReply(outcome.reply, stamp.generation, false);
+      const checkingWalk =
+        !!task.constraints?.walkDestination &&
+        (outcome.status === "active" || outcome.status === "completed");
+      if (
+        checkingWalk &&
+        !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
+        this.dependencies.executor.isBusy()
+      ) {
+        // A direct movement can still own the physical gate after the model yields.
+        await this.dependencies.executor.waitForIdle();
+        if (!this.isResourceGoalCurrent(task, stamp)) return;
+      }
+      const awaitingConfirmation =
+        this.queuedConfirmations.size > 0 ||
+        this.dependencies.actionQueue.hasPendingConfirmation(task.lease) ||
+        (checkingWalk && this.dependencies.confirmations.hasGameActions(task.lease));
+      if (
+        awaitingConfirmation ||
+        (outcome.status === "completed" &&
+          this.dependencies.actionQueue.hasPendingMovement(task.lease))
+      ) {
+        // An owner message suspends the runner before the continuation is planned.
+        // A premature completion cannot strand a newly queued move or bypass approval.
+        keepTaskAlive = true;
+        this.unfinishedTaskSummary = JSON.stringify({ goal: task.disclosure.goal });
+        this.dependencies.mode.startTask(task.disclosure.goal);
+        if (
+          !awaitingConfirmation &&
+          decision.kind === "continue_task" &&
+          !this.farmingPermissionCoordinator.isPending()
+        ) {
+          this.dependencies.actionRunner.resumeAfterReplan(task.lease, this.worldGeneration);
+        }
+        await this.persist();
+        return;
+      }
+      let verification: GoalVerification | undefined;
+      const outcomeTask = task;
+      const stoppedOutcome = outcome.status === "stopped";
+      // A model can yield "active" after the last movement has already finished.
+      // Without queued work or another replan, that would strand the task or
+      // silently close it as completed. A single walk has a local postcondition.
+      const idleWalk =
+        outcome.status === "active" &&
+        checkingWalk &&
+        !task.disclosure.resourceGoal &&
+        !(
+          outcome.farmingPermissionRequest &&
+          this.dependencies.farmingPreference.snapshot().status === "unknown"
+        ) &&
+        !this.isWaitingForOwner() &&
+        !this.farmingPermissionCoordinator.isPending() &&
+        !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
+        !hasLaterWalkReplan();
+      const destination =
+        outcome.status === "completed" || idleWalk ? task.constraints?.walkDestination : undefined;
+      let walkUnconfirmed = false;
+      const outcomeCurrent = () => {
+        if (!this.isIntentCurrent(stamp)) return false;
+        if ((arrivedAfterBatch || stamp.routine) && !walkSessionCurrent()) return false;
+        return (
+          (verification === undefined && !stoppedOutcome && !destination) ||
+          this.isResourceGoalCurrent(outcomeTask, stamp)
+        );
+      };
+      if (destination) {
+        // An accepted move, a model reply and an earlier position are not current arrival evidence.
+        if (!outcomeCurrent()) return;
+        walkUnconfirmed = !(await this.observeWalkArrival(destination));
+        if (!outcomeCurrent()) return;
+        if (idleWalk && !walkUnconfirmed) {
+          outcome = {
+            status: "completed",
+            reply: "",
+            memoryCandidates: [],
+            farmingPermissionRequest: null,
+          };
+        }
+        if (walkUnconfirmed) {
+          // A completed intermediate leg can already have scheduled the next observation.
+          if (hasLaterWalkReplan()) {
+            keepTaskAlive = true;
+            return;
+          }
+          outcome = {
+            status: "stopped",
+            reply: walkUnconfirmedMessage,
+            memoryCandidates: [],
+            farmingPermissionRequest: null,
+          };
+        }
+      }
+      if (outcome.status === "completed" && task.disclosure.resourceGoal) {
+        const experienceChainIdle =
+          !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
+          !this.dependencies.executor.isBusy();
+        const probe = await this.verifyCompletedResourceGoal(task, stamp);
+        if (!probe || !this.isIntentCurrent(stamp)) return;
+        verification = probe.verification;
+        if (!outcomeCurrent()) return;
+        this.prepareVerifiedExperience(
+          task,
+          verification,
+          experienceChainIdle,
+          probe.confirmedCraftCount,
+        );
+        const reply =
+          verification.status === "completed"
+            ? "已确认完成材料目标，相关维护也已核实。"
+            : verification.status === "partial"
+              ? verification.reasonCodes.includes("RESOURCE_MAINTENANCE_UNAVAILABLE")
+                ? "材料已经取得，但维护状态暂时无法核实，不能确认全部完成。"
+                : `材料已经取得，但还有${probe.outstandingPlots}处补种或复查事项，尚未全部完成。`
+              : verification.reasonCodes.includes("RESOURCE_CRAFT_ORIGIN_UNVERIFIED") &&
+                  !verification.reasonCodes.includes("RESOURCE_ITEM_GOAL_UNMET")
+                ? "当前已有材料，但尚未核实本次亲自制作完成。"
+                : "还没有核实取得所需材料，不能确认完成。";
+        if (!this.isIntentCurrent(stamp)) return;
+        // Model-authored result memories are not world evidence, even when holdings pass.
+        // Keep only the local verdict/reply and the separately persisted high-level summary.
+        outcome = {
+          ...outcome,
+          reply,
+          memoryCandidates: [],
+          status: verification.status === "completed" ? "completed" : "stopped",
+          farmingPermissionRequest: null,
+        };
+        await this.sendOutcomeReply(reply, stamp.generation, false);
+        if (!outcomeCurrent()) return;
+      }
+      const requestedFarmingPermission =
+        outcome.status === "stopped" || outcome.farmingPermissionRequest == null
+          ? false
+          : this.beginFarmingPermissionRequest(outcome.farmingPermissionRequest.plotSummary);
+      taskStopReason = outcome.status === "stopped" ? "failed" : "completed";
+      await this.persistTaskExecutionOutcome(
+        task.disclosure.goal,
+        outcome,
+        stamp,
+        ownerText,
+        outcomeCurrent,
+      );
+      if (verification && verification.status !== "completed" && outcomeCurrent()) {
+        // High-level retry description only: no live lease, craft receipt or physical queue.
+        this.unfinishedTaskSummary = JSON.stringify({
+          goal: task.disclosure.goal,
+          resourceGoal: task.disclosure.resourceGoal,
+          verification: {
+            status: verification.status,
+            itemGoalMet: verification.itemGoalMet,
+            maintenanceGoalMet: verification.maintenanceGoalMet,
+          },
+        });
+        await this.persist();
+      }
+      if (!outcomeCurrent()) return;
+      if (
+        !stamp.routine &&
+        (outcome.status === "completed" || outcome.status === "stopped") &&
+        task.disclosure.resourceGoal === undefined &&
+        verification === undefined
+      ) {
+        // Reserve a packet for the stopped notice without increasing the existing burst cap.
+        await this.publishQueryReport(task, stamp, outcome.status === "stopped" ? 1 : 2);
+        if (!outcomeCurrent()) return;
+      }
+      if (outcome.status === "completed") this.mood.record("task_completed");
+      if (
+        decision.kind === "continue_task" &&
+        outcome.status === "active" &&
+        !requestedFarmingPermission &&
+        !this.farmingPermissionCoordinator.isPending()
+      ) {
+        if (!this.dependencies.taskController.isLeaseLive(task.lease)) return;
+        this.dependencies.actionRunner.resumeAfterReplan(task.lease, this.worldGeneration);
+      }
+      keepTaskAlive =
+        requestedFarmingPermission ||
+        (outcome.status === "waiting_owner" && this.questions.snapshot()?.status === "pending") ||
+        (outcome.status === "active" &&
+          (this.dependencies.actionQueue.hasActiveTask(task.lease) ||
+            this.pendingExecutionReplans > 0 ||
+            this.farmObservationScheduler.hasPending(
+              this.worldGeneration,
+              taskLeaseKey(task.lease),
+            )));
+      if (outcome.status !== "active" && outcome.status !== "waiting_owner") {
+        try {
+          if (this.dependencies.actionQueue.hasActiveTask(task.lease)) {
+            // Queue cancellation alone cannot abort an already dispatched physical action.
+            // Preserve this outcome's reason rather than invoking the executor's owner-stop hook.
+            this.dependencies.executor.stopAll({ preserveTask: true });
+          }
+        } finally {
+          this.dependencies.actionQueue.cancelTask(task.lease, "task outcome finished");
+        }
+        resumeSuspendedGoal =
+          outcome.status === "completed" &&
+          (verification === undefined || verification.status === "completed");
+      }
+      if (practicalReply && outcomeCurrent()) {
+        if (outcome.status === "stopped") this.rememberPracticalFailure(practicalReply);
+        await this.sendOwnerReply(practicalReply, stamp);
+      } else if (outcome.status === "stopped" && verification === undefined) {
+        try {
+          await this.logger.error("companion_outcome_stopped", {
+            reply: outcome.reply.slice(0, 200),
+          });
+        } catch {
+          // Diagnostics cannot change the task outcome.
+        }
+        if (walkUnconfirmed && !outcomeCurrent()) return;
+        const reply = walkUnconfirmed
+          ? walkUnconfirmedMessage
+          : (this.queueBlockerReply(task.lease) ?? taskFailureMessage);
+        if (!walkUnconfirmed && reply !== taskFailureMessage) this.rememberPracticalFailure(reply);
+        await this.sendOutcomeReply(reply, stamp.generation, false);
+      }
+      if (requestedFarmingPermission) {
+        await this.sendOutcomeReply(farmingPermissionQuestion, stamp.generation, false);
+      }
     } catch (error) {
       if (
         task &&
@@ -1085,35 +5468,78 @@ export class CompanionService {
         task = undefined;
       }
       if (this.isIntentCurrent(stamp)) {
-        await this.failTaskOnly(stamp.generation, error, taskFailureMessage);
+        await this.failTaskOnly(stamp.generation, error);
       }
     } finally {
+      if (localRoutineLease && this.scout && sameTaskLease(this.scout.lease, localRoutineLease))
+        this.scout = undefined;
       if (
         task &&
         this.isIntentCurrent(stamp) &&
         this.dependencies.taskController.current()?.id === task.id
       ) {
         if (
-          taskStopReason !== "completed" ||
-          !this.dependencies.confirmations.hasGameActions(task.lease)
+          !keepTaskAlive &&
+          (taskStopReason !== "completed" ||
+            !this.dependencies.confirmations.hasGameActions(task.lease))
         ) {
+          if (
+            resumeSuspendedGoal &&
+            task.constraints &&
+            this.suspendedTaskGoals.at(-1)?.childGoalId === task.constraints.goalId
+          ) {
+            this.preservedTerminal = { leaseKey: taskLeaseKey(task.lease), reason: "completed" };
+          }
           this.dependencies.taskController.stop(taskStopReason);
         }
       }
       this.turnWorkCount -= 1;
+      if (
+        pendingParent &&
+        !pendingParent.childGoalId &&
+        pendingParent === this.suspendedTaskGoals.at(-1)
+      ) {
+        this.clearSuspendedTaskGoals("priority task did not start");
+      } else if (inherited && !task && top && top === this.suspendedTaskGoals.at(-1)) {
+        this.clearSuspendedTaskGoals("suspended task did not restart");
+      }
+      if (resumeSuspendedGoal && task && this.isIntentCurrent(stamp)) {
+        await this.resumeLatestSuspendedGoal(task, stamp);
+      }
     }
   }
 
-  async requestAutonomousTurn(reason: AutonomyReason): Promise<void> {
+  async requestAutonomousTurn(
+    reason: AutonomyReason,
+    { localOnly = false }: { localOnly?: boolean } = {},
+  ): Promise<void> {
+    if (
+      localOnly &&
+      reason !== "hungry" &&
+      reason !== "food_shortage" &&
+      reason !== "nearby_threat"
+    )
+      return;
+    await this.modelSwitchTail;
     if (!this.running) return;
+    if (!localOnly) await this.refreshMemoryThreads();
+    const threadPair = this.currentThreadPair();
+    if (!threadPair) return;
     const state = this.dependencies.mode.snapshot();
     if (state.mode === "friend" || state.paused) return;
-    if (this.autonomousRequestCount > 0 || this.hasActiveTask()) return;
+    if (
+      this.lookupController ||
+      this.recallController ||
+      this.autonomousRequestCount > 0 ||
+      this.hasPendingOwnerDecision() ||
+      this.hasActiveTask()
+    )
+      return;
     const generation = this.generation;
     this.autonomousRequestCount += 1;
     const queued = this.executionTurnTail
       .catch(() => undefined)
-      .then(() => this.performAutonomousTurn(reason, generation))
+      .then(() => this.performAutonomousTurn(reason, generation, threadPair, localOnly))
       .catch((error: unknown) =>
         this.logger.error("companion_autonomous_turn_failed", { code: String(error) }),
       );
@@ -1130,6 +5556,7 @@ export class CompanionService {
       this.turnWorkCount > 0 ||
       this.activeIntentTurns.size > 0 ||
       this.activeExecutionTurn !== undefined ||
+      this.recallController !== undefined ||
       this.recoveryFlight !== undefined ||
       this.autonomousRequestCount > 0 ||
       this.hasActiveTask() ||
@@ -1139,13 +5566,674 @@ export class CompanionService {
     );
   }
 
-  private async performAutonomousTurn(reason: AutonomyReason, generation: number): Promise<void> {
+  /**
+   * Accepts a message the owner typed in the WhiteLily desktop app. It enters
+   * exactly the same owner-message path as a chat line typed in Minecraft, so
+   * the same intent routing, task authority and reply delivery apply. Text is
+   * never trusted more because it came from the app: it is still owner chat.
+   * Returns false whenever the message would be dropped instead of becoming
+   * an intent turn, so the desktop app never clears the composer on a lie.
+   */
+  submitOwnerMessage(text: string): boolean {
+    if (!this.running) return false;
+    const singleLine = text.replace(/[\r\n]+/g, " ").trim();
+    if (singleLine.length === 0 || singleLine.length > 4_000) return false;
+    if (
+      singleLine !== "!survival off" &&
+      !isHarvestWithdrawal(text) &&
+      !this.canAdmitOwnerMessage() &&
+      !(this.modelPauseAllowsLocal() && classifyLocalRequest(text))
+    )
+      return false;
+    if (
+      /[\r\n]/u.test(text) &&
+      (this.loggingConsent.waiting ||
+        requestsLogging(singleLine) ||
+        classifyLocalRequest(singleLine) ||
+        requestsFishing(singleLine) ||
+        requestsPlanting(singleLine) ||
+        (this.dependencies.delivery &&
+          interpretDelivery(singleLine, this.currentDeliveryOffer()).kind !== "none") ||
+        isAutonomyCommand(singleLine) ||
+        isHarvestWithdrawal(singleLine))
+    )
+      return false;
+    this.onOwnerMessage(singleLine, "desktop");
+    return true;
+  }
+
+  desktopModelIssue(): ModelIssue | undefined {
+    return this.running && !this.worldInvalidated ? this.lastModelIssue : undefined;
+  }
+
+  private noteModelFailure(error: unknown, reason?: ModelReason): void {
+    const known =
+      reason ??
+      (error instanceof ModelTransportError
+        ? error.reason
+        : isAuthenticationFailure(error)
+          ? "auth"
+          : usageLimitErrorNames.has(errorName(error))
+            ? "quota"
+            : isServiceTermination(error)
+              ? "stopped"
+              : errorName(error) === "CodexInvalidStructureError"
+                ? "invalid"
+                : (networkReason(error) ??
+                  (isTransportFailure(error) ? "unavailable" : undefined)));
+    this.lastModelIssue = known
+      ? { provider: modelProvider(this.selectedModel), reason: known }
+      : undefined;
+  }
+
+  private failureNotice(paused: boolean): string {
+    const issue = this.lastModelIssue;
+    if (issue && issue.provider !== "openai") return gameModelNotice(issue, paused);
+    if (paused && modelProvider(this.selectedModel) !== "openai")
+      return gameModelNotice(
+        { provider: modelProvider(this.selectedModel), reason: "unavailable" },
+        true,
+      );
+    return paused ? unavailableMessage : taskFailureMessage;
+  }
+
+  desktopRecoveryState(): "required" | "recovering" | "failed" | undefined {
+    if (!this.running || this.worldInvalidated || this.dependencies.taskController.current())
+      return undefined;
+    if (this.recoveryFlight) return "recovering";
+    if (this.codexUnhealthyReason === "recovery_required") return "required";
+    if (
+      this.codexUnhealthyReason === "recovery_failed" ||
+      this.codexUnhealthyReason === "model_unavailable"
+    )
+      return "failed";
+    if (this.codexHealthy && this.currentThreadPair() && this.dependencies.mode.snapshot().paused) {
+      return "required";
+    }
+    return undefined;
+  }
+
+  requestDesktopRecovery(): boolean {
+    const state = this.desktopRecoveryState();
+    if (state !== "required" && state !== "failed") return false;
+    void this.recoverSingleFlight(this.generation, undefined, true);
+    return true;
+  }
+
+  adjustOwnerTaskLimits(privateId: string, changes: Partial<TaskLimits>): TaskLimits {
+    const task = this.dependencies.taskController.current();
+    // Delivery, scouting, survival and suspended goals have separate fixed scopes.
+    if (
+      !task ||
+      task.id !== privateId ||
+      !this.adjustableOwnerLease ||
+      !sameTaskLease(task.lease, this.adjustableOwnerLease) ||
+      !this.canAdmitOwnerMessage() ||
+      this.worldInvalidated ||
+      this.dependencies.mode.snapshot().paused ||
+      this.suspendedTaskGoals.length ||
+      this.dependencies.compatibilityVerified?.() !== true ||
+      this.dependencies.safetyPresetAllows?.() !== true ||
+      this.dependencies.confirmations.hasGameActions(task.lease) ||
+      this.questions.snapshot()?.status === "pending"
+    )
+      throw new Error("Task cannot be adjusted");
+    return this.dependencies.taskController.adjustTaskLimits(privateId, changes);
+  }
+
+  submitDesktopConfirmation(text: string): boolean {
+    if (!this.canAdmitOwnerMessage() || /[\r\n]/u.test(text)) return false;
+    const command = parseLocalCommand(text);
+    if (command?.kind !== "allow" && command?.kind !== "deny") return false;
+    const task = this.dependencies.taskController.current();
+    if (
+      !task ||
+      this.decidingConfirmations.has(command.confirmationId) ||
+      !this.dependencies.confirmations.inspectGameAction(command.confirmationId, task.lease).ok
+    )
+      return false;
+    if (this.acceptQuotation(text, "desktop")) return false;
+    this.transcript.append("owner", text);
+    void this.handleCommand(command).catch((error: unknown) =>
+      this.logger.error("desktop_confirmation_failed", { code: errorName(error) }),
+    );
+    return true;
+  }
+
+  /** Whether an owner message submitted now would start an intent turn. */
+  private canAdmitOwnerMessage(): boolean {
+    if (
+      !this.running ||
+      this.recoveryFlight ||
+      !this.codexHealthy ||
+      this.currentThreadPair() === undefined
+    )
+      return false;
+    return (
+      !this.dependencies.mode.snapshot().paused || this.canAcceptFreshWorldInvalidatedOwnerTurn()
+    );
+  }
+
+  /** Records a companion line sent through an ActionExecutor say action. */
+  recordCompanionSay(message: string): void {
+    this.transcript.append("companion", message);
+    if (this.running) this.recentDialogue.append("companion", message, Date.now());
+  }
+
+  /** Recent owner/companion lines, oldest first, for the desktop transcript view. */
+  recentTranscript(): readonly CompanionTranscriptEntry[] {
+    return this.transcript.snapshot();
+  }
+
+  /** Private runtime facts only: not a task lease, permission, or public UI snapshot. */
+  captureLegacyReviewIdle(): () => void {
+    this.assertLegacyReviewIdle();
+    const modeCurrent = this.dependencies.mode.captureAuthorityEpoch();
+    const taskCurrent = this.dependencies.taskController.captureAuthorityEpoch();
+    const epoch = this.legacyReviewEpoch;
+    const generation = this.generation;
+    const worldGeneration = this.worldGeneration;
+    const messageSequence = this.messageSequence;
+    this.assertLegacyReviewIdle();
+    return () => {
+      if (
+        !modeCurrent() ||
+        !taskCurrent() ||
+        this.legacyReviewEpoch !== epoch ||
+        this.generation !== generation ||
+        this.worldGeneration !== worldGeneration ||
+        this.messageSequence !== messageSequence
+      )
+        throw new LegacyMaintenanceReviewError("LEGACY_REVIEW_STALE");
+      try {
+        this.assertLegacyReviewIdle();
+      } catch {
+        throw new LegacyMaintenanceReviewError("LEGACY_REVIEW_STALE");
+      }
+    };
+  }
+
+  private assertLegacyReviewIdle(): void {
+    const unavailable = () => {
+      throw new LegacyMaintenanceReviewError("LEGACY_REVIEW_NOT_IDLE");
+    };
+    try {
+      const mode = this.dependencies.mode.snapshot();
+      if (
+        !this.running ||
+        this.starting ||
+        this.worldInvalidated ||
+        !mode.paused ||
+        mode.taskId !== null ||
+        this.dependencies.taskController.current() !== null ||
+        this.unfinishedTaskSummary !== null ||
+        this.turnWorkCount !== 0 ||
+        this.activeIntentTurns.size !== 0 ||
+        this.activeExecutionTurn !== undefined ||
+        this.recoveryFlight !== undefined ||
+        this.autonomousRequestCount !== 0 ||
+        this.pendingExecutionReplans !== 0 ||
+        this.suspendedTaskGoals.length !== 0 ||
+        this.mergeTimer !== undefined ||
+        this.mergedMessages.length !== 0 ||
+        this.questionPreparation !== undefined ||
+        this.questions.snapshot()?.status === "pending" ||
+        this.dependencies.executor.isBusy()
+      )
+        unavailable();
+      const snapshot = this.dependencies.actionQueue.snapshot();
+      if (
+        !Array.isArray(snapshot.items) ||
+        snapshot.items.some((item) => !["completed", "failed", "cancelled"].includes(item.status))
+      )
+        unavailable();
+    } catch {
+      unavailable();
+    }
+  }
+
+  queueExecutionContext(): QueuedActionExecutionContext | null {
+    const task = this.dependencies.taskController.current();
+    if (!task) return null;
+    return {
+      taskLease: { ...task.lease },
+      worldGeneration: this.worldGeneration,
+    };
+  }
+
+  /** Internal live task provenance; persistence never reactivates physical authority. */
+  resourceExecutionContext():
+    | (Omit<TrustedResourceActionContext, "worldId" | "ownerRevision" | "plantingAuthorized"> & {
+        deadlineAt: number;
+      })
+    | null {
+    if (!this.running || this.worldInvalidated || this.isWaitingForOwner()) return null;
+    const task = this.dependencies.taskController.current();
+    if (!task || !this.dependencies.taskController.isLeaseLive(task.lease)) return null;
+    return {
+      taskLease: { ...task.lease },
+      worldGeneration: this.worldGeneration,
+      goalId: task.id,
+      deadlineAt: task.lease.startedAt + task.disclosure.limits.maxDurationMs,
+      goalMode: task.disclosure.goalMode ?? "normal_harvest",
+      allowedActions: [...task.disclosure.expectedActions],
+      remainingBudget: taskBudgetView(this.dependencies.taskController.budgetSnapshot(), Date.now())
+        .remaining,
+    };
+  }
+
+  resourceWorldGeneration(): number {
+    return this.worldGeneration;
+  }
+
+  craftingProgress(request: CraftingPlanRequest, turnLease: string): CraftingPlanProgress {
+    const task = this.dependencies.taskController.current();
+    const lease = this.dependencies.budget.currentTaskLease(turnLease);
+    const authority = this.questionTurnAuthority;
+    if (
+      !this.running ||
+      this.worldInvalidated ||
+      !task ||
+      !lease ||
+      !authority ||
+      !sameTaskLease(task.lease, lease) ||
+      authority.taskId !== task.id ||
+      authority.turnLease !== turnLease ||
+      authority.worldGeneration !== this.worldGeneration ||
+      authority.generation !== this.generation ||
+      authority.messageSequence !== this.messageSequence ||
+      authority.ownerRevision !== (this.dependencies.ownerIdentity?.snapshot().revision ?? 0)
+    )
+      throw new Error("RESOURCE_REFERENCE_STALE");
+    if (request.origin === "have") return { confirmedCraftCount: null };
+    const goal = task.disclosure.resourceGoal;
+    if (
+      !goal ||
+      goal.origin !== request.origin ||
+      goal.count !== request.count ||
+      goal.itemName.replace(/^minecraft:/, "") !== request.itemName.replace(/^minecraft:/, "")
+    )
+      throw new Error("RESOURCE_PLAN_GOAL_MISMATCH");
+    const evidence = this.resourceGoalEvidence;
+    if (!evidence?.scope) return { confirmedCraftCount: null };
+    try {
+      if (!evidence.owner.isLive() || !evidence.port.isCurrentGoal(evidence.scope))
+        return { confirmedCraftCount: null };
+      const count = evidence.port.confirmedCraftCount(evidence.scope, request.itemName);
+      if (
+        this.resourceGoalEvidence !== evidence ||
+        !evidence.port.isCurrentGoal(evidence.scope) ||
+        !Number.isSafeInteger(count) ||
+        count < 0
+      )
+        return { confirmedCraftCount: null };
+      return { confirmedCraftCount: count };
+    } catch {
+      return { confirmedCraftCount: null };
+    }
+  }
+
+  private retireResourceGoalEvidence(): void {
+    const binding = this.resourceGoalEvidence;
+    this.resourceGoalEvidence = undefined;
+    if (binding?.scope) binding.port.invalidateGoal(binding.scope);
+  }
+
+  private observeExperienceAction(event: AttributedActionResult): void {
+    const trace = this.taskExperience;
+    if (
+      !trace ||
+      !event.taskLease ||
+      !sameTaskLease(trace.lease, event.taskLease) ||
+      trace.worldGeneration !== event.worldGeneration ||
+      trace.worldGeneration !== this.worldGeneration
+    )
+      return;
+    delete trace.verified;
+    if (trace.actions.length >= 128) {
+      trace.complete = false;
+      trace.overflowed = true;
+      return;
+    }
+    const action = event.action;
+    if (action.kind === "transfer_item") {
+      trace.complete = false;
+      return;
+    }
+    const step: ExperienceStep = { kind: action.kind };
+    if ("itemName" in action) step.itemName = action.itemName.replace(/^minecraft:/, "");
+    if ("count" in action) step.count = action.count;
+    const reason =
+      event.result.status === "failed" ? event.result.reason.replace(/^Error: /, "") : "";
+    const methodFailure =
+      (step.kind === "craft_item" && reason === `no craftable recipe for ${step.itemName}`) ||
+      [
+        "missing supported fuel for smelting",
+        "crop is not mature",
+        "target block is not wheat",
+        "RESOURCE_SEEDS_UNAVAILABLE",
+        "RESOURCE_PLANT_PREREQUISITE_CHANGED",
+        "RESOURCE_PLOT_REPLACED",
+      ].includes(reason);
+    trace.actions.push({ step, status: event.result.status, methodFailure });
+    if (event.result.status !== "completed") trace.complete = false;
+  }
+
+  private prepareVerifiedExperience(
+    task: ActiveTask,
+    verification: GoalVerification,
+    chainIdle: boolean,
+    confirmedCraftCount: number,
+  ): void {
+    const trace = this.taskExperience;
+    if (
+      !trace ||
+      !sameTaskLease(trace.lease, task.lease) ||
+      !trace.complete ||
+      !chainIdle ||
+      confirmedCraftCount <= 0 ||
+      verification.status !== "completed" ||
+      trace.gameVersion !== this.dependencies.verifiedGameVersion?.()
+    )
+      return;
+    const itemName = trace.goal.itemName.replace(/^minecraft:/, "");
+    // A holding goal can already be satisfied before any action. Only a related
+    // production step can establish a reusable production method in this version.
+    if (!trace.actions.some(({ step }) => step.kind === "craft_item" && step.itemName === itemName))
+      return;
+    trace.verified = {
+      taskId: trace.taskId,
+      resourceGoal: { ...trace.goal },
+      gameVersion: trace.gameVersion,
+      skillVersion: EXPERIENCE_SKILL_VERSION,
+      verification: structuredClone(verification),
+      steps: trace.actions.map(({ step }) => ({ ...step })),
+      resultChain: {
+        taskId: trace.taskId,
+        complete: true,
+        completedActionCount: trace.actions.length,
+      },
+    };
+  }
+
+  private finishExperience(reason: TaskStopReason, lease?: TaskLease): void {
+    const trace = this.taskExperience;
+    const store = this.dependencies.verifiedExperiences;
+    if (!trace || (lease && !sameTaskLease(trace.lease, lease))) return;
+    this.taskExperience = undefined;
+    if (!store) return;
+    const completed = reason === "completed" && trace.complete && trace.verified !== undefined;
+    const matching = (trace.overflowed ? [] : trace.candidates).filter(
+      (candidate) =>
+        trace.actions.length > 0 &&
+        trace.actions.length <= candidate.steps.length &&
+        trace.actions.every(({ step }, index) => {
+          const expected = candidate.steps[index]!;
+          return step.kind === expected.kind && step.itemName === expected.itemName;
+        }),
+    );
+    const candidate =
+      matching.find((entry) => entry.steps.length === trace.actions.length) ?? matching[0];
+    let outcome: ExperienceUse["outcome"] = "interrupted";
+    if (completed && candidate?.steps.length === trace.actions.length) outcome = "verified_success";
+    else if (reason === "model_unavailable" || reason === "failed") outcome = "service_unavailable";
+    if (reason === "failed" && trace.actions.at(-1)?.methodFailure) outcome = "method_failure";
+    this.experiencePersistenceTail = this.experiencePersistenceTail.then(async () => {
+      if (completed) {
+        try {
+          const result = await store.commitVerified(trace.verified!);
+          if (result === "capacity" || result === "rejected")
+            this.reportExperienceFailure("verified_experience_write_failed", result);
+        } catch (error) {
+          this.reportExperienceFailure("verified_experience_write_failed", errorName(error));
+        }
+      }
+      if (candidate) {
+        try {
+          const result = await store.recordUse({
+            experienceId: candidate.id,
+            taskId: trace.taskId,
+            outcome,
+          });
+          if (result === "unavailable")
+            this.reportExperienceFailure("verified_experience_use_failed", result);
+        } catch (error) {
+          this.reportExperienceFailure("verified_experience_use_failed", errorName(error));
+        }
+      }
+    });
+  }
+
+  private reportExperienceFailure(event: string, code: string): void {
+    try {
+      void Promise.resolve(this.logger.error(event, { code })).catch(() => undefined);
+    } catch {
+      // Optional experience diagnostics must not change an already verified task result.
+    }
+  }
+
+  private liveCraftScope(task: ActiveTask): GoalEvidenceScope | undefined {
+    const evidence = this.resourceGoalEvidence;
+    if (!evidence?.scope || !evidence.port.reviseGoalQuantity) return;
+    try {
+      if (
+        sameTaskLease(task.lease, evidence.owner.taskLease) &&
+        evidence.owner.isLive() &&
+        evidence.port.isCurrentGoal(evidence.scope) &&
+        this.resourceGoalEvidence === evidence
+      )
+        return evidence.scope;
+    } catch {
+      // An unreachable or invalidated receipt must not reset verified progress.
+    }
+    return;
+  }
+
+  /** Long-lived task ownership, deliberately independent of model-turn/message stamps. */
+  private bindResourceGoalEvidence(
+    task: ActiveTask,
+    revisionFrom?: GoalEvidenceScope,
+  ): GoalEvidenceScope | undefined {
+    const resourceGoal = task.disclosure.resourceGoal;
+    const previous = this.resourceGoalEvidence;
+    if (!resourceGoal) {
+      this.retireResourceGoalEvidence();
+      return;
+    }
+    let port: ResourceEvidencePort | undefined;
+    try {
+      port = this.dependencies.minecraft.getResourceEvidence?.();
+    } catch {
+      /* Unsupported stays unverified. */
+    }
+    if (!port) {
+      this.retireResourceGoalEvidence();
+      return;
+    }
+    const worldGeneration = this.worldGeneration;
+    const ownerRevision = this.dependencies.ownerIdentity?.snapshot().revision ?? 0;
+    const deadlineAt = task.lease.startedAt + task.disclosure.limits.maxDurationMs;
+    const goalKey = JSON.stringify(resourceGoal);
+    if (
+      previous &&
+      previous.port === port &&
+      sameTaskLease(previous.owner.taskLease, task.lease) &&
+      previous.owner.goalId === task.id &&
+      previous.owner.worldGeneration === worldGeneration &&
+      previous.owner.ownerRevision === ownerRevision &&
+      previous.owner.deadlineAt === deadlineAt &&
+      JSON.stringify(previous.owner.resourceGoal) === goalKey
+    )
+      return revisionFrom ? undefined : previous.scope;
+    if (revisionFrom) {
+      if (previous?.scope !== revisionFrom || previous.port !== port) return;
+    } else this.retireResourceGoalEvidence();
+    const binding: NonNullable<CompanionService["resourceGoalEvidence"]> = {
+      port,
+      scope: undefined,
+      owner: {
+        goalId: task.id,
+        taskLease: Object.freeze({ ...task.lease }),
+        worldGeneration,
+        ownerRevision,
+        deadlineAt,
+        resourceGoal: Object.freeze({ ...resourceGoal }),
+        isLive: () => {
+          if (
+            this.resourceGoalEvidence !== binding ||
+            !this.running ||
+            this.worldInvalidated ||
+            this.worldGeneration !== worldGeneration ||
+            (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) !== ownerRevision ||
+            this.dependencies.minecraft.getResourceEvidence?.() !== port
+          )
+            return false;
+          const current = this.dependencies.taskController.current();
+          const now = Date.now();
+          return (
+            !!current &&
+            sameTaskLease(current.lease, task.lease) &&
+            current.id === task.id &&
+            JSON.stringify(current.disclosure.resourceGoal) === goalKey &&
+            current.lease.startedAt + current.disclosure.limits.maxDurationMs === deadlineAt &&
+            Number.isFinite(now) &&
+            now >= task.lease.startedAt &&
+            now < deadlineAt &&
+            this.dependencies.taskController.isLeaseLive(task.lease)
+          );
+        },
+      },
+    };
+    this.resourceGoalEvidence = binding;
+    try {
+      binding.scope = revisionFrom
+        ? port.reviseGoalQuantity!(revisionFrom, binding.owner)
+        : port.bindGoal(binding.owner);
+      if (this.resourceGoalEvidence === binding) return binding.scope;
+      port.invalidateGoal(binding.scope);
+    } catch {
+      if (this.resourceGoalEvidence === binding) this.retireResourceGoalEvidence();
+      if (revisionFrom) port.invalidateGoal(revisionFrom);
+    }
+    return;
+  }
+  private isResourceGoalCurrent(task: ActiveTask, stamp: IntentStamp): boolean {
+    return this.isIntentCurrent(stamp) && this.isTaskLeaseCurrent(task);
+  }
+
+  private isTaskLeaseCurrent(task: ActiveTask): boolean {
+    const current = this.dependencies.taskController.current();
+    if (!current || !sameTaskLease(current.lease, task.lease)) return false;
+    const now = Date.now();
+    if (
+      !Number.isFinite(now) ||
+      now < task.lease.startedAt ||
+      now - task.lease.startedAt >= task.disclosure.limits.maxDurationMs
+    ) {
+      this.dependencies.taskController.stop("timeout");
+      return false;
+    }
+    return true;
+  }
+  private async verifyCompletedResourceGoal(
+    task: ActiveTask,
+    stamp: IntentStamp,
+  ): Promise<
+    | { verification: GoalVerification; outstandingPlots: number; confirmedCraftCount: number }
+    | undefined
+  > {
+    const current = () => this.isResourceGoalCurrent(task, stamp);
+    const evidence = this.resourceGoalEvidence;
+    this.dependencies.actionRunner.suspend(task.lease, "verifying_resource_goal");
+    this.dependencies.actionQueue.cancelTask(task.lease, "verifying_resource_goal");
+    try {
+      await this.dependencies.actionRunner.waitForIdle();
+      await this.dependencies.executor.waitForIdle();
+      if (!current()) return undefined;
+      const observationStartedAt = Date.now();
+      const inventoryWorldGeneration = this.worldGeneration;
+      const reader = this.dependencies.minecraft.getResourceReader?.();
+      if (!reader) throw new Error("RESOURCE_QUERY_UNAVAILABLE");
+      const inventory = await reader.inventory(new AbortController().signal);
+      if (!current()) return undefined;
+      const maintenance = await this.dependencies.resourceMaintenance?.view();
+      if (!current()) return undefined;
+      const outstandingPlots = maintenance?.outstandingPlots ?? 0;
+      const confirmedCraftCount =
+        evidence?.scope && evidence === this.resourceGoalEvidence
+          ? evidence.port.confirmedCraftCount(
+              evidence.scope,
+              task.disclosure.resourceGoal!.itemName,
+            )
+          : 0;
+      return {
+        verification: verifyGoalEvidence({
+          resourceGoal: task.disclosure.resourceGoal ?? null,
+          currentWorldGeneration: this.worldGeneration,
+          inventoryWorldGeneration,
+          inventory,
+          confirmedCraftCount,
+          outstandingPlots,
+          maintenanceAvailable: maintenance?.status === "ready",
+          observationStartedAt,
+          now: Date.now(),
+        }),
+        outstandingPlots,
+        confirmedCraftCount,
+      };
+    } catch {
+      if (!current()) return undefined;
+      return {
+        verification: {
+          status: "unverified",
+          itemGoalMet: false,
+          maintenanceGoalMet: false,
+          reasonCodes: ["RESOURCE_GOAL_EVIDENCE_UNAVAILABLE"],
+        },
+        outstandingPlots: 0,
+        confirmedCraftCount: 0,
+      };
+    }
+  }
+
+  private async ambientDialogue(
+    reason: AutonomyReason,
+    generation: number,
+    publication: AutonomousPublicationScope,
+  ) {
+    const world = await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername());
+    if (!publication.isLive()) return;
+    const evidence = JSON.stringify([
+      reason,
+      generation,
+      this.worldGeneration,
+      this.messageSequence,
+      world.health,
+      world.food,
+      world.weather,
+      world.nearbyHostiles,
+      world.inventorySummary,
+    ]);
+    const dialogue = await this.dialogueContext("self", this.lastAmbientEvidence !== evidence);
+    if (!publication.isLive()) return;
+    publication.muted = !dialogue.hasNewEvidence || dialogue.preferences.proactive === "quiet";
+    publication.evidence = evidence;
+    return { dialogue, world };
+  }
+
+  private async performAutonomousTurn(
+    reason: AutonomyReason,
+    generation: number,
+    threadPair: CodexThreadPair,
+    localOnly: boolean,
+  ): Promise<void> {
+    const publication = this.autonomousPublicationScope(generation, threadPair);
     this.turnWorkCount += 1;
     try {
       if (!this.isCurrent(generation) || !this.executionThreadId) return;
       const state = this.dependencies.mode.snapshot();
       if (state.mode === "friend" || state.paused) return;
-      if (this.hasActiveTask()) return;
+      if (this.hasActiveTask() || this.hasPendingOwnerDecision()) return;
       const ownerOnline = await this.dependencies.minecraft.isOwnerOnline(
         this.dependencies.ownerUsername(),
       );
@@ -1192,36 +6280,80 @@ export class CompanionService {
             })
       )
         return;
-      if (!this.isCurrent(generation)) return;
+      if (!publication.isLive()) return;
       const permitsTools = state.mode === "autonomous";
+      if (permitsTools && this.dependencies.survival) {
+        if (localOnly && reason === "nearby_threat" && !this.dependencies.survival.canRetreat?.())
+          return;
+        const result = await this.dependencies.survival.run(reason, publication.isLive);
+        if (result) {
+          if (!result.reply || !publication.isLive()) return;
+          const safetyNotice =
+            result.status === "unknown" ||
+            result.reason === "danger" ||
+            result.reason === "low_health";
+          if (!safetyNotice) {
+            if (localOnly) return;
+            try {
+              if (!(await this.ambientDialogue(reason, generation, publication))) return;
+            } catch {
+              // Don't speak if we couldn't check the owner's preferences or current evidence.
+              return;
+            }
+          }
+          await this.sendOutcomeReply(result.reply, generation, true, "chat", publication);
+          return;
+        }
+      }
+      // No grant, no controller or a mode change must never turn a local check into a model call.
+      if (localOnly) return;
       const disclosure = permitsTools ? autonomousMicroTaskDisclosure(reason) : undefined;
       let prompt: string;
       try {
+        const context = await this.ambientDialogue(reason, generation, publication);
+        if (!context) return;
+        const { dialogue, world } = context;
         prompt = buildCompanionAutonomousTurn({
+          dialogue,
           mode: this.dependencies.mode.getMode(),
           profile: this.dependencies.mode.getProfile(),
           reason,
-          world: await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername()),
+          world,
           memories: (await this.searchMemories(reason)).slice(0, 8),
         });
       } catch (error) {
-        await this.failTaskOnly(generation, error, taskFailureMessage);
+        await this.failTaskOnly(generation, error, publication);
         return;
       }
-      const outcome = await this.resolveOutcome(prompt, generation, undefined, disclosure, {
-        toolsEnabled: permitsTools,
-        taskForbidden: true,
-        repairPrompt:
-          state.mode === "balanced"
-            ? balancedRepairPrompt(allowedProactiveKinds)
-            : autonomousRepairPrompt,
-        ...(state.mode === "balanced" ? { allowedProactiveKinds } : {}),
-        ...(permitsTools ? { allowedToolActions: autonomousMicroToolActions } : {}),
-      });
-      if (!outcome || !this.isCurrent(generation)) return;
-      await this.persistOutcome(outcome, generation);
-      if (!this.isCurrent(generation)) return;
-      await this.sendOutcomeReply(outcome.reply, generation, true, outcome.proactiveKind ?? "chat");
+      if (!publication.isLive()) return;
+      const outcome = await this.resolveOutcome(
+        prompt,
+        generation,
+        undefined,
+        disclosure,
+        {
+          toolsEnabled: permitsTools,
+          taskForbidden: true,
+          repairPrompt:
+            state.mode === "balanced"
+              ? balancedRepairPrompt(allowedProactiveKinds)
+              : autonomousRepairPrompt,
+          ...(state.mode === "balanced" ? { allowedProactiveKinds } : {}),
+          ...(permitsTools ? { allowedToolActions: autonomousMicroToolActions } : {}),
+          publication,
+        },
+        threadPair,
+      );
+      if (!outcome || !publication.isLive()) return;
+      await this.persistOutcome(outcome, publication.isLive);
+      if (publication.muted || !publication.isLive()) return;
+      await this.sendOutcomeReply(
+        outcome.reply,
+        generation,
+        true,
+        outcome.proactiveKind ?? "chat",
+        publication,
+      );
     } finally {
       this.turnWorkCount -= 1;
     }
@@ -1238,7 +6370,9 @@ export class CompanionService {
       readonly allowedToolActions?: readonly ToolActionKind[];
       readonly repairPrompt?: string;
       readonly allowedProactiveKinds?: readonly ProactiveKind[];
+      readonly publication?: AutonomousPublicationScope;
     } = {},
+    threadPair?: CodexThreadPair,
   ): Promise<CompanionTurnOutcome | undefined> {
     let outcome: CompanionTurnOutcome | undefined;
     let task: ActiveTask | undefined;
@@ -1249,6 +6383,10 @@ export class CompanionService {
           disclosure,
           this.dependencies.requestedTaskLimits,
         );
+        // World defaults may tighten an internal micro-task, never expand its declared bounds.
+        for (const key of taskLimitKeys) {
+          prepared.limits[key] = Math.min(prepared.limits[key], disclosure.limits[key]);
+        }
         if (!this.isCurrent(generation)) return undefined;
         this.locallyContainedTaskLeaseKey = undefined;
         task = this.dependencies.taskController.start(prepared, prepared.limits);
@@ -1259,29 +6397,47 @@ export class CompanionService {
           attempt === 0 ? prompt : (options.repairPrompt ?? repairPrompt),
           generation,
           true,
+          // Keep the original task deadline, but never grant tools for a format correction.
           task,
-          options.toolsEnabled ?? true,
-          options.allowedToolActions,
+          attempt === 0 && (options.toolsEnabled ?? true),
+          attempt === 0 ? options.allowedToolActions : undefined,
+          undefined,
+          threadPair,
+          options.publication,
         );
         if (!result) return undefined;
-        const parsed = companionTurnOutcomeSchema.safeParse(this.parseJson(result.text));
-        if (
-          !parsed.success ||
-          (options.taskForbidden === true && parsed.data.task !== null) ||
-          (options.allowedProactiveKinds !== undefined &&
-            (parsed.data.proactiveKind === null ||
-              parsed.data.proactiveKind === undefined ||
-              !options.allowedProactiveKinds.includes(parsed.data.proactiveKind))) ||
-          !this.memoryCandidatesValid(parsed.data, ownerText)
+        const json = this.parseJson(result.text);
+        const parsed = companionTurnOutcomeSchema.safeParse(json);
+        let reason: "invalid_json" | "schema" | "task_forbidden" | "proactive_kind" | "memory";
+        if (!parsed.success) reason = json === undefined ? "invalid_json" : "schema";
+        else if (options.taskForbidden === true && parsed.data.task !== null)
+          reason = "task_forbidden";
+        else if (
+          options.allowedProactiveKinds !== undefined &&
+          (parsed.data.proactiveKind === null ||
+            parsed.data.proactiveKind === undefined ||
+            !options.allowedProactiveKinds.includes(parsed.data.proactiveKind))
         )
-          continue;
-        outcome = parsed.data;
-        break;
+          reason = "proactive_kind";
+        else if (!this.memoryCandidatesValid(parsed.data, ownerText)) reason = "memory";
+        else {
+          outcome = parsed.data;
+          break;
+        }
+        if (task) {
+          try {
+            void this.logger
+              .info?.("autonomous_outcome_rejected", { attempt: attempt + 1, reason })
+              .catch(() => undefined);
+          } catch {
+            // Diagnostics must not affect repair or task cleanup.
+          }
+        }
       }
       if (!outcome) {
         const error = new Error();
         error.name = "CodexInvalidStructureError";
-        await this.failTaskOnly(generation, error, taskFailureMessage);
+        await this.failTaskOnly(generation, error, options.publication);
         task = undefined;
         return undefined;
       }
@@ -1292,7 +6448,7 @@ export class CompanionService {
         this.dependencies.taskController.stop("failed");
         task = undefined;
       }
-      await this.failTaskOnly(generation, error, taskFailureMessage);
+      await this.failTaskOnly(generation, error, options.publication);
       return undefined;
     } finally {
       if (task && this.dependencies.taskController.current()?.id === task.id) {
@@ -1306,31 +6462,102 @@ export class CompanionService {
     }
   }
 
+  // This is a check on chat output, never a reason to open, resume or settle a task.
+  private async sendChatReply(text: string, reply: string, stamp: IntentStamp): Promise<void> {
+    const lines = text.split("\n");
+    if (!lines.every(asksWalkArrival) || !this.isIdleDialogue(stamp)) {
+      this.lastWalk = undefined;
+      return this.sendOwnerReply(reply, stamp);
+    }
+    const walk = this.lastWalk;
+    const unknown = "我现在还不能确认是否到达。";
+    if (
+      !walk ||
+      walk.nextMessage !== stamp.messageSequence - lines.length + 1 ||
+      walk.ownerRevision !== stamp.ownerRevision ||
+      walk.contextEpoch !== stamp.contextEpoch ||
+      walk.worldGeneration !== stamp.worldGeneration ||
+      Date.now() >= walk.expiresAt ||
+      !walk.handoff.isCurrent()
+    ) {
+      this.lastWalk = undefined;
+      return this.sendOwnerReply(claimsArrival(reply) ? unknown : reply, stamp);
+    }
+    const here = await this.observeWalkArrival(walk.destination);
+    if (
+      this.lastWalk !== walk ||
+      !this.isIntentCurrent(stamp) ||
+      !walk.handoff.isCurrent() ||
+      !this.isIdleDialogue(stamp)
+    )
+      return;
+    walk.nextMessage = stamp.messageSequence + 1;
+    return this.sendOwnerReply(
+      here && Date.now() < walk.expiresAt ? "我现在就在刚才指定的地点附近。" : unknown,
+      stamp,
+    );
+  }
+
+  private sendOwnerReply(reply: string, stamp: IntentStamp): Promise<void> {
+    return this.sendOutcomeReply(reply, stamp.generation, false, "chat", undefined, stamp);
+  }
+
   private async sendOutcomeReply(
     reply: string,
     generation: number,
     proactive: boolean,
     proactiveKind: ProactiveKind = "chat",
+    publication?: AutonomousPublicationScope,
+    owner?: IntentStamp,
   ): Promise<void> {
     if (!reply || !this.isCurrent(generation)) return;
-    const publicReply = containsInternalModelDisclosure(reply) ? filteredModelReply : reply;
+    if (publication && (!publication.isLive() || publication.published.has(reply))) return;
+    const screened = publicModelSpeech(reply, !proactive && owner?.coordinatesRequested === true);
+    const line = reflowModelReply(screened);
+    let publicReply =
+      claimsItemHandoff(line) || (line !== screened && claimsItemHandoff(screened))
+        ? this.dependencies.delivery
+          ? "还没有核实交付结果。你可以直接告诉我要交付的物品和数量。"
+          : "我现在没法把物品直接交给你，拿在手上也不会进你的背包。"
+        : line;
+    if (
+      this.dependencies.delivery &&
+      /我现在没法把(?:东西|物品)(?:直接)?(?:递给你|扔给你捡)/u.test(publicReply)
+    )
+      publicReply = "请直接说物品和数量，比如“给我两条熟鳕鱼”或“把三块泥土放进最近的箱子”。";
+    // Validate all chunks before publishing even the first part of a reply.
+    let chunks = splitForMinecraft(publicReply);
+    if (chunks.some(looksLikeChatCommand)) {
+      publicReply = taskFailureMessage;
+      chunks = [publicReply];
+    }
     if (proactive) {
-      if (
-        this.dependencies.mode.getMode() === "friend" ||
-        !this.dependencies.autonomy.canSendProactively(proactiveKind)
-      ) {
+      if (!this.canPublishProactively(proactiveKind, publication)) {
         return;
       }
     }
     let marked = false;
-    for (const chunk of splitForMinecraft(publicReply)) {
-      if (!this.isCurrent(generation)) return;
+    const epoch = this.memoryReset;
+    for (const chunk of chunks) {
+      if (
+        !this.isCurrent(generation) ||
+        (owner && !this.isIntentCurrent(owner)) ||
+        (publication && !this.canPublishProactively(proactiveKind, publication))
+      )
+        return;
       await this.dependencies.minecraft.say(chunk);
+      this.transcript.append("companion", chunk);
       if (proactive && !marked) {
-        this.dependencies.autonomy.markProactiveChat();
+        if (publication) {
+          if (!publication.isLive()) return;
+          this.markPublication(publication, proactiveKind);
+        } else this.dependencies.autonomy.markProactiveChat();
         marked = true;
       }
     }
+    // Only quote delivered speech. Screen the whole utterance, never a split credential.
+    if (this.isCurrent(generation) && epoch === this.memoryReset)
+      this.recentDialogue.append("companion", publicReply, Date.now());
   }
 
   private async sendAttempt(
@@ -1342,72 +6569,237 @@ export class CompanionService {
     toolsEnabled: boolean,
     allowedToolActions?: readonly ToolActionKind[],
     isApplicable: () => boolean = () => true,
+    threadPair?: CodexThreadPair,
+    publication?: AutonomousPublicationScope,
+    coordinatesRequested = false,
+    localFollowUp?: LocalFollowUp,
   ): Promise<CodexTurnResult | undefined> {
     if (role === "intent" && toolsEnabled) {
       throw new Error("intent turns cannot enable tools");
     }
-    const threadId = role === "intent" ? this.intentThreadId : this.executionThreadId;
-    const isAttemptCurrent = () => this.isCurrent(generation) && isApplicable();
+    const pair = threadPair ?? this.currentThreadPair();
+    if (
+      this.memoryPublication !== this.memoryReset ||
+      pair?.intentThreadId !== this.intentThreadId ||
+      pair?.executionThreadId !== this.executionThreadId
+    )
+      return undefined;
+    const threadId = role === "intent" ? pair?.intentThreadId : pair?.executionThreadId;
+    let expired = false;
+    const isAttemptCurrent = () => !expired && this.isCurrent(generation) && isApplicable();
     if (!threadId || !isAttemptCurrent()) return undefined;
+    if (toolsEnabled && this.isWaitingForOwner()) return undefined;
     let cancel!: () => void;
     const cancelled = new Promise<undefined>((resolve) => {
       cancel = () => resolve(undefined);
     });
     const attemptThreadId = threadId;
-    const active: ActiveTurn = { generation, threadId: attemptThreadId, cancel };
+    const usageRecoveryProbe = this.dependencies.codex.captureUsageRecovery?.();
+    const active: ActiveTurn = {
+      generation,
+      threadId: attemptThreadId,
+      cancel: () => {
+        // Freeze the phase before cancellation causes tool cleanup callbacks to run.
+        deadline.close();
+        cancel();
+      },
+    };
     if (trackAsActive) {
       if (role === "intent") this.activeIntentTurns.add(active);
       else this.activeExecutionTurn = active;
     }
+    const deadline = new TurnDeadline(
+      role,
+      task ? task.lease.startedAt + task.disclosure.limits.maxDurationMs : undefined,
+      () => {
+        if (!isAttemptCurrent()) {
+          cancel();
+          return;
+        }
+        expired = true;
+        const info = deadline.metrics();
+        if (!publication) {
+          this.lastModelIssue = {
+            provider: modelProvider(this.selectedModel),
+            reason: "timeout",
+            seconds: Math.max(
+              0,
+              Math.min(86400, Math.round((info.queuedMs + info.modelWaitMs) / 1000)),
+            ),
+          };
+        }
+        if (role === "execution" && this.activeExecutionTurn === active)
+          this.activeExecutionTurn = undefined;
+        if (role === "intent") this.activeIntentTurns.delete(active);
+        this.interruptTurn(active);
+        if (task && this.dependencies.taskController.isLeaseLive(task.lease)) {
+          this.dependencies.taskController.stop("timeout");
+        }
+        void this.logger.error("model_wait_timeout", { role, ...info }).catch(() => undefined);
+        if (
+          !publication &&
+          this.codexHealthy &&
+          this.running &&
+          !this.dependencies.mode.snapshot().paused
+        ) {
+          const issue = this.lastModelIssue;
+          void this.say(
+            issue
+              ? gameModelNotice(issue, false) + "这次请求已停止。"
+              : "等待模型超时，这次请求已停止。",
+          ).catch(() => undefined);
+        }
+      },
+    );
+    let exitTools: (() => void) | undefined;
+    let exitActions: (() => void) | undefined;
     let budgetStarted = false;
+    let speechAttempt: CompanionService["speechAttempt"];
     try {
       if (task && this.dependencies.taskController.current()?.id !== task.id) {
         return undefined;
       }
+      if (task && role === "execution" && toolsEnabled) this.bindResourceGoalEvidence(task);
       let turnText = prompt;
       if (toolsEnabled) {
+        this.queryReport = undefined;
         const toolLease = this.dependencies.budget.begin(task?.lease, {
           ...(allowedToolActions === undefined ? {} : { allowedActions: allowedToolActions }),
         });
+        if (task)
+          this.questionTurnAuthority = {
+            turnLease: toolLease,
+            taskId: task.id,
+            generation: this.generation,
+            messageSequence: this.messageSequence,
+            ownerRevision: this.dependencies.ownerIdentity?.snapshot().revision ?? 0,
+            worldGeneration: this.worldGeneration,
+          };
         budgetStarted = true;
+        exitTools = this.dependencies.budget.observeTools(toolLease, () => deadline.enterTool());
+        if (task)
+          exitActions = this.dependencies.executor.observeRunning((lease) => {
+            if (sameTaskLease(task.lease, lease)) return deadline.enterTool();
+          });
+        speechAttempt = {
+          turnLease: toolLease,
+          taskLease: task?.lease,
+          isLive: () =>
+            isAttemptCurrent() &&
+            this.activeExecutionTurn === active &&
+            (publication === undefined || publication.isLive()),
+          scope: publication,
+          coordinatesRequested: !publication && coordinatesRequested,
+        };
+        this.speechAttempt = speechAttempt;
         turnText = attachToolLease(prompt, toolLease, task?.lease.id, allowedToolActions);
       }
-      const original = this.dependencies.codex.sendTurn(attemptThreadId, turnText, (turnId) => {
-        const trackedActive =
-          role === "intent"
-            ? this.activeIntentTurns.has(active)
-            : this.activeExecutionTurn === active;
-        if (!isAttemptCurrent() || (trackAsActive && !trackedActive)) {
-          void this.dependencies.codex
-            .interrupt(attemptThreadId, turnId)
-            .catch((error: unknown) =>
-              this.logger.error("codex_interrupt_failed", { code: String(error) }),
-            );
-          return;
-        }
-        active.turnId = turnId;
-      });
+      if (!deadline.start()) return undefined;
+      const original = this.dependencies.codex.sendTurn(
+        attemptThreadId,
+        turnText,
+        (turnId) => {
+          deadline.acknowledge();
+          const trackedActive =
+            role === "intent"
+              ? this.activeIntentTurns.has(active)
+              : this.activeExecutionTurn === active;
+          if (!isAttemptCurrent() || (trackAsActive && !trackedActive)) {
+            void this.dependencies.codex
+              .interrupt(attemptThreadId, turnId)
+              .catch((error: unknown) =>
+                this.logger.error("codex_interrupt_failed", { code: String(error) }),
+              );
+            return;
+          }
+          active.turnId = turnId;
+        },
+        localFollowUp,
+      );
       const result = await Promise.race([original, cancelled]);
+      deadline.close(result?.status === "completed");
       if (!result) return undefined;
       if (!isAttemptCurrent()) return undefined;
+      delete active.turnId;
       this.consecutiveTransportFailures = 0;
       if (result.status !== "completed") {
+        const reason =
+          result.modelReason ??
+          (result.failureKind === "usage_limit"
+            ? "quota"
+            : result.failureKind === "server_overloaded"
+              ? "busy"
+              : undefined);
+        if (!this.codexHealthy && this.recoveryFlight && role === "execution") {
+          this.noteModelFailure(undefined, reason);
+          return result;
+        }
+        if (
+          result.status === "failed" &&
+          result.failureKind === "server_overloaded" &&
+          role === "execution" &&
+          task &&
+          this.dependencies.taskController.current()?.id === task.id &&
+          this.queueExecutionReplanAfterModelOverload(task.lease)
+        ) {
+          return undefined;
+        }
+        this.consecutiveModelOverloadFailures = 0;
+        if (
+          result.status === "interrupted" &&
+          role === "execution" &&
+          task &&
+          this.dependencies.taskController.current()?.id === task.id
+        ) {
+          this.queueExecutionReplanAfterModelInterruption(task.lease);
+          return undefined;
+        }
         if (trackAsActive && this.codexHealthy) {
           const error = new Error();
           error.name =
-            result.status === "interrupted" ? "CodexTurnInterruptedError" : "CodexTurnFailedError";
-          await this.handleCodexFailure(generation, error);
+            result.failureKind === "usage_limit"
+              ? "CodexUsageLimitError"
+              : result.status === "interrupted"
+                ? "CodexTurnInterruptedError"
+                : "CodexTurnFailedError";
+          if (!publication) this.noteModelFailure(error, reason);
+          await this.handleCodexFailure(generation, error, publication);
+          if (
+            result.failureKind === "usage_limit" &&
+            usageRecoveryProbe &&
+            usageRecoveryProbe.canCheck?.() !== false &&
+            this.isCurrent(generation) &&
+            !this.codexHealthy
+          ) {
+            this.quotaRecovery = { generation, probe: usageRecoveryProbe, delay: 60_000 };
+            this.scheduleQuotaRecovery();
+          }
         }
         return undefined;
       }
+      this.consecutiveModelOverloadFailures = 0;
+      this.lastModelIssue = undefined;
       return result;
     } catch (error) {
+      if (isAttemptCurrent() && !publication && (trackAsActive || this.recoveryFlight))
+        this.noteModelFailure(error);
       if (isAttemptCurrent() && trackAsActive && this.codexHealthy) {
-        await this.handleCodexFailure(generation, error);
+        await this.handleCodexFailure(generation, error, publication);
       }
       return undefined;
     } finally {
       try {
+        deadline.close();
+        exitTools?.();
+        exitActions?.();
+        try {
+          void this.logger
+            .info?.("turn_timing", { role, ...deadline.metrics() })
+            .catch(() => undefined);
+        } catch {
+          // A local diagnostic failure cannot retain the lease or delay cancellation.
+        }
+        if (speechAttempt && this.speechAttempt === speechAttempt) this.speechAttempt = undefined;
         if (budgetStarted) this.dependencies.budget.end();
       } finally {
         if (role === "intent") this.activeIntentTurns.delete(active);
@@ -1441,8 +6833,12 @@ export class CompanionService {
   ): boolean {
     try {
       const source = memoryValidationSource(outcome, ownerText);
+      // Only candidates with importance >= 3 are persisted. Lower-importance candidates
+      // (including plain strings normalized by the outcome schema) must not fail an outcome
+      // whose in-world work is already complete.
       for (const candidate of outcome.memoryCandidates)
-        this.dependencies.memories.validateCandidate(candidate, source);
+        if (candidate.importance >= 3)
+          this.dependencies.memories.validateCandidate(candidate, source);
       return true;
     } catch {
       return false;
@@ -1454,22 +6850,26 @@ export class CompanionService {
     outcome: CompanionTaskExecutionOutcome,
     stamp: IntentStamp,
     ownerText: string,
+    isApplicable: () => boolean = () => true,
   ): Promise<void> {
-    const candidates = outcome.memoryCandidates.filter((candidate) => candidate.importance >= 3);
+    const candidates = outcome.memoryCandidates.filter(shouldSaveAutomaticMemory);
     if (candidates.length > 0) {
       await this.dependencies.memories.addBatch(
         candidates,
-        () => this.isIntentCurrent(stamp),
+        () => this.isIntentCurrent(stamp) && isApplicable(),
         memoryValidationSource(outcome, ownerText),
       );
     }
-    if (!this.isIntentCurrent(stamp)) return;
+    if (!this.isIntentCurrent(stamp) || !isApplicable()) return;
     this.unfinishedTaskSummary =
-      outcome.status === "active" ? JSON.stringify({ goal: taskGoal }) : null;
-    if (outcome.status === "active") this.dependencies.mode.startTask(taskGoal);
+      outcome.status === "active" || outcome.status === "waiting_owner"
+        ? JSON.stringify({ goal: taskGoal })
+        : null;
+    if (outcome.status === "active" || outcome.status === "waiting_owner")
+      this.dependencies.mode.startTask(taskGoal);
     else this.dependencies.mode.completeTask();
     await this.persist();
-    if (this.isIntentCurrent(stamp) && outcome.status === "completed") {
+    if (this.isIntentCurrent(stamp) && isApplicable() && outcome.status === "completed") {
       try {
         this.dependencies.autonomy.notifyGoalCompleted();
       } catch (error) {
@@ -1480,24 +6880,23 @@ export class CompanionService {
 
   private async persistOutcome(
     outcome: CompanionTurnOutcome,
-    generation: number,
-    ownerText?: string,
+    isLive: () => boolean,
   ): Promise<void> {
     const taskSummary = compactTask(outcome);
-    const candidates = outcome.memoryCandidates.filter((candidate) => candidate.importance >= 3);
+    const candidates = outcome.memoryCandidates.filter(shouldSaveAutomaticMemory);
     if (candidates.length > 0) {
       await this.dependencies.memories.addBatch(
         candidates,
-        () => this.isCurrent(generation),
-        memoryValidationSource(outcome, ownerText),
+        isLive,
+        memoryValidationSource(outcome),
       );
     }
-    if (!this.isCurrent(generation)) return;
+    if (!isLive()) return;
     this.unfinishedTaskSummary = taskSummary;
     if (outcome.task?.status === "active") this.dependencies.mode.startTask(outcome.task.goal);
     else this.dependencies.mode.completeTask();
     await this.persist();
-    if (this.isCurrent(generation) && outcome.task?.status === "completed") {
+    if (isLive() && outcome.task?.status === "completed") {
       try {
         this.dependencies.autonomy.notifyGoalCompleted();
       } catch (error) {
@@ -1506,18 +6905,119 @@ export class CompanionService {
     }
   }
 
-  private recoverSingleFlight(): Promise<void> {
+  private clearQuotaRecovery(): void {
+    this.quotaRecovery = undefined;
+    if (this.quotaRecoveryTimer !== undefined) this.clearModelRetryTimer(this.quotaRecoveryTimer);
+    this.quotaRecoveryTimer = undefined;
+  }
+
+  private scheduleQuotaRecovery(): void {
+    const recovery = this.quotaRecovery;
+    if (
+      !recovery ||
+      !this.isCurrent(recovery.generation) ||
+      recovery.probe.canCheck?.() === false ||
+      this.codexHealthy
+    ) {
+      this.clearQuotaRecovery();
+      return;
+    }
+    if (this.quotaRecoveryTimer !== undefined) return;
+    const timer = this.setModelRetryTimer(() => {
+      if (this.quotaRecoveryTimer !== timer || this.quotaRecovery !== recovery) return;
+      this.quotaRecoveryTimer = undefined;
+      const current = () =>
+        this.quotaRecovery === recovery &&
+        this.isCurrent(recovery.generation) &&
+        recovery.probe.canCheck?.() !== false &&
+        !this.codexHealthy;
+      // Metadata and new model authority must not overlap on the shared transport.
+      const check = this.modelSwitchTail.then(async () => {
+        if (!current()) return false;
+        try {
+          return await recovery.probe.readAvailable();
+        } catch {
+          return false;
+        }
+      });
+      this.modelSwitchTail = check.then(
+        () => undefined,
+        () => undefined,
+      );
+      // Recover outside the authority tail: awaiting it from inside would self-deadlock.
+      void check
+        .then(async (available) => {
+          if (!current()) return;
+          if (available && recovery.probe.isCurrent()) {
+            await this.localTail;
+            if (current() && recovery.probe.isCurrent())
+              await this.recoverSingleFlight(recovery.generation, recovery.probe);
+          }
+        })
+        .catch((error: unknown) =>
+          this.logger.error("quota_recovery_failed", { code: errorName(error) }),
+        )
+        .finally(() => {
+          if (this.quotaRecovery !== recovery) return;
+          recovery.delay = Math.min(300_000, recovery.delay * 2);
+          this.scheduleQuotaRecovery();
+        });
+    }, recovery.delay);
+    timer.unref?.();
+    this.quotaRecoveryTimer = timer;
+  }
+
+  private async resumePausedMode(generation: number): Promise<boolean> {
+    const world = this.worldGeneration;
+    await this.persist({ ...this.dependencies.mode.snapshot(), paused: false });
+    if (!this.isCurrent(generation) || this.worldGeneration !== world) return false;
+    this.ownerPaused = false;
+    this.dependencies.mode.resume();
+    return true;
+  }
+
+  private recoverSingleFlight(
+    generation = this.generation,
+    probe?: CodexUsageRecoveryProbe,
+    desktopRequest = false,
+  ): Promise<void> {
     if (this.recoveryFlight) return this.recoveryFlight;
-    const generation = this.generation;
-    const queued = Promise.all([
-      this.intentTurnTail.catch(() => undefined),
-      this.executionTurnTail.catch(() => undefined),
-    ]).then(() => this.recover(generation));
+    this.modelPauseCurrent = undefined;
+    this.lookupController?.abort();
+    this.recallController?.abort();
+    const authorityTail = this.modelSwitchTail;
+    const intentTail = this.intentTurnTail.catch(() => undefined);
+    const executionTail = this.executionTurnTail.catch(() => undefined);
+    const queued = authorityTail.then(async () => {
+      if (!this.isCurrent(generation) || (probe && !probe.isCurrent())) return;
+      if (this.codexUnhealthyReason === "action_unavailable") return;
+      await Promise.all([intentTail, executionTail]);
+      if (!this.isCurrent(generation) || (probe && !probe.isCurrent())) return;
+      if (desktopRequest && (this.worldInvalidated || this.dependencies.taskController.current()))
+        return;
+      if (this.codexHealthy && this.unfinishedTaskSummary === null) {
+        // Declines and expiry pause a healthy service. A fresh owner request can
+        // unlock it without a model turn, tool lease, or replay of the old queue.
+        if (
+          !desktopRequest ||
+          !this.dependencies.mode.snapshot().paused ||
+          !this.currentThreadPair()
+        )
+          return;
+        await this.resumePausedMode(generation);
+        return;
+      }
+      await this.recover(generation, probe);
+    });
     let tracked!: Promise<void>;
     tracked = queued.finally(() => {
       if (this.recoveryFlight === tracked) this.recoveryFlight = undefined;
     });
     this.recoveryFlight = tracked;
+    this.modelSwitchTail = tracked.then(
+      () => undefined,
+      () => undefined,
+    );
     const observed = tracked.catch((error: unknown) =>
       this.logger.error("companion_recovery_failed", { code: String(error) }),
     );
@@ -1526,13 +7026,23 @@ export class CompanionService {
     return tracked;
   }
 
-  private async recover(generation: number): Promise<void> {
-    if (!this.isCurrent(generation)) return;
+  private async recover(generation: number, probe?: CodexUsageRecoveryProbe): Promise<void> {
+    const contextEpoch = this.memoryReset;
+    const isCurrent = () =>
+      this.isCurrent(generation) &&
+      this.memoryReset === contextEpoch &&
+      (probe?.isCurrent() ?? true);
+    if (!isCurrent()) return;
+    if (this.codexUnhealthyReason === "action_unavailable" || (probe && this.ownerPaused)) return;
+    const recoverySourceReason = this.codexUnhealthyReason;
+    const retainedSummary = this.unfinishedTaskSummary;
+    let stagedPair: CodexThreadPair | undefined;
     this.codexHealthy = false;
+    this.codexUnhealthyReason = "recovery_required";
     this.dependencies.mode.pause();
     try {
       await this.persist();
-      if (!this.isCurrent(generation)) return;
+      if (!isCurrent()) return;
       this.intentThreadId = undefined;
       this.executionThreadId = undefined;
       await this.dependencies.codex.stop().catch(() => undefined);
@@ -1542,13 +7052,25 @@ export class CompanionService {
         await this.closeStaleCodex(generation);
         return;
       }
+      if (probe) {
+        try {
+          if (!(await probe.readAvailable())) throw new Error("Quota remains unavailable");
+        } catch {
+          const error = new Error("Quota recovery evidence unavailable");
+          error.name = "QuotaObservationError";
+          throw error;
+        }
+      }
+      if (!isCurrent()) return;
       if (this.externallyManagedCodex) {
         const selectedModel = this.selectedModel;
+        const selectedReasoningEffort = this.selectedReasoningEffort;
         const available =
           selectedModel !== undefined &&
+          selectedReasoningEffort !== undefined &&
           (await this.dependencies.codex.validateModelSelection({
             modelId: selectedModel,
-            reasoningEffort: this.dependencies.reasoningEffort,
+            reasoningEffort: selectedReasoningEffort,
           }));
         if (!available) {
           this.reportModelAuthorityLoss(generation);
@@ -1557,11 +7079,25 @@ export class CompanionService {
       } else {
         const models = await this.dependencies.codex.listModels();
         this.selectedModel = selectModel(models, this.dependencies.preferredModel);
+        this.selectedReasoningEffort = this.dependencies.reasoningEffort;
       }
-      if (!this.isCurrent(generation)) return;
+      if (!isCurrent()) return;
       const selectedModel = this.selectedModel;
-      if (!selectedModel) throw new Error("Selected live model is unavailable");
-      if (!(await this.createThreadPair(generation, selectedModel))) return;
+      const selectedReasoningEffort = this.selectedReasoningEffort;
+      if (!selectedModel || !selectedReasoningEffort) {
+        throw new Error("Selected live model is unavailable");
+      }
+      const selection = Object.freeze({
+        modelId: selectedModel,
+        reasoningEffort: selectedReasoningEffort,
+      });
+      const pair = await this.startThreadPair(selection);
+      stagedPair = pair;
+      if (!isCurrent()) {
+        await this.retireThreadPair(pair);
+        return;
+      }
+      this.publishThreadPair(pair, selection);
       const summary = this.unfinishedTaskSummary ?? "Codex session recovery handshake";
       const prompt = buildCompanionRecoveryTurn({
         mode: this.dependencies.mode.getMode(),
@@ -1570,6 +7106,10 @@ export class CompanionService {
         memories: (await this.searchMemories(summary)).slice(0, 8),
         summary,
       });
+      if (!isCurrent()) {
+        await this.retireThreadPair(pair);
+        return;
+      }
       let recovered: CompanionTurnOutcome | undefined;
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const result = await this.sendAttempt(
@@ -1579,25 +7119,32 @@ export class CompanionService {
           true,
           undefined,
           false,
+          undefined,
+          isCurrent,
         );
-        if (!result) throw new Error("Codex recovery turn failed");
+        if (!result || result.status !== "completed" || !isCurrent()) {
+          const error = new Error("Codex recovery turn failed");
+          if (result?.failureKind === "usage_limit") error.name = "CodexUsageLimitError";
+          throw error;
+        }
         const parsed = companionTurnOutcomeSchema.safeParse(this.parseJson(result.text));
         if (!parsed.success || !this.memoryCandidatesValid(parsed.data)) continue;
         recovered = parsed.data;
         break;
       }
       if (!recovered) throw new Error("invalid structured Codex recovery output");
-      const candidates = recovered.memoryCandidates.filter(
-        (candidate) => candidate.importance >= 3,
-      );
+      const candidates = recovered.memoryCandidates.filter(shouldSaveAutomaticMemory);
       if (candidates.length > 0) {
         await this.dependencies.memories.addBatch(
           candidates,
-          () => this.isCurrent(generation),
+          isCurrent,
           memoryValidationSource(recovered),
         );
       }
-      if (!this.isCurrent(generation)) return;
+      if (!isCurrent()) {
+        await this.retireThreadPair(pair);
+        return;
+      }
       this.unfinishedTaskSummary = compactTask(recovered);
       if (recovered.task?.status === "active") {
         this.dependencies.mode.startTask(recovered.task.goal);
@@ -1606,17 +7153,41 @@ export class CompanionService {
         this.dependencies.mode.completeTask();
       }
       this.codexHealthy = true;
+      this.codexUnhealthyReason = null;
       this.dependencies.mode.resume();
       await this.persist();
-      if (this.isCurrent(generation)) await this.say("已恢复。");
+      if (!isCurrent()) {
+        // A sparse account update need not change the service generation. Revoke the
+        // staged success while keeping later owner/world transitions untouched.
+        if (this.isCurrent(generation)) {
+          this.codexHealthy = false;
+          this.codexUnhealthyReason = "recovery_required";
+          this.unfinishedTaskSummary = contextEpoch === this.memoryReset ? retainedSummary : null;
+          this.dependencies.mode.completeTask();
+          this.dependencies.mode.pause();
+          await this.persist();
+        }
+        return;
+      }
+      if (!probe) this.ownerPaused = false;
+      this.clearQuotaRecovery();
+      await this.say("已恢复。");
     } catch (error) {
-      if (!this.isCurrent(generation)) return;
+      if (stagedPair) await this.retireThreadPair(stagedPair);
+      if (!isCurrent()) return;
+      if (!["CodexUsageLimitError", "QuotaObservationError"].includes(errorName(error)))
+        this.clearQuotaRecovery();
       this.intentThreadId = undefined;
       this.executionThreadId = undefined;
       this.codexHealthy = false;
+      this.codexUnhealthyReason =
+        recoverySourceReason === "model_unavailable" ||
+        errorMessage(error) === "Selected live model is unavailable"
+          ? "model_unavailable"
+          : "recovery_failed";
       this.dependencies.mode.pause();
       await this.persist();
-      await this.say(unavailableMessage);
+      if (isCurrent()) await this.say(this.failureNotice(true));
       await this.logger.error("codex_recovery_failed", {
         code: error instanceof Error ? error.name : "unknown",
       });
@@ -1645,7 +7216,14 @@ export class CompanionService {
   }
 
   private async handleCommand(command: LocalCommand): Promise<void> {
+    this.deliveryOffer = undefined;
     try {
+      if (command.kind === "stop" || command.kind === "pause") this.ownerPaused = true;
+      if (command.kind === "stop" || command.kind === "pause" || command.kind === "mode") {
+        this.stopGaze();
+        this.dependencies.survival?.revoke("owner_stop");
+        this.cancelScout("owner_stop");
+      }
       switch (command.kind) {
         case "mode":
           if (this.autonomousRequestCount > 0) {
@@ -1669,18 +7247,25 @@ export class CompanionService {
           await this.persist();
           await this.say("已暂停，当前任务已保留。");
           return;
-        case "resume":
+        case "resume": {
+          const generation = this.generation;
           this.worldInvalidated = false;
-          if (!this.codexHealthy || this.unfinishedTaskSummary) {
+          if (this.codexUnhealthyReason === "action_unavailable") {
+            this.dependencies.mode.pause();
             await this.persist();
-            await this.recoverSingleFlight();
+            await this.say(unavailableMessage);
             return;
           }
-          this.dependencies.mode.resume();
-          await this.persist();
-          await this.say("已恢复。");
+          if (!this.codexHealthy || this.unfinishedTaskSummary) {
+            await this.persist();
+            await this.recoverSingleFlight(generation);
+            return;
+          }
+          if (await this.resumePausedMode(generation)) await this.say("已恢复。");
           return;
+        }
         case "stop":
+          this.resetDialogue();
           this.worldInvalidated = false;
           this.dependencies.taskController.stop("owner_stop");
           this.invalidateCurrentTurn();
@@ -1694,46 +7279,70 @@ export class CompanionService {
           return;
         case "status": {
           const state = this.dependencies.mode.snapshot();
+          // Recovery summaries are private model context, even when the owner requests status.
+          const taskStatus = this.dependencies.taskController.current()
+            ? "进行中"
+            : this.unfinishedTaskSummary !== null
+              ? "有未完成任务"
+              : "无";
           await this.say(
-            `模式：${state.mode}；暂停：${state.paused ? "是" : "否"}；当前任务：${this.unfinishedTaskSummary ?? "无"}；模型：${this.selectedModel ?? "未选择"}；Codex：${this.codexHealthy ? "可用" : "不可用"}`,
+            `模式：${state.mode}；暂停：${state.paused ? "是" : "否"}；当前任务：${taskStatus}；模型：${this.selectedModel ?? "未选择"}；Codex：${this.codexHealthy ? "可用" : "不可用"}`,
           );
           return;
         }
-        case "memory_show": {
-          const memories = (await this.dependencies.memories.list()).slice(0, 20);
-          await this.say(
-            memories.length
-              ? memories.map((item) => `${item.id}. ${item.summary}`).join(" | ")
-              : "没有记忆。",
-          );
-          return;
-        }
+        case "memory_show":
         case "memory_search": {
-          const memories = (await this.dependencies.memories.search(command.query)).slice(0, 10);
-          await this.say(
-            memories.length
-              ? memories.map((item) => `${item.id}. ${item.summary}`).join(" | ")
-              : "没有匹配记忆。",
-          );
+          const query = command.kind === "memory_search" ? command.query : "";
+          const memories = (await this.visibleMemories(query)).slice(0, query ? 10 : 20);
+          const lines = memories.map(({ id, summary }) => {
+            const visible = publicModelSpeech(summary) === summary;
+            return `${id}. ${visible ? summary : "内容已隐藏，请在桌面查看。"}`;
+          });
+          await this.say(lines.join(" | ") || (query ? "没有匹配记忆。" : "没有记忆。"));
           return;
         }
         case "memory_forget":
-          await this.dependencies.memories.forget(command.memoryId);
+          if (
+            this.dependencies.memories instanceof ScopedMemoryStore &&
+            !(await this.visibleMemories("")).some((item) => item.id === command.memoryId)
+          ) {
+            await this.say("当前记忆范围内没有这条记录。");
+            return;
+          }
+          const removed = await this.dependencies.memories.forget(command.memoryId);
+          if (removed && !(this.dependencies.memories instanceof ScopedMemoryStore))
+            this.resetDialogue();
           await this.say("已删除记忆。");
           return;
         case "memory_clear": {
           const confirmation = this.dependencies.confirmations.create("清除全部记忆", {
             kind: "memory_clear",
           });
+          // Local commands bypass onOwnerMessage. Interrupt in-flight local actions without revoking the grant.
+          this.dependencies.survival?.interrupt();
+          this.cancelScout("owner_stop");
           await this.say(`请使用 !allow ${confirmation.id} 确认清除记忆。`);
           return;
         }
         case "deny":
-          await this.serializeConfirmation(() => this.deny(command.confirmationId));
+        case "allow": {
+          const id = command.confirmationId;
+          // Reserve synchronously for both chat channels, before any safety
+          // snapshot or earlier ticket can delay consumption of this ticket.
+          if (this.decidingConfirmations.has(id)) {
+            await this.say("正在处理这个确认编号。");
+            return;
+          }
+          this.decidingConfirmations.add(id);
+          try {
+            await this.serializeConfirmation(() =>
+              command.kind === "allow" ? this.allow(id) : this.deny(id),
+            );
+          } finally {
+            this.decidingConfirmations.delete(id);
+          }
           return;
-        case "allow":
-          await this.serializeConfirmation(() => this.allow(command.confirmationId));
-          return;
+        }
       }
     } catch (error) {
       await this.logger.error("local_command_failed", { code: String(error) });
@@ -1814,12 +7423,40 @@ export class CompanionService {
     }
   }
 
+  // A missing observation must not block the next owner decision or shutdown.
+  private async observeWalkArrival(destination: Readonly<Vec3>): Promise<boolean> {
+    let cancel!: () => void;
+    const interrupted = new Promise<undefined>((resolve) => {
+      cancel = () => resolve(undefined);
+    });
+    const unsubscribe = this.dependencies.taskController.onTerminal(cancel);
+    const timer = setTimeout(cancel, 2_000);
+    try {
+      const world = await Promise.race([
+        this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername()),
+        interrupted,
+      ]);
+      return !!world && atWalkDestination(world.botPosition, destination);
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+      unsubscribe();
+    }
+  }
+
   private async allow(id: number): Promise<void> {
     const task = this.dependencies.taskController.current();
     const inspected = task
       ? this.dependencies.confirmations.inspectGameAction(id, task.lease)
       : undefined;
     if (task && inspected?.ok) {
+      const destination = this.queuedConfirmations.has(id)
+        ? undefined
+        : task.constraints?.walkDestination;
+      const directWalk = destination && this.localStamp();
+      const current = () =>
+        !directWalk || (this.isTaskLeaseCurrent(task) && this.isLocalCurrent(directWalk));
       let context: SafetyContext;
       try {
         context = await this.dependencies.safetyContextProvider();
@@ -1836,6 +7473,7 @@ export class CompanionService {
           await this.say("无法取得安全上下文，确认未被使用。");
           return;
         }
+        context = { ...context, botPosition: snapshot.botPosition };
         const freshDistance = Math.hypot(
           inspected.action.position.x - snapshot.botPosition.x,
           inspected.action.position.z - snapshot.botPosition.z,
@@ -1849,9 +7487,14 @@ export class CompanionService {
           freshDistance - inspected.reservedHorizontalTravel,
         );
       }
+      if (!current()) return;
+      // The direct approval now owns settlement, even if the original turn replies
+      // after the ticket was consumed but before we have observed the destination.
+      if (directWalk) this.queuedConfirmationGeneration += 1;
+      const ownerMessageSequence = this.messageSequence;
       const result = await this.dependencies.executor.executeConfirmed(
         id,
-        { ...context, taskLease: { ...task.lease } },
+        { ...context, taskLease: { ...task.lease }, worldGeneration: this.worldGeneration },
         task.lease,
         additionalHorizontalTravel,
       );
@@ -1860,11 +7503,72 @@ export class CompanionService {
         this.locallyContainedTaskLeaseKey = undefined;
         return;
       }
-      await this.settleConfirmationTask(
+      const itemId = this.queuedConfirmations.get(id);
+      if (itemId && this.dependencies.taskController.isLeaseLive(task.lease)) {
+        this.queuedConfirmations.delete(id);
+        const completed = result.status === "completed";
+        const reason = completed ? "confirmed" : "reason" in result ? result.reason : "cancelled";
+        this.dependencies.actionQueue.resolvePermission(
+          itemId,
+          task.lease,
+          completed ? "completed" : result.status === "cancelled" ? "cancelled" : "failed",
+          reason,
+        );
+        if (result.status === "cancelled" && ownerMessageSequence !== this.messageSequence) return;
+        if (result.status === "completed" || result.status === "failed") {
+          if (inspected.action.kind === "move_to" && this.pendingNavigationRecall !== itemId) {
+            this.transcript.append(
+              "companion",
+              completed
+                ? "已经走到你确认的地点附近，我再看看周围。"
+                : "这次没能走到你确认的地点，我会重新查看路线。",
+            );
+          }
+          await this.queueExecutionReplanFromRunner(
+            completed
+              ? { kind: "batch_completed", taskLease: task.lease }
+              : { kind: "action_failed", taskLease: task.lease, reason },
+          );
+          return;
+        }
+      }
+      if (!current()) return;
+      let unconfirmed = false;
+      if (destination && result.status === "completed") {
+        const { confirmations } = this.dependencies;
+        confirmations.expireGameActions(task.lease);
+        // Intermediate approvals and a prior denial/expiry cannot complete a walk.
+        if (
+          !confirmations.hasGameActions(task.lease) &&
+          !this.pendingConfirmationTerminalReasons.has(leaseKey)
+        ) {
+          const arrived = await this.observeWalkArrival(destination);
+          if (!current()) return;
+          unconfirmed = !arrived && !confirmations.hasGameActions(task.lease);
+        }
+      }
+      const settlement = this.settleConfirmationTask(
         task.lease,
-        result.status === "completed" ? "completed" : "failed",
+        result.status === "completed" && !unconfirmed ? "completed" : "failed",
       );
-      await this.say(result.status === "completed" ? "已执行确认动作。" : "确认动作未能执行。");
+      // Settlement invalidates the originating turn synchronously before persistence.
+      const generation = this.generation;
+      await settlement;
+      if (
+        directWalk &&
+        (!this.isCurrent(generation) ||
+          ownerMessageSequence !== this.messageSequence ||
+          directWalk.worldGeneration !== this.worldGeneration ||
+          directWalk.ownerRevision !== (this.dependencies.ownerIdentity?.snapshot().revision ?? 0))
+      )
+        return;
+      await this.say(
+        unconfirmed
+          ? walkUnconfirmedMessage
+          : result.status === "completed"
+            ? "已执行确认动作。"
+            : "确认动作未能执行。",
+      );
       return;
     }
     if (task && inspected && !inspected.ok) {
@@ -1884,6 +7588,14 @@ export class CompanionService {
     const allowed = this.dependencies.confirmations.allow(id);
     if (allowed.ok && allowed.operation.kind === "memory_clear") {
       await this.dependencies.memories.clear();
+      if (!(this.dependencies.memories instanceof ScopedMemoryStore)) this.resetDialogue();
+      if (
+        this.dependencies.resourceLandmarks &&
+        !(await this.dependencies.resourceLandmarks.clear().catch(() => false))
+      ) {
+        await this.say("对话记忆已清除，当前维度的资源点未能清除。");
+        return;
+      }
       await this.say("已清除记忆。");
       return;
     }
@@ -1903,12 +7615,12 @@ export class CompanionService {
         await this.settleConfirmationTask(task.lease, "failed");
       }
       if (denied.reason === "expired" || denied.reason === "wrong_task") {
-        await this.say("已取消确认。");
+        await this.say("确认不存在或已过期。");
         return;
       }
     }
-    this.dependencies.confirmations.deny(id);
-    await this.say("已取消确认。");
+    const cancelled = this.dependencies.confirmations.deny(id);
+    await this.say(cancelled ? "已取消确认。" : "确认不存在或已过期。");
   }
 
   private async settleConfirmationTask(
@@ -1976,23 +7688,104 @@ export class CompanionService {
   }
 
   private revokeCurrentTask(reason: TaskStopReason): void {
+    const activeTask = this.dependencies.taskController.current();
     this.interruptExecutionTurn();
     this.dependencies.confirmations.clear();
-    this.dependencies.executor.stopAll();
+    if (activeTask) {
+      try {
+        this.dependencies.actionRunner.cancelTask(activeTask.lease, reason);
+      } catch {
+        this.dependencies.executor.stopAll();
+        this.dependencies.actionQueue.cancelTask(activeTask.lease, reason);
+      }
+    } else {
+      this.dependencies.executor.stopAll();
+    }
     this.dependencies.taskController.stop(reason);
     this.dependencies.budget.end();
     this.dependencies.mode.completeTask();
   }
 
-  private handleTaskTerminal(reason: TaskStopReason, forceCleanup = false): void {
+  private handleTaskTerminal(
+    reason: TaskStopReason,
+    forceCleanup = false,
+    taskLease?: TaskLease,
+  ): void {
+    if (this.scout && taskLease && sameTaskLease(taskLease, this.scout.lease))
+      this.scout.controller.abort();
+    if (
+      this.pendingPlanting &&
+      (!taskLease || sameTaskLease(this.pendingPlanting.lease, taskLease))
+    )
+      this.pendingPlanting = undefined;
+    this.finishExperience(reason, taskLease);
+    this.pendingNavigationRecall = undefined;
+    this.walkOnlyLease = undefined;
+    this.queryReport = undefined;
+    if (
+      !taskLease ||
+      (this.resourceGoalEvidence &&
+        sameTaskLease(this.resourceGoalEvidence.owner.taskLease, taskLease))
+    )
+      this.retireResourceGoalEvidence();
+    this.dependencies.resourceMaintenance?.invalidateActiveActions();
+    this.questions.invalidate(reason);
+    this.questionTurnAuthority = undefined;
+    this.questionPreparation = undefined;
+    this.deferredQuestionReplan = undefined;
+    this.clearScheduledModelRetry();
+    this.consecutiveModelOverloadFailures = 0;
+    if (reason === "failed") this.mood.record("task_failed");
+    else if (reason === "owner_stop") this.mood.record("owner_stop");
+    if (
+      reason === "owner_stop" ||
+      reason === "emergency_stop" ||
+      reason === "world_changed" ||
+      reason === "owner_changed"
+    ) {
+      this.farmObservationScheduler.cancelWorld(this.worldGeneration);
+      this.pendingPersistedFarmObservations = [];
+      this.clearFarmObservationTick();
+    }
+    this.farmingPermissionCoordinator.cancel(reason);
+    if (
+      reason === "world_changed" ||
+      reason === "owner_changed" ||
+      taskLease === undefined ||
+      (this.farmingTimeoutFallback !== undefined &&
+        sameTaskLease(this.farmingTimeoutFallback.taskLease, taskLease))
+    ) {
+      this.farmingTimeoutFallback = undefined;
+    }
+    // The service preserves the chain only during its own synchronous handoffs.
+    // An unrelated terminal notification cannot certify a child outcome.
+    const preserve =
+      taskLease &&
+      this.preservedTerminal?.reason === reason &&
+      this.preservedTerminal.leaseKey === taskLeaseKey(taskLease);
+    this.preservedTerminal = undefined;
+    if (!preserve) this.clearSuspendedTaskGoals(reason);
+    if (taskLease) {
+      const key = taskLeaseKey(taskLease);
+      if (this.farmObservationScheduler.cancelTask(key) > 0 && this.running) {
+        this.scheduleFarmObservationTick();
+        void this.persist().catch((error: unknown) =>
+          this.logger.error("farm_observation_state_save_failed", { code: errorName(error) }),
+        );
+      }
+      if (!preserve || reason !== "owner_stop")
+        this.dependencies.actionQueue.cancelTask(taskLease, reason);
+    }
+    this.queuedConfirmations.clear();
     this.pendingConfirmationTerminalReasons.clear();
     try {
       this.dependencies.confirmations.clearGameActions();
     } catch (error) {
       void this.logger.error("task_terminal_confirmation_clear_failed", { code: String(error) });
     }
-    const taskOnlyStop = reason === "owner_stop";
-    if (!taskOnlyStop && !forceCleanup && reason !== "timeout" && reason !== "budget_exhausted") {
+    const taskOnlyStop = reason === "owner_stop" || reason === "model_changed";
+    const taskLimitStop = reason === "timeout" || reason === "budget_exhausted";
+    if (!taskOnlyStop && !forceCleanup && !taskLimitStop) {
       return;
     }
     if (taskOnlyStop) this.interruptExecutionTurn();
@@ -2003,7 +7796,7 @@ export class CompanionService {
       void this.logger.error("task_terminal_executor_stop_failed", { code: String(error) });
     }
     try {
-      if (taskOnlyStop) this.dependencies.mode.completeTask();
+      if (taskOnlyStop || taskLimitStop) this.dependencies.mode.completeTask();
       else this.dependencies.mode.stop();
     } catch (error) {
       void this.logger.error("task_terminal_mode_stop_failed", { code: String(error) });
@@ -2015,6 +7808,14 @@ export class CompanionService {
   }
 
   private invalidateCurrentTurn(): void {
+    this.stopGaze();
+    this.clarification = undefined;
+    this.clearSuspendedTaskGoals("turn authority invalidated");
+    this.modelPauseCurrent = undefined;
+    this.lookupController?.abort();
+    this.recallController?.abort();
+    this.clearQuotaRecovery();
+    this.dependencies.resourceMaintenance?.invalidateActiveActions();
     this.interruptActive();
     this.activeExecutionTurn = undefined;
     this.generation += 1;
@@ -2061,7 +7862,11 @@ export class CompanionService {
     });
   }
 
-  private async handleCodexFailure(generation: number, error: unknown): Promise<void> {
+  private async handleCodexFailure(
+    generation: number,
+    error: unknown,
+    publication?: AutonomousPublicationScope,
+  ): Promise<void> {
     if (isTransportFailure(error)) {
       this.consecutiveTransportFailures = Math.min(
         transportFailureThreshold,
@@ -2074,12 +7879,18 @@ export class CompanionService {
       await this.failClosed(generation, error);
       return;
     }
-    await this.failTaskOnly(generation, error, taskFailureMessage);
+    await this.failTaskOnly(generation, error, publication);
   }
 
-  private async failTaskOnly(generation: number, error: unknown, message: string): Promise<void> {
+  private async failTaskOnly(
+    generation: number,
+    error: unknown,
+    publication?: AutonomousPublicationScope,
+  ): Promise<void> {
     if (!this.isCurrent(generation)) return;
     const failedTask = this.dependencies.taskController.current();
+    const reply = failedTask && !publication ? this.queueBlockerReply(failedTask.lease) : undefined;
+    if (reply) this.rememberPracticalFailure(reply);
     if (failedTask) this.locallyContainedTaskLeaseKey = taskLeaseKey(failedTask.lease);
     // ActionExecutor.stopAll invokes its owner-stop hook, so establish the failure reason first.
     this.dependencies.taskController.stop("failed");
@@ -2091,7 +7902,10 @@ export class CompanionService {
     this.dependencies.mode.completeTask();
     this.unfinishedTaskSummary = null;
     await this.persist();
-    if (this.isCurrent(generation)) await this.say(message);
+    // Unsolicited model output has no owner request to retry. Keep failures in
+    // diagnostics without replacing the last real question in public history.
+    if (!publication)
+      await this.sendOutcomeReply(reply ?? this.failureNotice(false), generation, false);
     try {
       await this.logger.error("codex_task_failed", { code: errorName(error) });
     } catch {
@@ -2101,36 +7915,124 @@ export class CompanionService {
 
   private async failClosed(generation: number, error: unknown): Promise<void> {
     if (!this.isCurrent(generation) || !this.codexHealthy) return;
+    const allowLocal =
+      !this.dependencies.mode.snapshot().paused &&
+      !this.worldInvalidated &&
+      !this.recoveryFlight &&
+      this.codexHealthy;
+    const interruptedTask = this.dependencies.taskController.current();
+    if (interruptedTask) {
+      this.unfinishedTaskSummary = JSON.stringify({ goal: interruptedTask.disclosure.goal });
+    }
     this.codexHealthy = false;
+    this.codexUnhealthyReason = "model_unavailable";
+    this.dependencies.survival?.revoke("model_unavailable");
     this.dependencies.taskController.stop("model_unavailable");
     this.dependencies.executor.stopAll();
     this.dependencies.mode.pause();
+    this.modelPauseCurrent = allowLocal
+      ? this.dependencies.mode.captureAuthorityEpoch()
+      : undefined;
     await this.persist();
-    if (this.isCurrent(generation)) await this.say(unavailableMessage);
+    if (this.isCurrent(generation)) await this.say(this.failureNotice(true));
     await this.logger.error("codex_unavailable", {
       code: error instanceof Error ? error.name : "unknown",
     });
   }
 
-  private async persist(): Promise<void> {
-    const state = this.dependencies.mode.snapshot();
-    await this.dependencies.state.save({
+  private persist(state = this.dependencies.mode.snapshot()): Promise<void> {
+    const persisted = {
       lastMode: state.mode,
       paused: state.paused,
       unfinishedTaskSummary: this.unfinishedTaskSummary,
       worldInvalidated: this.worldInvalidated,
+      queueHistory: this.persistentQueueHistory(),
+      farmObservations: this.persistentFarmObservations(),
+    };
+    const queued = this.statePersistenceTail.then(() => this.dependencies.state.save(persisted));
+    this.statePersistenceTail = queued.catch(() => undefined);
+    return queued;
+  }
+
+  private persistentQueueHistory(): PersistentQueueHistoryItem[] {
+    return this.dependencies.actionQueue.snapshot().items.map((item) => ({
+      kind: item.kind,
+      summary: item.summary,
+      status: item.status,
+      retryCount: item.retryCount,
+      enqueuedAt: item.enqueuedAt,
+      ...(item.startedAt === undefined ? {} : { startedAt: item.startedAt }),
+      ...(item.endedAt === undefined ? {} : { endedAt: item.endedAt }),
+      ...(item.reason === undefined ? {} : { reason: item.reason }),
+    }));
+  }
+
+  private persistentFarmObservations(): PersistentFarmObservation[] {
+    const observations: PersistentFarmObservation[] = [];
+    for (const scheduled of this.farmObservationScheduler.snapshot()) {
+      if (scheduled.worldId === undefined) continue;
+      const notBefore = new Date(scheduled.earliestAt);
+      if (Number.isNaN(notBefore.getTime())) continue;
+      observations.push({
+        worldId: scheduled.worldId,
+        x: scheduled.position.x,
+        y: scheduled.position.y,
+        z: scheduled.position.z,
+        notBefore: notBefore.toISOString(),
+      });
+    }
+    return observations;
+  }
+
+  private restorePersistedFarmObservationsForCurrentWorld(): void {
+    const worldId = this.memoryScope.worldId;
+    if (worldId === undefined || this.pendingPersistedFarmObservations.length === 0) return;
+    const candidates = this.pendingPersistedFarmObservations.flatMap((observation) => {
+      const earliestAt = Date.parse(observation.notBefore);
+      return Number.isFinite(earliestAt)
+        ? [
+            {
+              worldId: observation.worldId,
+              worldGeneration: this.worldGeneration,
+              position: { x: observation.x, y: observation.y, z: observation.z },
+              earliestAt,
+              purpose: "wheat_maturity" as const,
+            },
+          ]
+        : [];
     });
+    this.pendingPersistedFarmObservations = [];
+    this.farmObservationScheduler.restoreForWorld(candidates, worldId, this.worldGeneration);
+    this.scheduleFarmObservationTick();
+  }
+
+  private scheduleQueuePersistence(): void {
+    if (!this.running || this.queuePersistenceScheduled) return;
+    this.queuePersistenceScheduled = true;
+    void Promise.resolve()
+      .then(async () => {
+        this.queuePersistenceScheduled = false;
+        if (!this.running) return;
+        await this.persist();
+      })
+      .catch((error: unknown) =>
+        this.logger.error("action_queue_state_save_failed", { code: errorName(error) }),
+      );
   }
 
   private async say(message: string): Promise<void> {
     if (!this.running) return;
-    for (const chunk of splitForMinecraft(message)) await this.dependencies.minecraft.say(chunk);
+    for (const chunk of splitForMinecraft(message)) {
+      await this.dependencies.minecraft.say(chunk);
+      this.transcript.append("companion", chunk);
+    }
   }
 
   private clearMergedMessages(): void {
     if (this.mergeTimer !== undefined) this.clearTimer(this.mergeTimer);
     this.mergeTimer = undefined;
     this.mergedMessages = [];
+    this.ownerQuestionReceipts = [];
   }
 
   private isCurrent(generation: number): boolean {

@@ -6,8 +6,10 @@ import {
   type LoginStatusResult,
 } from "../../src/codex/appServerClient.js";
 import { AccountService } from "../../src/codex/accountService.js";
+import { createMinecraftDynamicTools } from "../../src/codex/minecraftDynamicTools.js";
 import type { AppConfig } from "../../src/config/schema.js";
 import { createJsonRpcLineTransportHarness } from "../support/jsonRpcProcessHarness.js";
+import { createToolRegistryHarness } from "../support/toolRegistryHarness.js";
 
 const config: AppConfig = {
   minecraft: {
@@ -59,6 +61,273 @@ async function flushMicrotasks(): Promise<void> {
 }
 
 describe("CodexAppServerClient", () => {
+  const quotaWindow = { usedPercent: 5, windowDurationMins: 10080, resetsAt: 1 };
+  const quotaSnapshot = {
+    limitId: "codex",
+    limitName: null,
+    primary: quotaWindow,
+    secondary: null,
+    credits: null,
+    individualLimit: null,
+    spendControlReached: null,
+    planType: "plus",
+    rateLimitReachedType: null,
+  };
+  async function answerAccount(
+    harness: ReturnType<typeof createJsonRpcLineTransportHarness>,
+    email = "quota-test@example.invalid",
+  ) {
+    const request = await harness.nextSent();
+    expect(request).toMatchObject({ method: "account/read", params: {} });
+    harness.receive({
+      id: (request as { id: number }).id,
+      result: {
+        account: { type: "chatgpt", email, planType: "plus" },
+        requiresOpenaiAuth: true,
+      },
+    });
+  }
+
+  it.each([
+    ["fresh complete quota", quotaSnapshot, true],
+    [
+      "exhausted despite past reset",
+      { ...quotaSnapshot, primary: { ...quotaWindow, usedPercent: 100 } },
+      false,
+    ],
+    ["unknown windows", { ...quotaSnapshot, primary: null }, false],
+    ["missing window field", { ...quotaSnapshot, secondary: undefined }, false],
+    ["malformed usage", { ...quotaSnapshot, primary: { ...quotaWindow, usedPercent: -1 } }, false],
+    ["other bucket", { ...quotaSnapshot, limitId: "other" }, false],
+    ["spend control", { ...quotaSnapshot, spendControlReached: true }, false],
+    ["server block", { ...quotaSnapshot, rateLimitReachedType: "rate_limit_reached" }, false],
+  ])("quota recovery probe validates %s", async (_label, snapshot, available) => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    try {
+      const starting = client.start();
+      await harness.nextSent();
+      harness.receive({ id: 1, result: initialized });
+      await starting;
+      await harness.nextSent(); // initialized notification
+      const account = client.readAccount();
+      await answerAccount(harness);
+      await account;
+      const probe = client.captureUsageRecovery?.();
+      expect(probe).toBeDefined();
+      const reading = probe!.readAvailable();
+      await answerAccount(harness);
+      const request = await harness.nextSent();
+      expect(request).toMatchObject({ method: "account/rateLimits/read", params: {} });
+      harness.receive({
+        id: (request as { id: number }).id,
+        result: {
+          rateLimits: snapshot,
+          rateLimitsByLimitId: null,
+          rateLimitResetCredits: null,
+        },
+      });
+      await expect(reading).resolves.toBe(available);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it("quota recovery ignores an unrelated recovered bucket and invalidates late account results", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    try {
+      const starting = client.start();
+      await harness.nextSent();
+      harness.receive({ id: 1, result: initialized });
+      await starting;
+      await harness.nextSent();
+      const account = client.readAccount();
+      await answerAccount(harness);
+      await account;
+      const probe = client.captureUsageRecovery?.();
+      expect(probe).toBeDefined();
+      const reading = probe!.readAvailable();
+      await answerAccount(harness);
+      const request = await harness.nextSent();
+      harness.receive({
+        method: "account/updated",
+        params: { authMode: "chatgpt", planType: "plus" },
+      });
+      harness.receive({
+        id: (request as { id: number }).id,
+        result: {
+          rateLimits: quotaSnapshot,
+          rateLimitsByLimitId: { other: quotaSnapshot },
+          rateLimitResetCredits: null,
+        },
+      });
+      await answerAccount(harness, "other@example.invalid");
+      await expect(reading).resolves.toBe(false);
+      expect(probe!.isCurrent()).toBe(false);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it.each([true, false])(
+    "quota recovery rechecks notifications against the same account: %s",
+    async (sameAccount) => {
+      const harness = createJsonRpcLineTransportHarness();
+      const client = new CodexAppServerClient(config, dependencies(harness));
+      try {
+        const starting = client.start();
+        await harness.nextSent();
+        harness.receive({ id: 1, result: initialized });
+        await starting;
+        await harness.nextSent();
+        const account = client.readAccount();
+        await answerAccount(harness);
+        await account;
+        const probe = client.captureUsageRecovery()!;
+        harness.receive({
+          method: "account/updated",
+          params: { authMode: "chatgpt", planType: "plus" },
+        });
+        expect(probe.isCurrent()).toBe(false);
+        const reading = probe.readAvailable();
+        await answerAccount(
+          harness,
+          sameAccount ? "quota-test@example.invalid" : "other@example.invalid",
+        );
+        if (sameAccount) {
+          const request = await harness.nextSent();
+          expect(request).toMatchObject({ method: "account/rateLimits/read" });
+          harness.receive({
+            id: (request as { id: number }).id,
+            result: {
+              rateLimits: { ...quotaSnapshot, primary: { ...quotaWindow, usedPercent: 100 } },
+              rateLimitsByLimitId: { codex: quotaSnapshot },
+              rateLimitResetCredits: null,
+            },
+          });
+        }
+        await expect(reading).resolves.toBe(sameAccount);
+        expect(probe.isCurrent()).toBe(sameAccount);
+        expect(probe.canCheck?.()).toBe(sameAccount);
+      } finally {
+        await client.stop();
+      }
+    },
+  );
+
+  it("quota recovery can re-read after its metadata request times out without reusing a dead RPC", async () => {
+    const first = createJsonRpcLineTransportHarness();
+    const second = createJsonRpcLineTransportHarness();
+    const transports = [first.transport, second.transport];
+    const client = new CodexAppServerClient(config, {
+      ...dependencies(first),
+      accountReadTimeoutMs: 50,
+      createTransport: async () => transports.shift()!,
+    });
+    try {
+      const starting = client.start();
+      await first.nextSent();
+      first.receive({ id: 1, result: initialized });
+      await starting;
+      await first.nextSent();
+      const account = client.readAccount();
+      await answerAccount(first);
+      await account;
+      const probe = client.captureUsageRecovery()!;
+      const failed = probe.readAvailable();
+      await answerAccount(first);
+      await first.nextSent(); // quota request deliberately unanswered
+      await expect(failed).rejects.toThrow(/timed out/u);
+      expect(first.closed()).toBe(true);
+      const retry = probe.readAvailable();
+      await vi.waitFor(() => expect(second.sent()).toHaveLength(1), { timeout: 200, interval: 5 });
+      await second.nextSent();
+      second.receive({ id: 1, result: initialized });
+      await second.nextSent();
+      await answerAccount(second);
+      const request = await second.nextSent();
+      second.receive({
+        id: (request as { id: number }).id,
+        result: {
+          rateLimits: quotaSnapshot,
+          rateLimitsByLimitId: null,
+          rateLimitResetCredits: null,
+        },
+      });
+      await expect(retry).resolves.toBe(true);
+      expect(second.closed()).toBe(false);
+    } finally {
+      await client.stop();
+    }
+  });
+
+  it.each(["account", "quota"])(
+    "quota recovery rechecks one sparse notification during %s read on the same RPC",
+    async (stage) => {
+      const harness = createJsonRpcLineTransportHarness();
+      const client = new CodexAppServerClient(config, dependencies(harness));
+      try {
+        const starting = client.start();
+        await harness.nextSent();
+        harness.receive({ id: 1, result: initialized });
+        await starting;
+        await harness.nextSent();
+        const account = client.readAccount();
+        await answerAccount(harness);
+        await account;
+        const probe = client.captureUsageRecovery()!;
+        const reading = probe.readAvailable();
+        if (stage === "quota") await answerAccount(harness);
+        const request = await harness.nextSent();
+        harness.receive({
+          method: "account/updated",
+          params: { authMode: "chatgpt", planType: "plus" },
+        });
+        harness.receive({
+          id: (request as { id: number }).id,
+          result:
+            stage === "quota"
+              ? {
+                  rateLimits: quotaSnapshot,
+                  rateLimitsByLimitId: null,
+                  rateLimitResetCredits: null,
+                }
+              : {
+                  account: {
+                    type: "chatgpt",
+                    email: "quota-test@example.invalid",
+                    planType: "plus",
+                  },
+                  requiresOpenaiAuth: true,
+                },
+        });
+        await vi.waitFor(() => expect(harness.sent()).toHaveLength(stage === "quota" ? 6 : 5), {
+          timeout: 200,
+          interval: 5,
+        });
+        await answerAccount(harness);
+        const quota = await harness.nextSent();
+        harness.receive({
+          id: (quota as { id: number }).id,
+          result: {
+            rateLimits: quotaSnapshot,
+            rateLimitsByLimitId: null,
+            rateLimitResetCredits: null,
+          },
+        });
+        await expect(reading).resolves.toBe(true);
+        expect(
+          harness
+            .sent()
+            .filter((message) => "method" in message && message.method === "initialize"),
+        ).toHaveLength(1);
+      } finally {
+        await client.stop();
+      }
+    },
+  );
+
   it("shares concurrent ChatGPT preflight and reuses it when starting the app server", async () => {
     const harness = createJsonRpcLineTransportHarness();
     let loginCalls = 0;
@@ -194,6 +463,223 @@ describe("CodexAppServerClient", () => {
     await expect(turn).rejects.toThrow("callback failed");
   });
 
+  it("classifies only a typed server-overloaded turn error without exposing its message", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    const starting = client.start();
+    await harness.nextSent();
+    harness.receive({ id: 1, result: initialized });
+    await starting;
+    await harness.nextSent();
+
+    const overloaded = client.sendTurn("thread-1", "continue safely");
+    await harness.nextSent();
+    harness.receive({ id: 2, result: { turn: { id: "turn-overloaded" } } });
+    harness.receive({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: {
+          id: "turn-overloaded",
+          status: "failed",
+          error: {
+            message: "Selected model is at capacity. Please try a different model.",
+            codexErrorInfo: "serverOverloaded",
+            additionalDetails: "private upstream detail",
+          },
+        },
+      },
+    });
+    await expect(overloaded).resolves.toEqual({
+      threadId: "thread-1",
+      turnId: "turn-overloaded",
+      text: "",
+      status: "failed",
+      failureKind: "server_overloaded",
+    });
+
+    const permanent = client.sendTurn("thread-1", "invalid request");
+    await harness.nextSent();
+    harness.receive({ id: 3, result: { turn: { id: "turn-permanent" } } });
+    harness.receive({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: {
+          id: "turn-permanent",
+          status: "failed",
+          error: {
+            message: "private permanent failure",
+            codexErrorInfo: "badRequest",
+            additionalDetails: null,
+          },
+        },
+      },
+    });
+    await expect(permanent).resolves.toEqual({
+      threadId: "thread-1",
+      turnId: "turn-permanent",
+      text: "",
+      status: "failed",
+      failureKind: "other",
+    });
+  });
+
+  it("classifies a typed usage-limit turn error without exposing its message", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    const starting = client.start();
+    await harness.nextSent();
+    harness.receive({ id: 1, result: initialized });
+    await starting;
+    await harness.nextSent();
+
+    const limited = client.sendTurn("thread-1", "continue safely");
+    await harness.nextSent();
+    harness.receive({ id: 2, result: { turn: { id: "turn-limited" } } });
+    harness.receive({
+      method: "turn/completed",
+      params: {
+        threadId: "thread-1",
+        turn: {
+          id: "turn-limited",
+          status: "failed",
+          error: {
+            message: "private account usage detail",
+            codexErrorInfo: "usageLimitExceeded",
+            additionalDetails: "private reset detail",
+          },
+        },
+      },
+    });
+
+    await expect(limited).resolves.toEqual({
+      threadId: "thread-1",
+      turnId: "turn-limited",
+      text: "",
+      status: "failed",
+      failureKind: "usage_limit",
+    });
+    await client.stop();
+  });
+
+  describe("agent message phases", () => {
+    const ids = { threadId: "thread-1", turnId: "turn-phase" };
+    const interim = '{"action":"start_task"}';
+    const answer = '{"action":"reply"}';
+    const delta = (itemId: string | undefined, delta: string) => ({
+      method: "item/agentMessage/delta",
+      params: { ...ids, itemId, delta },
+    });
+    const message = (id: string, phase: string | null, text: string) => ({
+      type: "agentMessage",
+      id,
+      phase,
+      text,
+    });
+    const completed = (item: ReturnType<typeof message>) => ({
+      method: "item/completed",
+      params: { ...ids, item },
+    });
+    const progress = message("progress", "commentary", interim);
+    const final = message("answer", "final_answer", answer);
+
+    it.each([
+      {
+        label: "keeps only final deltas when phases arrive at item start",
+        events: [
+          { method: "item/started", params: { ...ids, item: { ...progress, text: "" } } },
+          delta("progress", interim),
+          { method: "item/started", params: { ...ids, item: { ...final, text: "" } } },
+          delta("answer", '{"action":'),
+          delta("answer", '"reply"}'),
+        ],
+        expected: answer,
+      },
+      {
+        label: "accepts a complete item before turn/start and replaces partial deltas",
+        early: true,
+        events: [
+          delta("progress", interim),
+          completed(progress),
+          delta("answer", "{"),
+          completed(final),
+        ],
+        expected: answer,
+      },
+      {
+        label: "uses a final turn snapshot once, even alongside an unphased draft",
+        events: [delta("draft", interim), delta("answer", answer)],
+        items: [message("draft", null, interim), final],
+        expected: answer,
+      },
+      {
+        label: "does not promote commentary that looks like an instruction",
+        events: [delta("progress", interim), completed(progress)],
+        expected: "",
+      },
+      {
+        label: "does not promote anonymous deltas alongside known commentary",
+        events: [delta(undefined, interim), completed(progress)],
+        expected: "",
+      },
+      {
+        label: "leaves extra text in the final answer for strict validation",
+        events: [delta("draft", interim), completed({ ...final, text: "prefix " + answer })],
+        expected: "prefix " + answer,
+      },
+      {
+        label: "does not guess between distinct final messages",
+        events: [
+          delta("a", interim),
+          completed({ ...final, id: "a", text: interim }),
+          completed(final),
+        ],
+        expected: "",
+      },
+      {
+        label: "keeps the legacy delta stream without item identifiers",
+        events: [delta(undefined, "hello "), delta(undefined, "world")],
+        expected: "hello world",
+      },
+      {
+        label: "preserves unphased legacy messages without doubling item snapshots",
+        events: [
+          delta("a", "hello "),
+          completed(message("a", null, "hello ")),
+          delta("b", "world"),
+        ],
+        expected: "hello world",
+      },
+    ])("$label", async ({ events, early, items, expected }) => {
+      const harness = createJsonRpcLineTransportHarness();
+      const client = new CodexAppServerClient(config, dependencies(harness));
+      try {
+        const starting = client.start();
+        await harness.nextSent();
+        harness.receive({ id: 1, result: initialized });
+        await starting;
+        await harness.nextSent();
+        const turn = client.sendTurn(ids.threadId, "hello");
+        await harness.nextSent();
+        const started = { id: 2, result: { turn: { id: ids.turnId } } };
+        if (!early) {
+          harness.receive(started);
+          await flushMicrotasks();
+        }
+        for (const event of events) harness.receive(event);
+        harness.receive({
+          method: "turn/completed",
+          params: { threadId: ids.threadId, turn: { id: ids.turnId, status: "completed", items } },
+        });
+        if (early) harness.receive(started);
+        await expect(turn).resolves.toMatchObject({ status: "completed", text: expected });
+      } finally {
+        await client.stop();
+      }
+    });
+  });
+
   it("runs a ChatGPT-gated read-only session and combines streamed answer deltas", async () => {
     const harness = createJsonRpcLineTransportHarness();
     const client = new CodexAppServerClient(config, dependencies(harness));
@@ -203,7 +689,7 @@ describe("CodexAppServerClient", () => {
       method: "initialize",
       params: {
         clientInfo: { name: "whitelily-companion", title: null, version: "0.1.1" },
-        capabilities: { experimentalApi: false, requestAttestation: false },
+        capabilities: { experimentalApi: true, requestAttestation: false },
       },
     });
     harness.receive({ id: 1, result: initialized });
@@ -297,6 +783,104 @@ describe("CodexAppServerClient", () => {
       text: "",
       status: "interrupted",
     });
+  });
+
+  it("grants dynamic Minecraft tools only to an explicitly tool-enabled thread", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    const actualSpecs = createMinecraftDynamicTools(createToolRegistryHarness().dependencies).specs;
+    const dynamicTools = {
+      specs: actualSpecs,
+      call: vi.fn(async () => ({
+        contentItems: [{ type: "inputText" as const, text: '{"status":"completed"}' }],
+        success: true,
+      })),
+    };
+    client.configureDynamicTools(dynamicTools);
+
+    const starting = client.start();
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 1,
+      method: "initialize",
+      params: {
+        clientInfo: { name: "whitelily-companion", title: null, version: "0.1.1" },
+        capabilities: { experimentalApi: true, requestAttestation: false },
+      },
+    });
+    harness.receive({ id: 1, result: initialized });
+    await starting;
+    await expect(harness.nextSent()).resolves.toEqual({ method: "initialized", params: {} });
+
+    const intent = client.startThread({
+      cwd: "C:/ignored",
+      model: "gpt-5.6-terra",
+      reasoningEffort: "medium",
+      toolAccess: "none",
+    });
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 2,
+      method: "thread/start",
+      params: {
+        model: "gpt-5.6-terra",
+        cwd: "C:/WhiteLily/codex-workspace",
+        sandbox: "read-only",
+        approvalPolicy: "never",
+      },
+    });
+    harness.receive({ id: 2, result: { thread: { id: "thread-intent" } } });
+    await expect(intent).resolves.toBe("thread-intent");
+
+    const execution = client.startThread({
+      cwd: "C:/ignored",
+      model: "gpt-5.6-terra",
+      reasoningEffort: "medium",
+      toolAccess: "minecraft",
+    });
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 3,
+      method: "thread/start",
+      params: {
+        model: "gpt-5.6-terra",
+        cwd: "C:/WhiteLily/codex-workspace",
+        sandbox: "read-only",
+        approvalPolicy: "never",
+        dynamicTools: dynamicTools.specs,
+      },
+    });
+    harness.receive({ id: 3, result: { thread: { id: "thread-execution" } } });
+    await expect(execution).resolves.toBe("thread-execution");
+
+    const params = {
+      threadId: "thread-execution",
+      turnId: "turn-1",
+      callId: "call-1",
+      namespace: null,
+      tool: "minecraft_get_state",
+      arguments: { turnLease: "a".repeat(43) },
+    };
+    harness.receive({ id: "server-tool-1", method: "item/tool/call", params });
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: "server-tool-1",
+      result: {
+        contentItems: [{ type: "inputText", text: '{"status":"completed"}' }],
+        success: true,
+      },
+    });
+    expect(dynamicTools.call).toHaveBeenCalledWith(params);
+
+    harness.receive({
+      id: "server-tool-2",
+      method: "item/tool/call",
+      params: { ...params, threadId: "thread-intent" },
+    });
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: "server-tool-2",
+      result: {
+        contentItems: [{ type: "inputText", text: '{"error":"Minecraft tool is unavailable"}' }],
+        success: false,
+      },
+    });
+    expect(dynamicTools.call).toHaveBeenCalledTimes(1);
   });
 
   it("refuses an API-key login before spawning the app server", async () => {
@@ -445,6 +1029,112 @@ describe("CodexAppServerClient", () => {
     harness.receive({ id: 3, result: { thread: { id: "thread-2" } } });
     await expect(secondThread).resolves.toBe("thread-2");
 
+    await client.stop();
+  });
+
+  it("archives one thread without retiring the app server and clears its reasoning effort", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    const starting = client.start();
+    await harness.nextSent();
+    harness.receive({ id: 1, result: initialized });
+    await starting;
+    await harness.nextSent();
+
+    const thread = client.startThread({
+      cwd: "C:/ignored",
+      model: "gpt-5.6-terra",
+      reasoningEffort: "high",
+    });
+    await expect(harness.nextSent()).resolves.toMatchObject({ id: 2, method: "thread/start" });
+    harness.receive({ id: 2, result: { thread: { id: "thread-2" } } });
+    await thread;
+
+    const closing = client.closeThread("thread-2");
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 3,
+      method: "thread/archive",
+      params: { threadId: "thread-2" },
+    });
+    harness.receive({ id: 3, result: {} });
+    await expect(closing).resolves.toBeUndefined();
+
+    expect(() =>
+      client.configureRuntime({ workspacePath: "C:/other-workspace", reasoningEffort: "low" }),
+    ).toThrow("active session");
+    expect(harness.closed()).toBe(false);
+
+    const turn = client.sendTurn("thread-2", "after archive");
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 4,
+      method: "turn/start",
+      params: {
+        threadId: "thread-2",
+        input: [{ type: "text", text: "after archive", text_elements: [] }],
+        effort: "medium",
+      },
+    });
+    harness.receive({ id: 4, result: { turn: { id: "turn-1" } } });
+    harness.receive({
+      method: "turn/completed",
+      params: { threadId: "thread-2", turn: { id: "turn-1", status: "completed" } },
+    });
+    await turn;
+    await client.stop();
+  });
+
+  it("retains thread effort when archiving fails so the archive can be retried", async () => {
+    const harness = createJsonRpcLineTransportHarness();
+    const client = new CodexAppServerClient(config, dependencies(harness));
+    const starting = client.start();
+    await harness.nextSent();
+    harness.receive({ id: 1, result: initialized });
+    await starting;
+    await harness.nextSent();
+
+    const thread = client.startThread({
+      cwd: "C:/ignored",
+      model: "gpt-5.6-terra",
+      reasoningEffort: "high",
+    });
+    await harness.nextSent();
+    harness.receive({ id: 2, result: { thread: { id: "thread-2" } } });
+    await thread;
+
+    const failedClosing = client.closeThread("thread-2");
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 3,
+      method: "thread/archive",
+      params: { threadId: "thread-2" },
+    });
+    harness.receive({ id: 3, error: { code: -32_000, message: "archive failed" } });
+    await expect(failedClosing).rejects.toThrow("Codex app-server request failed");
+
+    const turn = client.sendTurn("thread-2", "after failed archive");
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 4,
+      method: "turn/start",
+      params: {
+        threadId: "thread-2",
+        input: [{ type: "text", text: "after failed archive", text_elements: [] }],
+        effort: "high",
+      },
+    });
+    harness.receive({ id: 4, result: { turn: { id: "turn-1" } } });
+    harness.receive({
+      method: "turn/completed",
+      params: { threadId: "thread-2", turn: { id: "turn-1", status: "completed" } },
+    });
+    await turn;
+
+    const retry = client.closeThread("thread-2");
+    await expect(harness.nextSent()).resolves.toEqual({
+      id: 5,
+      method: "thread/archive",
+      params: { threadId: "thread-2" },
+    });
+    harness.receive({ id: 5, result: {} });
+    await expect(retry).resolves.toBeUndefined();
     await client.stop();
   });
 

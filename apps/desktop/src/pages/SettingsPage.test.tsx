@@ -4,6 +4,7 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OwnerIdentitySnapshot } from "../../../../src/identity/ownerIdentity.js";
 import type { WhiteLilyAppApi } from "../desktopApi.js";
+import type { MinecraftComponentStatus } from "../../src-main/minecraftComponents.js";
 import { SettingsPage } from "./SettingsPage.js";
 
 const oldOwner: OwnerIdentitySnapshot = {
@@ -22,6 +23,17 @@ function api(overrides: Partial<WhiteLilyAppApi> = {}): WhiteLilyAppApi {
       revision: expectedRevision + 1,
       enabled,
     })),
+    readModelProvider: vi.fn(async () => ({
+      current: "deepseek" as const,
+      next: "deepseek" as const,
+      revision: 1,
+      localReady: false,
+      hasEnvironmentKey: false,
+      canRestart: true,
+    })),
+    readModelProviderKey: vi.fn(async () => ({ configured: false, available: true })),
+    setModelProviderKey: vi.fn(async () => ({ configured: true, available: true })),
+    clearModelProviderKey: vi.fn(async () => ({ configured: false, available: true })),
     readOwnerIdentity: vi.fn(async () => oldOwner),
     updateOwnerIdentity: vi.fn(async ({ expectedRevision, ownerUsername }) => ({
       revision: expectedRevision + 1,
@@ -29,6 +41,10 @@ function api(overrides: Partial<WhiteLilyAppApi> = {}): WhiteLilyAppApi {
       configured: true,
       presence: "offline" as const,
     })),
+    detectLanCandidates: vi.fn(async () => []),
+    getMinecraftComponentStatus: vi.fn(),
+    installMinecraftComponents: vi.fn(),
+    removeMinecraftComponents: vi.fn(),
     ...overrides,
   } as WhiteLilyAppApi;
 }
@@ -105,6 +121,69 @@ function deferred<T>() {
 describe("SettingsPage", () => {
   afterEach(cleanup);
 
+  it("allows fresh opt-in from a safety-review pause without restoring the old standard preset", async () => {
+    const setPreference = vi.fn(async () => ({
+      revision: 6,
+      enabled: true,
+      safetyPreset: "conservative" as const,
+    }));
+    const desktopApi = api({
+      readAutoConnectPreference: vi.fn(async () => ({
+        revision: 5,
+        enabled: false,
+        safetyPreset: "conservative" as const,
+        requiresSafetyReview: true as const,
+      })),
+      setAutoConnectPreference: setPreference,
+    });
+    renderSettings(desktopApi);
+    const checkbox = await screen.findByRole("checkbox", {
+      name: /Automatically connect to the open LAN world/,
+    });
+    await waitFor(() => expect((checkbox as HTMLInputElement).disabled).toBe(false));
+    expect((checkbox as HTMLInputElement).checked).toBe(false);
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((alert) => alert.textContent?.includes("Safety settings were restored")),
+    ).toBe(true);
+    await userEvent.click(checkbox);
+    await waitFor(() => expect((checkbox as HTMLInputElement).checked).toBe(true));
+    expect(setPreference).toHaveBeenCalledExactlyOnceWith({
+      expectedRevision: 5,
+      enabled: true,
+      safetyPreset: "conservative",
+    });
+  });
+
+  it("allows disabling automatic LAN connection after onboarding without changing its saved preset", async () => {
+    const setPreference = vi.fn(async () => ({
+      revision: 5,
+      enabled: false,
+      safetyPreset: "standard" as const,
+    }));
+    const desktopApi = api({
+      readAutoConnectPreference: vi.fn(async () => ({
+        revision: 4,
+        enabled: true,
+        safetyPreset: "standard" as const,
+      })),
+      setAutoConnectPreference: setPreference,
+    });
+    renderSettings(desktopApi);
+    const checkbox = await screen.findByRole("checkbox", {
+      name: /Automatically connect to the open LAN world/,
+    });
+    await waitFor(() => expect((checkbox as HTMLInputElement).checked).toBe(true));
+    await userEvent.click(checkbox);
+    await waitFor(() => expect((checkbox as HTMLInputElement).checked).toBe(false));
+    expect(setPreference).toHaveBeenCalledExactlyOnceWith({
+      expectedRevision: 4,
+      enabled: false,
+      safetyPreset: "standard",
+    });
+  });
+
   it("starts with native startup off and exposes only dedicated startup and close-to-tray controls", async () => {
     const desktopApi = api();
     renderSettings(desktopApi);
@@ -124,6 +203,176 @@ describe("SettingsPage", () => {
       });
     });
     expect("updateSettings" in desktopApi).toBe(false);
+  });
+
+  it("detects a fresh verified instance and displays only fixed component names and states", async () => {
+    const observedAt = Date.now();
+    const status: MinecraftComponentStatus = {
+      state: "ready",
+      bridgeInstalled: true,
+      bridgeActive: true,
+      avatarInstalled: true,
+      restartRequired: false,
+    };
+    const desktopApi = api({
+      detectLanCandidates: vi.fn(async () => [
+        {
+          id: "lan_candidate_1234",
+          port: 51_321,
+          version: "1.21.5",
+          observedAt,
+          expiresAt: observedAt + 60_000,
+        },
+      ]),
+      getMinecraftComponentStatus: vi.fn(async () => status),
+    });
+    renderSettings(desktopApi);
+
+    expect(await screen.findByText("Current verified PCL2 Fabric 1.21.5 instance")).toBeTruthy();
+    expect(screen.getByText("Ready")).toBeTruthy();
+    expect(screen.getByText("WhiteLily Bridge")).toBeTruthy();
+    expect(screen.getByText("WhiteLily Avatar")).toBeTruthy();
+    expect(desktopApi.getMinecraftComponentStatus).toHaveBeenCalledWith("lan_candidate_1234");
+    expect(document.body.textContent).not.toContain("51321");
+    expect(document.body.textContent).not.toContain("lan_candidate_1234");
+    expect(document.body.textContent).not.toContain(String.raw`C:\Private`);
+    expect(document.body.textContent).not.toMatch(/[a-f0-9]{64}/u);
+  });
+
+  it("does not claim an instance is verified when fresh detection finds none", async () => {
+    renderSettings(api());
+
+    expect(
+      await screen.findByText(/No current verified PCL2 Fabric 1\.21\.5 instance is available/u),
+    ).toBeTruthy();
+    expect(screen.queryByText("Current verified PCL2 Fabric 1.21.5 instance")).toBeNull();
+  });
+
+  it("renders an unsupported manager status as non-actionable and unverified", async () => {
+    const observedAt = Date.now();
+    renderSettings(
+      api({
+        detectLanCandidates: vi.fn(async () => [
+          {
+            id: "lan_candidate_1234",
+            port: 51_321,
+            version: "1.21.5",
+            observedAt,
+            expiresAt: observedAt + 60_000,
+          },
+        ]),
+        getMinecraftComponentStatus: vi.fn<WhiteLilyAppApi["getMinecraftComponentStatus"]>(
+          async () => ({
+            state: "bridge_version_unsupported",
+            bridgeInstalled: false,
+            bridgeActive: false,
+            avatarInstalled: false,
+            restartRequired: false,
+          }),
+        ),
+      }),
+    );
+
+    expect(
+      await screen.findByText(
+        "This candidate is not a verified PCL2 Fabric 1.21.5 instance. Component installation is unavailable.",
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByText("Current verified PCL2 Fabric 1.21.5 instance")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Install or update/u })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Remove Bridge/u })).toBeNull();
+  });
+
+  it("uses a fresh candidate for Bridge-only and Bridge plus Avatar install or update", async () => {
+    const observedAt = Date.now();
+    let generation = 0;
+    const detectLanCandidates = vi.fn(async () => {
+      generation += 1;
+      return [
+        {
+          id: `lan_candidate_${String(generation).padStart(4, "0")}`,
+          port: 51_321,
+          version: "1.21.5" as const,
+          observedAt,
+          expiresAt: observedAt + 60_000,
+        },
+      ];
+    });
+    const status: MinecraftComponentStatus = {
+      state: "avatar_not_installed",
+      bridgeInstalled: true,
+      bridgeActive: true,
+      avatarInstalled: false,
+      restartRequired: false,
+    };
+    const installMinecraftComponents = vi.fn(async () => status);
+    const desktopApi = api({
+      detectLanCandidates,
+      getMinecraftComponentStatus: vi.fn(async () => status),
+      installMinecraftComponents,
+    });
+    renderSettings(desktopApi);
+    const user = userEvent.setup();
+
+    await screen.findByText("Current verified PCL2 Fabric 1.21.5 instance");
+    await user.click(screen.getByRole("button", { name: "Install or update Bridge only" }));
+    await waitFor(() =>
+      expect(installMinecraftComponents).toHaveBeenCalledWith("lan_candidate_0002", ["bridge"]),
+    );
+    await user.click(screen.getByRole("button", { name: "Install or update Bridge and Avatar" }));
+    await waitFor(() =>
+      expect(installMinecraftComponents).toHaveBeenLastCalledWith("lan_candidate_0003", [
+        "bridge",
+        "avatar",
+      ]),
+    );
+    expect(detectLanCandidates).toHaveBeenCalledTimes(3);
+  });
+
+  it("removes Avatar alone but closes Avatar before Bridge using a fresh candidate", async () => {
+    const observedAt = Date.now();
+    let generation = 0;
+    const detectLanCandidates = vi.fn(async () => {
+      generation += 1;
+      return [
+        {
+          id: `lan_candidate_${String(generation).padStart(4, "0")}`,
+          port: 51_321,
+          version: "1.21.5" as const,
+          observedAt,
+          expiresAt: observedAt + 60_000,
+        },
+      ];
+    });
+    const status: MinecraftComponentStatus = {
+      state: "ready",
+      bridgeInstalled: true,
+      bridgeActive: true,
+      avatarInstalled: true,
+      restartRequired: false,
+    };
+    const removeMinecraftComponents = vi.fn(async () => status);
+    const desktopApi = api({
+      detectLanCandidates,
+      getMinecraftComponentStatus: vi.fn(async () => status),
+      removeMinecraftComponents,
+    });
+    renderSettings(desktopApi);
+    const user = userEvent.setup();
+
+    await screen.findByText("Current verified PCL2 Fabric 1.21.5 instance");
+    await user.click(screen.getByRole("button", { name: "Remove Avatar" }));
+    await waitFor(() =>
+      expect(removeMinecraftComponents).toHaveBeenCalledWith("lan_candidate_0002", ["avatar"]),
+    );
+    await user.click(screen.getByRole("button", { name: "Remove Bridge and Avatar" }));
+    await waitFor(() =>
+      expect(removeMinecraftComponents).toHaveBeenLastCalledWith("lan_candidate_0003", [
+        "avatar",
+        "bridge",
+      ]),
+    );
+    expect(detectLanCandidates).toHaveBeenCalledTimes(3);
   });
 
   it("reloads a close-to-tray conflict, retains the desired value, and requires reapply", async () => {
@@ -149,6 +398,114 @@ describe("SettingsPage", () => {
       expectedRevision: 2,
       enabled: false,
     });
+  });
+
+  it("can schedule a local provider from Settings without changing a live session", async () => {
+    const status = {
+      current: "openai",
+      next: "openai",
+      revision: 2,
+      localReady: true,
+      hasEnvironmentKey: false,
+      canRestart: true,
+    } as const;
+    const setModelProvider = vi.fn(async () => ({
+      ...status,
+      next: "local" as const,
+      revision: 3,
+    }));
+    const desktop = api({
+      readModelProvider: async () => status,
+      setModelProvider,
+      getAccount: async () => ({ status: "signed_in", auth: "chatgpt" }),
+      quitApplication: vi.fn(),
+      restartApplication: vi.fn(),
+      start: vi.fn(),
+      stop: vi.fn(),
+    });
+    renderSettings(desktop);
+    expect(await screen.findByText("Signed in to ChatGPT.")).toBeTruthy();
+    await userEvent.click(screen.getByRole("radio", { name: "Local Qwen3 8B" }));
+    expect(screen.getByText(/no cloud fallback/u)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "Save choice" }));
+    expect(setModelProvider).toHaveBeenCalledExactlyOnceWith({
+      provider: "local",
+      expectedRevision: 2,
+    });
+    expect(screen.getByText("Using ChatGPT now")).toBeTruthy();
+    expect(screen.getByText("Next launch uses Local Qwen3 8B")).toBeTruthy();
+    expect(desktop.readModelProviderKey).not.toHaveBeenCalled();
+    expect(desktop.restartApplication).not.toHaveBeenCalled();
+    expect(desktop.quitApplication).not.toHaveBeenCalled();
+    expect(desktop.start).not.toHaveBeenCalled();
+    expect(desktop.stop).not.toHaveBeenCalled();
+  });
+
+  it("does not offer to save a local selection until both files are present", async () => {
+    const desktop = api({ setModelProvider: vi.fn() });
+    renderSettings(desktop);
+    await userEvent.click(await screen.findByRole("radio", { name: "Local Qwen3 8B" }));
+    expect(screen.getByText(/Install the local model/u)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save choice" })).toHaveProperty("disabled", true);
+    expect(desktop.setModelProvider).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "zh-CN",
+      "DeepSeek 在云端运行，按用量计费。Chat 适合快速对话，Reasoner 适合深度思考。",
+      "使用 ChatGPT 账号连接云端。可选模型和使用额度取决于你的账号。",
+    ],
+    [
+      "en",
+      "DeepSeek runs in the cloud and bills by usage. Choose Chat for quick replies or Reasoner for deeper thinking.",
+      "Sign in to ChatGPT to use cloud models. Your account determines which models and usage limits are available.",
+    ],
+  ] as const)(
+    "explains each cloud provider before a credential is entered (%s)",
+    async (locale, deepseek, openai) => {
+      const desktop = api();
+      renderSettings(desktop, { locale });
+      await screen.findByText(deepseek);
+      await userEvent.click(screen.getByRole("radio", { name: "ChatGPT" }));
+      expect(screen.getByText(openai)).toBeTruthy();
+      expect(screen.queryByText(deepseek)).toBeNull();
+      expect(desktop.setModelProviderKey).not.toHaveBeenCalled();
+    },
+  );
+
+  it("saves a provider key without ever echoing it back", async () => {
+    const readModelProviderKey = vi
+      .fn()
+      .mockResolvedValueOnce({ configured: false, available: true })
+      .mockResolvedValueOnce({ configured: true, available: true });
+    const setModelProviderKey = vi.fn(async () => ({ configured: true, available: true }));
+    renderSettings(api({ readModelProviderKey, setModelProviderKey }));
+
+    expect(await screen.findByTestId("provider-key-status")).toHaveProperty(
+      "textContent",
+      "Not configured",
+    );
+    await userEvent.type(screen.getByLabelText("DeepSeek API key"), "sk-test-deepseek-0123456789");
+    await userEvent.click(screen.getByRole("button", { name: "Save key" }));
+
+    expect(setModelProviderKey).toHaveBeenCalledWith("sk-test-deepseek-0123456789");
+    expect((await screen.findByTestId("provider-key-status")).textContent).toBe("Configured");
+    expect((screen.getByLabelText("DeepSeek API key") as HTMLInputElement).value).toBe("");
+    expect(await screen.findByText("Key saved. Restart WhiteLily to use it.")).toBeTruthy();
+  });
+
+  it("reports an unusable encryption backend instead of offering the field", async () => {
+    renderSettings(
+      api({
+        readModelProviderKey: vi.fn(async () => ({ configured: false, available: false })),
+      }),
+    );
+
+    expect(
+      await screen.findByText("This system cannot encrypt the key, so it cannot be saved."),
+    ).toBeTruthy();
+    expect(screen.queryByLabelText("DeepSeek API key")).toBeNull();
   });
 
   it("switches between Chinese and English with matching copy", async () => {
