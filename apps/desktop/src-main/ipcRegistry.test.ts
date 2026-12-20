@@ -1,6 +1,9 @@
 // @vitest-environment node
 
 import { EventEmitter } from "node:events";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 import {
@@ -12,6 +15,7 @@ import {
 } from "../../../src/desktop/desktopProtocol.js";
 import type { OwnerIdentitySnapshot } from "../../../src/identity/ownerIdentity.js";
 import type { RuntimeSnapshot } from "../../../src/runtime/runtimeEvents.js";
+import { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
 import {
   createPreloadTransport,
   createWhiteLilyApi,
@@ -266,7 +270,7 @@ function createRegistryHarness(
   avatarModels?: AvatarModelsPort,
   providerOptions: Pick<
     Parameters<typeof registerIpcHandlers>[0],
-    "modelProvider" | "requestApplicationRestart"
+    "modelProvider" | "requestApplicationRestart" | "orePreviewPreferences"
   > = {},
 ) {
   const loginExpiresAt = Date.now() + 60_000;
@@ -446,6 +450,108 @@ function createRegistryHarness(
 }
 
 describe("IPC registry", () => {
+  it("persists the last discrete value across a new store without a running game", async () => {
+    const root = await mkdtemp(join(tmpdir(), "whitelily-ore-preview-"));
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      orePreviewPreferences: new OrePreviewPreferences(root),
+    });
+    try {
+      const api = createWhiteLilyApi({
+        invoke: async (channel, ...args) => h.invoke(channel, ...args),
+        subscribe: () => () => undefined,
+      });
+      expect(await api.readOrePreviewDuration!()).toBe(24);
+      const inputs = [3, 50, 4, 29];
+      expect(await Promise.all(inputs.map((n) => api.setOrePreviewDuration!(n)))).toEqual(inputs);
+      expect(await new OrePreviewPreferences(root).read()).toBe(29);
+      expect(h.request).not.toHaveBeenCalled();
+    } finally {
+      h.cleanup();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it("bounds both ore duration IPC endpoints without contacting the game or runtime", async () => {
+    const preferences = { read: vi.fn(async () => 24), save: vi.fn(async (n: number) => n) };
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      orePreviewPreferences: preferences,
+    });
+    const invoke = vi.fn(async (channel: string, ...args: unknown[]) => h.invoke(channel, ...args));
+    const api = createWhiteLilyApi({ invoke, subscribe: () => () => undefined });
+    try {
+      for (const value of [
+        2,
+        51,
+        -1,
+        2.4,
+        49.3,
+        NaN,
+        Infinity,
+        "24",
+        true,
+        null,
+        { duration: 24 },
+        [24],
+      ]) {
+        await expect(api.setOrePreviewDuration!(value as number)).rejects.toThrow();
+        await expect(h.invoke("whitelily:set-ore-preview-duration", value)).rejects.toThrow();
+      }
+      await expect(h.invoke("whitelily:read-ore-preview-duration", 3)).rejects.toThrow();
+      await expect(h.invoke("whitelily:set-ore-preview-duration", 3, 50)).rejects.toThrow();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(preferences.save).not.toHaveBeenCalled();
+      await expect(api.readOrePreviewDuration!()).resolves.toBe(24);
+      for (const value of [3, 24, 50])
+        await expect(api.setOrePreviewDuration!(value)).resolves.toBe(value);
+      expect(h.request).not.toHaveBeenCalled();
+      expect(h.detectLanCandidates).not.toHaveBeenCalled();
+      preferences.read.mockResolvedValueOnce(999);
+      await expect(h.invoke("whitelily:read-ore-preview-duration")).rejects.toThrow();
+      preferences.save.mockResolvedValueOnce(12);
+      await expect(h.invoke("whitelily:set-ore-preview-duration", 15)).rejects.toThrow();
+      invoke.mockResolvedValueOnce(80);
+      await expect(api.readOrePreviewDuration!()).rejects.toThrow();
+      invoke.mockResolvedValueOnce(11);
+      await expect(api.setOrePreviewDuration!(10)).rejects.toThrow();
+    } finally {
+      h.cleanup();
+    }
+    expect(h.handlers.has("whitelily:read-ore-preview-duration")).toBe(false);
+    expect(h.handlers.has("whitelily:set-ore-preview-duration")).toBe(false);
+  });
+
+  it("serializes ore saves and reads, including after a failed write", async () => {
+    let stored = 24;
+    const paused = Promise.withResolvers<void>();
+    const preferences = {
+      read: vi.fn(async () => stored),
+      save: vi.fn(async (value: number) => {
+        if (value === 5) {
+          await paused.promise;
+          throw new Error("private details");
+        }
+        stored = value;
+        return stored;
+      }),
+    };
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      orePreviewPreferences: preferences,
+    });
+    try {
+      const first = expect(h.invoke("whitelily:set-ore-preview-duration", 5)).rejects.toThrow(
+        "unavailable",
+      );
+      const second = h.invoke("whitelily:set-ore-preview-duration", 43);
+      const read = h.invoke("whitelily:read-ore-preview-duration");
+      await vi.waitFor(() => expect(preferences.save).toHaveBeenCalledTimes(1));
+      expect(preferences.read).not.toHaveBeenCalled();
+      paused.resolve();
+      await first;
+      await expect(second).resolves.toBe(43);
+      await expect(read).resolves.toBe(43);
+    } finally {
+      h.cleanup();
+    }
+  });
   it("only forwards validated task limits through fixed channels and unwraps the results", async () => {
     const h = createRegistryHarness();
     const api = createWhiteLilyApi({
@@ -805,6 +911,8 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setCloseToTraySetting,
         WHITE_LILY_IPC_CHANNELS.readAutoConnectPreference,
         WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference,
+        WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration,
+        WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
       ].sort(),
     );
     expect(handlers.has("whitelily:execute")).toBe(false);
@@ -1970,6 +2078,8 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setCloseToTraySetting,
         WHITE_LILY_IPC_CHANNELS.readAutoConnectPreference,
         WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference,
+        WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration,
+        WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
       ].sort(),
     );
     expect(unsubscribeSupervisor).toHaveBeenCalledOnce();
@@ -2197,6 +2307,8 @@ describe("typed preload API", () => {
         "setCloseToTraySetting",
         "readAutoConnectPreference",
         "setAutoConnectPreference",
+        "readOrePreviewDuration",
+        "setOrePreviewDuration",
       ].sort(),
     );
     await api.status();

@@ -67,6 +67,8 @@ it("runs the built preload with only sandbox-approved module access", async () =
         quitApplication: expect.any(Function),
         removeMinecraftComponents: expect.any(Function),
         readOwnerIdentity: expect.any(Function),
+        readOrePreviewDuration: expect.any(Function),
+        setOrePreviewDuration: expect.any(Function),
         updateOwnerIdentity: expect.any(Function),
         subscribeOwnerIdentity: expect.any(Function),
         subscribeAvatarModels: expect.any(Function),

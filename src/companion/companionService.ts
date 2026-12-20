@@ -29,6 +29,7 @@ import {
 } from "./ownerFishing.js";
 import { loggingActions, requestsLogging, runOwnerLogging } from "./ownerLogging.js";
 import { LoggingConsent } from "./loggingConsent.js";
+import { miningRequest, mineAssent, runOwnerMining } from "./ownerMining.js";
 import { observeBlockConfirmations } from "./blockConfirmationPreview.js";
 import { followActions, ownerFollowCommand, runOwnerFollow } from "./ownerFollow.js";
 import {
@@ -573,6 +574,7 @@ export interface CompanionServiceDependencies {
   onAuthorityLost?: (event: RuntimeAuthorityLoss) => void;
   requestedTaskLimits?: Partial<TaskLimits>;
   readTaskLimitPreferences?: () => Promise<Partial<TaskLimits>>;
+  readOreRevealTenths?: () => Promise<number>;
   logger?: Pick<SafeLogger, "error"> & Partial<Pick<SafeLogger, "info">>;
   setTimer?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -635,7 +637,8 @@ interface AutonomousPublicationScope {
 }
 
 interface IntentStamp {
-  readonly routine?: "fish" | "plant" | "resumePlant" | "stopPlant" | "follow" | "logging";
+  readonly routine?:
+    "fish" | "plant" | "resumePlant" | "stopPlant" | "follow" | "logging" | "mining";
   readonly recent: readonly RecentDialogueLine[];
   readonly recalled?: readonly RecentDialogueLine[];
   readonly contextEpoch: number;
@@ -648,6 +651,7 @@ interface IntentStamp {
   readonly ownerRevision: number;
   readonly worldGeneration: number;
   readonly taskLeaseAtDispatch: Readonly<TaskLease> | null;
+  readonly ownerReceipt?: { taskCurrent: () => boolean; interrupted: boolean };
   readonly farmingPermissionEpochAtDispatch: number | undefined;
   readonly threadPair: CodexThreadPair;
 }
@@ -995,7 +999,7 @@ export class CompanionService {
     | {
         controller: AbortController;
         lease: TaskLease;
-        routine?: "fish" | "plant" | "follow" | "logging";
+        routine?: "fish" | "plant" | "follow" | "logging" | "mining";
       }
     | undefined;
   // Connection and death pauses can clear automatically. An owner stop survives
@@ -2083,6 +2087,7 @@ export class CompanionService {
         route.text !== event.message &&
         (this.loggingConsent.waiting ||
           requestsLogging(route.text) ||
+          miningRequest(route.text) ||
           classifyLocalRequest(route.text) ||
           (this.dependencies.delivery &&
             interpretDelivery(route.text, this.currentDeliveryOffer()).kind !== "none") ||
@@ -2902,6 +2907,20 @@ export class CompanionService {
     const localTask = this.scout;
     const follow = ownerFollowCommand(message);
     if (
+      mineAssent.test(message.trim()) &&
+      !localTask &&
+      !this.hasActiveTask() &&
+      !this.hasPendingOwnerDecision() &&
+      !this.mergedMessages.length &&
+      this.canAdmitOwnerMessage()
+    ) {
+      this.transcript.append("owner", message);
+      const reply = "现在没有待确认的矿石标记。先说“帮我挖矿”或指定矿种，等我标好再确认。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
+    if (
       follow === "stop" &&
       localTask?.routine !== "follow" &&
       !this.hasActiveTask() &&
@@ -2918,7 +2937,11 @@ export class CompanionService {
       (/^(?:停下|停下来|停止|停|算了|取消|停一下|别动|原地待命)(?:吧|呀)?[。!！]?$/u.test(
         message.trim(),
       ) ||
-        (localTask.routine === "follow" && follow === "stop") ||
+        ((localTask.routine === "follow" || localTask.routine === "mining") && follow === "stop") ||
+        (localTask.routine === "mining" &&
+          /^(?:先)?(?:别挖|不要挖|不挖|停止挖矿|停止采矿|别挖矿|取消挖矿)了?[。!！]?$/u.test(
+            message.trim(),
+          )) ||
         (localTask.routine === "logging" &&
           /^(?:别砍了|不要砍了|停止砍树|停止伐木|不砍了|先别砍了)(?:吧|呀)?[。!！]?$/u.test(
             message.trim(),
@@ -2931,13 +2954,15 @@ export class CompanionService {
       this.transcript.append("owner", message);
       this.cancelScout("owner_stop");
       const reply =
-        localTask.routine === "logging"
-          ? "好，已停止砍树。"
-          : localTask.routine === "follow"
-            ? "好，我停下了，不再跟着你。"
-            : localTask.routine === "fish"
-              ? "好，已停止钓鱼。"
-              : "好，已停止种植。";
+        localTask.routine === "mining"
+          ? "好，已停止采矿。"
+          : localTask.routine === "logging"
+            ? "好，已停止砍树。"
+            : localTask.routine === "follow"
+              ? "好，我停下了，不再跟着你。"
+              : localTask.routine === "fish"
+                ? "好，已停止钓鱼。"
+                : "好，已停止种植。";
       if (source === "desktop") this.transcript.append("companion", reply);
       else void this.say(reply).catch(() => undefined);
       return;
@@ -2948,6 +2973,7 @@ export class CompanionService {
       this.dependencies.taskController.isLeaseLive(localTask.lease) &&
       this.canAdmitOwnerMessage() &&
       ((localTask.routine === "follow" && follow === "start") ||
+        (localTask.routine === "mining" && mineAssent.test(message.trim())) ||
         (localTask.routine === "logging" &&
           /^(?:砍完了吗|砍好了吗|砍到了吗|还在砍吗|继续|继续砍|继续砍树|可以呀?|好的?|好呀|行)[?？!！。]?$/u.test(
             message.trim(),
@@ -2958,13 +2984,15 @@ export class CompanionService {
     ) {
       this.transcript.append("owner", message);
       const reply =
-        localTask.routine === "logging"
-          ? "还在处理刚才那棵树，等核对完背包再告诉你拿到了多少原木。"
-          : localTask.routine === "follow"
-            ? "还在跟着你。离得近时我会停下来等你。"
-            : localTask.routine === "fish"
-              ? "还在钓鱼，等核实背包里的鱼获后告诉你。"
-              : "还在处理播种，看到幼苗后我会告诉你。";
+        localTask.routine === "mining"
+          ? "我在核对这次的矿石，稍等一下。"
+          : localTask.routine === "logging"
+            ? "还在处理刚才那棵树，等核对完背包再告诉你拿到了多少原木。"
+            : localTask.routine === "follow"
+              ? "还在跟着你。离得近时我会停下来等你。"
+              : localTask.routine === "fish"
+                ? "还在钓鱼，等核实背包里的鱼获后告诉你。"
+                : "还在处理播种，看到幼苗后我会告诉你。";
       if (source === "desktop") this.transcript.append("companion", reply);
       else void this.say(reply).catch(() => undefined);
       return;
@@ -3058,6 +3086,7 @@ export class CompanionService {
       deliveryRequested ||
       automation ||
       follow === "start" ||
+      miningRequest(message) ||
       requestsLogging(message)
     )
       this.stopGaze();
@@ -3097,6 +3126,12 @@ export class CompanionService {
         : null,
     );
     const activeTask = this.dependencies.taskController.current();
+    // Capture authority before suspension and the merge window. A different task
+    // can already be running by the time the intent is sent to the model.
+    const ownerReceipt = {
+      taskCurrent: this.dependencies.taskController.captureAuthorityEpoch(),
+      interrupted: !!activeTask && !hadPendingDecision,
+    };
     if (activeTask && requiresWalking(message)) this.walkOnlyLease = taskLeaseKey(activeTask.lease);
     if (activeTask) this.dependencies.actionRunner.suspend(activeTask.lease, "owner_message");
     else this.dependencies.executor.stopAll({ preserveTask: true });
@@ -3226,6 +3261,7 @@ export class CompanionService {
                 dialogue.admit(combined);
             },
             sameDialogue ? dialogue.recall(combined) : [],
+            ownerReceipt,
           ),
         );
       }
@@ -3343,11 +3379,14 @@ export class CompanionService {
         return true;
       }
     }
-    const direct = requestsLogging(text)
-      ? "logging"
-      : ownerFollowCommand(text) === "start"
-        ? "follow"
-        : undefined;
+    const ore = miningRequest(text);
+    const direct = ore
+      ? "mining"
+      : requestsLogging(text)
+        ? "logging"
+        : ownerFollowCommand(text) === "start"
+          ? "follow"
+          : undefined;
     // An explicit new physical command can replace a still-running task, but
     // never answers a pending question or resumes a suspended parent.
     const available = () =>
@@ -3395,19 +3434,34 @@ export class CompanionService {
     await this.applyTaskDecision(
       {
         kind: "start_task",
-        naturalReply: routine === "logging" ? "我先去确认树干和周围的方块。" : null,
+        naturalReply:
+          routine === "mining"
+            ? ore?.continuous
+              ? "我会跟着你找矿，每批最多标记 " +
+                ore.maximum +
+                " 块，每次等你同意再挖。说“停止挖矿”就结束。"
+              : "我先找能看清的矿石，核实后告诉你。"
+            : routine === "logging"
+              ? "我先去确认树干和周围的方块。"
+              : null,
         memoryCandidates: [],
         task: {
-          goal:
-            routine === "logging"
+          goal: ore
+            ? ore.dig
+              ? ore.continuous
+                ? "跟随主人找矿，每批最多 " + ore.maximum + " 块，逐批确认并核对入包"
+                : "定位一块矿石，确认后开采并核对掉落物"
+              : "仅看向附近矿石，报告矿种和距离"
+            : routine === "logging"
               ? "步行寻找指定的树，砍一棵并核实背包里的原木"
               : routine === "follow"
                 ? "跟随主人，遇阻时传送到主人身边，靠近后等待主人继续移动"
                 : routine === "fish"
                   ? "在附近钓一次鱼并核实鱼获"
                   : "在附近种下一株小麦并核实幼苗",
-          allowedActions:
-            routine === "logging"
+          allowedActions: ore
+            ? ore.actions
+            : routine === "logging"
               ? loggingActions
               : routine === "follow"
                 ? followActions
@@ -3427,7 +3481,7 @@ export class CompanionService {
     this.mood.record("owner_message");
     if ((await this.routePracticalRequest(text, stamp)) || !this.isIntentCurrent(stamp)) return;
     const decision = await this.resolveOwnerIntent(text, stamp);
-    if (!this.isIntentCurrent(stamp)) return;
+    if (decision === "timeout" || !this.isIntentCurrent(stamp)) return;
     const current = this.dependencies.taskController.current();
     const withdrawn = (current || this.suspendedTaskGoals.length > 0) && goalWithdrawal(text);
     if (withdrawn && decision?.kind !== "stop_task") {
@@ -3652,7 +3706,7 @@ export class CompanionService {
   private async resolveOwnerIntent(
     text: string,
     stamp: IntentStamp,
-  ): Promise<OwnerIntentDecision | undefined> {
+  ): Promise<OwnerIntentDecision | "timeout" | undefined> {
     let prompt: string;
     let localFollowUp: LocalFollowUp | undefined;
     let acknowledgement: ReturnType<typeof acknowledgementContext>;
@@ -3745,6 +3799,7 @@ export class CompanionService {
       return undefined;
     }
     let nextPrompt = prompt;
+    let timedOut = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = await this.sendAttempt(
         "intent",
@@ -3759,7 +3814,12 @@ export class CompanionService {
         undefined,
         false,
         attempt === 0 ? localFollowUp : undefined,
+        () => {
+          timedOut = true;
+          return this.handleOwnerIntentTimeout(stamp);
+        },
       );
+      if (timedOut) return "timeout";
       if (!result || !this.isIntentCurrent(stamp)) return undefined;
       const parsed = this.parseJson(result.text);
       try {
@@ -3861,6 +3921,7 @@ export class CompanionService {
     recent: readonly RecentDialogueLine[] = this.recentDialogue.snapshot(Date.now()),
     admit?: () => void,
     recalled: readonly RecentDialogueLine[] = [],
+    ownerReceipt?: IntentStamp["ownerReceipt"],
   ): Promise<IntentStamp> {
     const contextEpoch = this.memoryReset;
     const messageSequence = this.messageSequence;
@@ -3893,6 +3954,7 @@ export class CompanionService {
       ownerRevision,
       worldGeneration,
       taskLeaseAtDispatch,
+      ...(ownerReceipt ? { ownerReceipt } : {}),
       farmingPermissionEpochAtDispatch,
       threadPair,
     });
@@ -5018,6 +5080,9 @@ export class CompanionService {
 
       let outcome: CompanionTaskExecutionOutcome | undefined;
       let practicalReply: string | undefined;
+      // Only the live, owner-bound local prompt can distinguish a refusal
+      // from an execution failure. Never infer it from generated text.
+      let miningStop: "owner_stop" | "timeout" | undefined;
       if (stamp.routine && !inherited && !pendingParent) {
         const {
           minecraft,
@@ -5053,6 +5118,7 @@ export class CompanionService {
           isCurrent: () =>
             current() &&
             (stamp.routine === "logging" ||
+              stamp.routine === "mining" ||
               stamp.routine === "follow" ||
               stamp.routine === "fish" ||
               farmingPreference.snapshot().status === "allowed"),
@@ -5076,67 +5142,90 @@ export class CompanionService {
                 ? "plant"
                 : stamp.routine,
           };
+          const followRecovery: Parameters<typeof runOwnerFollow>[2] = {
+            prepare: async (signal) => {
+              const wait = this.nextRecallAt - Date.now();
+              if (wait > 0) await waitForRecall(Math.min(4000, wait), undefined, { signal });
+              if (
+                !current() ||
+                signal.aborted ||
+                policy.walkOnly ||
+                this.walkOnlyLease === taskLeaseKey(lease)
+              )
+                return false;
+              return (
+                !!(await this.dependencies.compatibilityVerified?.()) &&
+                !!(await this.dependencies.safetyPresetAllows?.()) &&
+                (await minecraft.isOwnerOnline(ownerUsername)) &&
+                current() &&
+                !signal.aborted &&
+                this.dependencies.ownerUsername() === ownerUsername &&
+                !this.recallController &&
+                Date.now() >= this.nextRecallAt
+              );
+            },
+            reserve: () => {
+              this.nextRecallAt = Date.now() + 4000;
+            },
+            notify: async (line) => {
+              if (current()) await this.sendOwnerReply(line, stamp);
+            },
+          };
           const result = !checked
             ? { status: "stopped" as const, reply: "暂时无法核实主人在线状态或当前世界权限。" }
-            : stamp.routine === "logging"
-              ? await runOwnerLogging(
+            : stamp.routine === "mining"
+              ? await runOwnerMining(
                   ownerText,
                   { ...ctx, signal: this.scout.controller.signal },
-                  (blocks) =>
-                    this.loggingConsent.ask(
+                  async (targets, label) => {
+                    const answer = await this.loggingConsent.ask(
                       minecraft,
-                      blocks,
+                      targets.map((t) => ({ position: { ...t.position }, blockName: t.blockName })),
                       this.scout!.controller.signal,
                       ctx.isCurrent,
                       (line) => this.sendOwnerReply(line, stamp),
-                    ),
+                      label,
+                      this.dependencies.readOreRevealTenths,
+                    );
+                    if (answer === "denied") miningStop = "owner_stop";
+                    if (answer === "timeout") miningStop = "timeout";
+                    return answer;
+                  },
+                  followRecovery,
                 )
-              : stamp.routine === "follow"
-                ? await runOwnerFollow(
+              : stamp.routine === "logging"
+                ? await runOwnerLogging(
+                    ownerText,
                     { ...ctx, signal: this.scout.controller.signal },
-                    async () => {
-                      if (current())
-                        await this.sendOwnerReply(
-                          "好，我跟着你走。路不通时我会尝试传送到你身边，你停下时我就在旁边等你。",
-                          stamp,
-                        );
-                    },
-                    {
-                      prepare: async (signal) => {
-                        const wait = this.nextRecallAt - Date.now();
-                        if (wait > 0)
-                          await waitForRecall(Math.min(4000, wait), undefined, { signal });
-                        if (
-                          !current() ||
-                          signal.aborted ||
-                          policy.walkOnly ||
-                          this.walkOnlyLease === taskLeaseKey(lease)
-                        )
-                          return false;
-                        return (
-                          !!(await this.dependencies.compatibilityVerified?.()) &&
-                          !!(await this.dependencies.safetyPresetAllows?.()) &&
-                          (await minecraft.isOwnerOnline(ownerUsername)) &&
-                          current() &&
-                          !signal.aborted &&
-                          this.dependencies.ownerUsername() === ownerUsername &&
-                          !this.recallController &&
-                          Date.now() >= this.nextRecallAt
-                        );
-                      },
-                      reserve: () => {
-                        this.nextRecallAt = Date.now() + 4000;
-                      },
-                      notify: async (line) => {
-                        if (current()) await this.sendOwnerReply(line, stamp);
-                      },
-                    },
+                    (blocks) =>
+                      this.loggingConsent.ask(
+                        minecraft,
+                        blocks,
+                        this.scout!.controller.signal,
+                        ctx.isCurrent,
+                        (line) => this.sendOwnerReply(line, stamp),
+                      ),
                   )
-                : stamp.routine === "fish"
-                  ? await runOwnerFishing({ ...ctx, signal: this.scout.controller.signal })
-                  : stamp.routine === "stopPlant" || status !== "allowed"
-                    ? { status: "stopped" as const, reply: "我还没有小麦种植许可，先不动这块地。" }
-                    : await runOwnerPlanting(ownerText, ctx, legacyReview);
+                : stamp.routine === "follow"
+                  ? await runOwnerFollow(
+                      { ...ctx, signal: this.scout.controller.signal },
+                      async () => {
+                        if (current())
+                          await this.sendOwnerReply(
+                            "好，我跟着你走。路不通时我会尝试传送到你身边，你停下时我就在旁边等你。",
+                            stamp,
+                          );
+                      },
+                      followRecovery,
+                    )
+                  : stamp.routine === "fish"
+                    ? await runOwnerFishing({ ...ctx, signal: this.scout.controller.signal })
+                    : stamp.routine === "stopPlant" || status !== "allowed"
+                      ? {
+                          status: "stopped" as const,
+                          reply: "我还没有小麦种植许可，先不动这块地。",
+                        }
+                      : await runOwnerPlanting(ownerText, ctx, legacyReview);
           if (!current()) return;
           this.scout = undefined;
           const verified = result ?? {
@@ -5371,7 +5460,7 @@ export class CompanionService {
         outcome.status === "stopped" || outcome.farmingPermissionRequest == null
           ? false
           : this.beginFarmingPermissionRequest(outcome.farmingPermissionRequest.plotSummary);
-      taskStopReason = outcome.status === "stopped" ? "failed" : "completed";
+      taskStopReason = outcome.status === "stopped" ? (miningStop ?? "failed") : "completed";
       await this.persistTaskExecutionOutcome(
         task.disclosure.goal,
         outcome,
@@ -5438,7 +5527,8 @@ export class CompanionService {
           (verification === undefined || verification.status === "completed");
       }
       if (practicalReply && outcomeCurrent()) {
-        if (outcome.status === "stopped") this.rememberPracticalFailure(practicalReply);
+        if (outcome.status === "stopped" && !miningStop)
+          this.rememberPracticalFailure(practicalReply);
         await this.sendOwnerReply(practicalReply, stamp);
       } else if (outcome.status === "stopped" && verification === undefined) {
         try {
@@ -5589,6 +5679,7 @@ export class CompanionService {
       /[\r\n]/u.test(text) &&
       (this.loggingConsent.waiting ||
         requestsLogging(singleLine) ||
+        miningRequest(singleLine) ||
         classifyLocalRequest(singleLine) ||
         requestsFishing(singleLine) ||
         requestsPlanting(singleLine) ||
@@ -6560,6 +6651,32 @@ export class CompanionService {
       this.recentDialogue.append("companion", publicReply, Date.now());
   }
 
+  private handleOwnerIntentTimeout(stamp: IntentStamp): "stale" | "stopped" | "preserved" {
+    const lease = stamp.taskLeaseAtDispatch;
+    const { actionQueue, taskController } = this.dependencies;
+    if (
+      !stamp.ownerReceipt?.taskCurrent() ||
+      (lease && !taskController.isLeaseLive(lease)) ||
+      !this.isIntentCurrent(stamp)
+    )
+      return "stale";
+    if (
+      !lease ||
+      !stamp.ownerReceipt.interrupted ||
+      stamp.questionReceipt ||
+      stamp.farmingPermissionEpochAtDispatch !== undefined ||
+      this.hasPendingOwnerDecision() ||
+      this.loggingConsent.waiting ||
+      this.queuedConfirmations.size ||
+      actionQueue.hasPendingConfirmation(lease)
+    )
+      return "preserved";
+    // The owner's intent is unknown. Retire even late queued work for this
+    // suspended lease without resuming any action or interrupting a new task.
+    taskController.stop("timeout");
+    return "stopped";
+  }
+
   private async sendAttempt(
     role: "intent" | "execution",
     prompt: string,
@@ -6573,6 +6690,7 @@ export class CompanionService {
     publication?: AutonomousPublicationScope,
     coordinatesRequested = false,
     localFollowUp?: LocalFollowUp,
+    onIntentTimeout?: () => "stale" | "stopped" | "preserved",
   ): Promise<CodexTurnResult | undefined> {
     if (role === "intent" && toolsEnabled) {
       throw new Error("intent turns cannot enable tools");
@@ -6618,6 +6736,13 @@ export class CompanionService {
         }
         expired = true;
         const info = deadline.metrics();
+        if (role === "execution" && this.activeExecutionTurn === active)
+          this.activeExecutionTurn = undefined;
+        if (role === "intent") this.activeIntentTurns.delete(active);
+        this.interruptTurn(active);
+        const ownerTimeout = role === "intent" ? onIntentTimeout?.() : undefined;
+        void this.logger.error("model_wait_timeout", { role, ...info }).catch(() => undefined);
+        if (ownerTimeout === "stale") return;
         if (!publication) {
           this.lastModelIssue = {
             provider: modelProvider(this.selectedModel),
@@ -6628,14 +6753,9 @@ export class CompanionService {
             ),
           };
         }
-        if (role === "execution" && this.activeExecutionTurn === active)
-          this.activeExecutionTurn = undefined;
-        if (role === "intent") this.activeIntentTurns.delete(active);
-        this.interruptTurn(active);
         if (task && this.dependencies.taskController.isLeaseLive(task.lease)) {
           this.dependencies.taskController.stop("timeout");
         }
-        void this.logger.error("model_wait_timeout", { role, ...info }).catch(() => undefined);
         if (
           !publication &&
           this.codexHealthy &&
@@ -6643,10 +6763,10 @@ export class CompanionService {
           !this.dependencies.mode.snapshot().paused
         ) {
           const issue = this.lastModelIssue;
+          const notice = issue ? gameModelNotice(issue, false) : "等待模型超时，";
           void this.say(
-            issue
-              ? gameModelNotice(issue, false) + "这次请求已停止。"
-              : "等待模型超时，这次请求已停止。",
+            notice +
+              (ownerTimeout === "stopped" ? "已停止原任务，请重发指令。" : "这次请求已停止。"),
           ).catch(() => undefined);
         }
       },

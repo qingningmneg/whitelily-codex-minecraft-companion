@@ -20,6 +20,8 @@ import {
 import { DocumentStoreError } from "../../../src/storage/documentStore.js";
 import { autoConnectPreferenceInputSchema } from "../../../src/desktop/autoConnectPreference.js";
 import type { AutoConnectPreferences } from "./autoConnectPreferences.js";
+import type { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
+import { isOreRevealTenths } from "../../../src/minecraft/orePreviewTiming.js";
 import type { ConfirmedWorldBinding } from "../../../src/world/worldProfileStore.js";
 import type { ExternalUrlPolicy } from "./externalUrlPolicy.js";
 import type { Pcl2Candidate } from "./discovery/pcl2Discovery.js";
@@ -101,6 +103,7 @@ export interface IpcRegistryOptions {
   };
   minecraftComponentManager?: MinecraftComponentManager;
   autoConnectPreferences?: Pick<AutoConnectPreferences, "read" | "set">;
+  orePreviewPreferences?: Pick<OrePreviewPreferences, "read" | "save">;
   startupSettings?: {
     read(): { enabled: boolean; available: boolean };
     set(enabled: boolean): { enabled: boolean; available: boolean };
@@ -875,6 +878,42 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       },
     );
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference);
+    // The store uses read-then-replace. Keep requests in order, even across page changes.
+    let oreQueue = Promise.resolve();
+    const accessOreDuration = (tenths?: number): Promise<number> => {
+      const result = oreQueue.then(async () => {
+        const store = options.orePreviewPreferences;
+        if (!store) throw new Error("ore preview unavailable");
+        const value = tenths === undefined ? await store.read() : await store.save(tenths);
+        if (!isOreRevealTenths(value) || (tenths !== undefined && value !== tenths)) {
+          throw new Error("invalid ore preview duration");
+        }
+        return value;
+      });
+      oreQueue = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result.catch(() => {
+        throw new Error("ore preview unavailable");
+      });
+    };
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration,
+      async (_event, ...args) => {
+        validateNoIpcInput(args);
+        return accessOreDuration();
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration);
+    options.ipcMain.handle(
+      WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
+      async (_event, ...args) => {
+        if (args.length !== 1 || !isOreRevealTenths(args[0])) throw new Error("invalid IPC input");
+        return accessOreDuration(args[0]);
+      },
+    );
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration);
     if (options.avatarModels) {
       options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.listAvatarModels, async (_event, ...args) => {
         validateNoIpcInput(args);

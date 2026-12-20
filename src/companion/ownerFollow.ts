@@ -36,6 +36,38 @@ const blocked = "这段路没能安全走通，我先停下。换条路再叫我
 const limit = "这次跟随已到操作次数或移动距离上限，我先停下。";
 const inactive = "这次跟随已停止。";
 
+// The adapter uses dry movement even for a short owner step. Only known
+// movement failures may enter the separately authorized recall path.
+const terrainFailures = new Set([
+  "NoPath: No path to the goal!",
+  "Timeout: Took to long to decide path to goal!",
+  "Timeout: Took too long to decide path to goal!",
+  "no dry walking route within the allowed detour",
+  "route left the permitted corridor or made no progress",
+  "long walk requires a dry starting point",
+  "long walk entered water",
+  "long walk stopped: entered water; use a short move to reach shore",
+  "destination chunk is still not loaded",
+  "action timed out",
+]);
+
+function navigationFailure(reason: string, ownerUsername: string) {
+  if (terrainFailures.has(reason.replace(/^Error: /u, ""))) return "terrain";
+  if (
+    reason === "GoalChanged: The goal was changed before it could be completed!" ||
+    reason ===
+      "PathStopped: Path was stopped before it could be completed! Thus, the desired goal was not reached." ||
+    reason === "Error: goal was changed" ||
+    reason === "Error: goal was invalidated" ||
+    reason === "Error: owner no longer visible" ||
+    reason === "Error: owner " + ownerUsername + " is not online" ||
+    /^NavigationArrivalNotConfirmed: navigation completed without a confirmed arrival(?: \(sdk_path_status=(?:unknown|unobserved|partial|success|timeout|noPath); sdk_path_nodes=(?:unknown|\d{1,7})\))?$/u.test(
+      reason,
+    )
+  )
+    return "retry";
+}
+
 /** Each movement has one fixed, charged endpoint. Waiting for a moving
  * owner uses live entity updates, never a model call or last-seen coordinates. */
 export async function runOwnerFollow(
@@ -46,6 +78,7 @@ export async function runOwnerFollow(
     reserve(): void;
     notify(text: string): Promise<void>;
   },
+  untilNear = false,
 ) {
   const { minecraft, budget, taskController, taskLease, executor, ownerUsername, signal } = ctx;
   const task = taskController.current();
@@ -69,6 +102,21 @@ export async function runOwnerFollow(
     ctx.isCurrent() &&
     taskController.isLeaseLive(taskLease) &&
     budget.checkLease(lease).ok;
+  const chargeMovement = (distance: number) => {
+    // A failed consume invalidates the lease. Check the remaining allowance
+    // first so the owner can still receive the limit explanation.
+    const b = taskController.budgetSnapshot();
+    if (
+      !Number.isFinite(distance) ||
+      distance < 0 ||
+      b.toolCalls >= b.limits.maxToolCalls ||
+      b.horizontalTravel + distance > b.limits.maxHorizontalTravel ||
+      !budget.consume("follow_owner", lease, { horizontalTravel: distance }).ok
+    )
+      return false;
+    budget.recordHorizontalTravel(distance);
+    return true;
+  };
   try {
     if (!live() || !budget.consume("get_state", lease).ok) return stop(limit);
     const before = await minecraft.snapshot(ownerUsername);
@@ -115,9 +163,7 @@ export async function runOwnerFollow(
         if (gap <= 3.2 && Math.abs(latest.bot.y - latest.owner.y) <= 2) return;
         extra = Math.max(0, gap - credit);
       }
-      if (!budget.consume("follow_owner", lease, { horizontalTravel: extra }).ok)
-        return stop(limit);
-      budget.recordHorizontalTravel(extra);
+      if (!chargeMovement(extra)) return stop(limit);
       recovery.reserve();
       try {
         await minecraft.teleportToOwner(ownerUsername, signal);
@@ -133,7 +179,14 @@ export async function runOwnerFollow(
         return;
       }
       if (!live()) return stop(inactive);
-      const landed = minecraft.followPositions(ownerUsername);
+      let landed = minecraft.followPositions(ownerUsername);
+      // The server position packet can precede the next entity/chunk updates.
+      // Do not walk to a cached position or resend a successful teleport.
+      for (let tick = 0; !landed && tick < 4; tick++) {
+        await delay(100, undefined, { signal });
+        if (!live()) return stop(inactive);
+        landed = minecraft.followPositions(ownerUsername);
+      }
       if (!landed) return stop(missing);
       const arrival = Math.hypot(
         landed.owner.x - landed.bot.x,
@@ -151,6 +204,8 @@ export async function runOwnerFollow(
           ? "刚才那段路走不通，我已传送到你身边，继续跟着你。"
           : "刚才跟丢了，我已传送到你身边，继续跟着你。",
       );
+      stalled = 0;
+      await delay(250, undefined, { signal });
     };
     while (live()) {
       const pair = minecraft.followPositions(ownerUsername);
@@ -178,6 +233,7 @@ export async function runOwnerFollow(
       const distance = Math.hypot(dx, dz);
       if (!Number.isFinite(distance + Math.abs(dy))) return stop(missing);
       if (distance <= 3.2 && Math.abs(dy) <= 2) {
+        if (untilNear) return { status: "completed" as const, reply: "" };
         stalled = 0;
         waitingAt = undefined;
         if (!announced) {
@@ -197,17 +253,9 @@ export async function runOwnerFollow(
         continue;
       }
       waitingAt = undefined;
-      const b = taskController.budgetSnapshot();
-      if (
-        b.toolCalls >= b.limits.maxToolCalls ||
-        b.horizontalTravel + distance > b.limits.maxHorizontalTravel
-      )
-        return stop(limit);
       const safety = await ctx.safetyContextProvider();
       if (!live()) return stop(inactive);
-      if (!budget.consume("follow_owner", lease, { horizontalTravel: distance }).ok)
-        return stop(limit);
-      budget.recordHorizontalTravel(distance);
+      if (!chargeMovement(distance)) return stop(limit);
       const action = executor.execute(
         { kind: "follow_owner", distance: 2 },
         {
@@ -227,18 +275,16 @@ export async function runOwnerFollow(
       }
       const result = await action;
       if (!live()) return stop(inactive);
+      const failure =
+        result.status === "failed" && result.worldMutated !== false
+          ? navigationFailure(result.reason, ownerUsername)
+          : undefined;
       const after = minecraft.followPositions(ownerUsername);
       if (!after) {
-        if (
-          result.status === "completed" ||
-          (result.status === "failed" &&
-            /^(?:NoPath:|NavigationArrivalNotConfirmed:|PathStopped:|Error: owner no longer visible|Error: no dry walking route|Error: goal was invalidated|Timeout:)/u.test(
-              result.reason,
-            ))
-        )
-          continue;
+        if (result.status === "completed" || failure) continue;
         return stop(missing);
       }
+      if (result.status !== "completed" && !failure) return stop(blocked);
       const moved = Math.hypot(after.bot.x - bot.x, after.bot.z - bot.z);
       // Reserve the full distance first. Only a completed step can release the
       // unused gap, never more than the two-block stopping radius. A turn or a
@@ -254,25 +300,17 @@ export async function runOwnerFollow(
           { horizontalTravel: Math.min(2, distance - moved) },
           lease,
         );
-      const advance = Math.hypot(moved, after.bot.y - bot.y);
-      const impassable =
-        result.status === "failed" &&
-        /^(?:NoPath: No path to the goal!|Timeout: Took too? long to decide path to goal!|(?:Error: )?(?:no dry walking route within the allowed detour|route left the permitted corridor or made no progress|action timed out))$/u.test(
-          result.reason,
-        );
-      if (
-        result.status !== "completed" &&
-        !impassable &&
-        (result.status !== "failed" ||
-          !/^(?:NavigationArrivalNotConfirmed:|PathStopped:|Error: goal was (?:changed|invalidated))/u.test(
-            result.reason,
-          ))
-      )
-        return stop(blocked);
-      // A player who runs on while a step completes is not an obstacle.
-      const progressed = advance >= 0.25;
+      // Measure approach to this leg's fixed endpoint. Falling away from a
+      // ledge is not progress, and a player running ahead is not an obstacle.
+      const remaining = Math.hypot(
+        owner.x - after.bot.x,
+        owner.y - after.bot.y,
+        owner.z - after.bot.z,
+      );
+      if (!Number.isFinite(remaining)) return stop(missing);
+      const progressed = Math.hypot(distance, dy) - remaining >= 0.25;
       stalled = progressed ? 0 : stalled + 1;
-      if (!impassable && stalled < 2) {
+      if (failure !== "terrain" && stalled < 2) {
         if (!progressed) await delay(300, undefined, { signal });
         continue;
       }

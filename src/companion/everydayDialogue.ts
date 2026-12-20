@@ -145,6 +145,50 @@ export function everydayExchange(message: string, recent: readonly RecentDialogu
   );
 }
 
+// A clarification is not necessarily about a game task. Require evidence
+// from the owner's words, never the model's previous interpretation.
+const realWorld =
+  /末班|一班车|最后一班|赶车|车票|换票|退票|坐车|客栈|邮局|退房|酒店|旅馆|行李|明信片|观景台|拍照|潮水|涨潮|地下.{0,3}层|琴盒|音乐会|开场白|每首|情书|手写|试握|花枝|花瓶|瓶高|咖啡店|烤箱|上下火|原味|馄饨|喝汤|口味|打包寄|寄件|颜色|配色|绘画|露营/u;
+const personalPlan =
+  /^(?:(?:背包|行李|东西|包裹|琴盒|箱子)(?:归我|我(?:自己)?来(?:拿|背|提|搬))|我(?:自己)?来负责[^，,。！？你]{1,12}|我(?:打算|想|准备)给.{1,6}带[^，,。！？你]{1,8}|(?:我要是|要是|如果).{0,6}(?:退房|赶车).{0,10}背包.{0,4})[。！!]?$/u;
+const socialDetail =
+  /^(?:(?:先|再|然后|接着|就|然后再)?去?(?:坐车|搭车|换票|回酒店|投明信片|退房|取行李)|送给.{0,10}(?:朋友|同学|同事|家人)|给[他她]留.{0,8}(?:味|口味)|先不剪|拿在旁边比一?下|拿哪个颜色的|哪[个件样]要跟着我走)[？?！!。]?$/u;
+
+export function socialContinuation(message: string, recent: readonly RecentDialogueLine[]) {
+  const s = message.trim();
+  if (
+    /你|白百合|帮我|给我|让我|替我|请问|继续|照做|授权|允许|记住|记下|记忆|称呼|叫我|原话|转述|[“”「」"]|前者|后者|第.{1,2}[个种]|我饿|我想吃|吃点东西/u.test(
+      s,
+    )
+  )
+    return false;
+  if (personalPlan.test(s) && !asksForAction(s)) return true;
+  if (
+    /^(?:我们|我)(?:决定|打算|准备)走.{1,6}的[。！!]?$/u.test(s) ||
+    /^走.{1,4}了(?:怕|担心|可能|就会)[^，,。！你]{2,12}[。！!]?$/u.test(s)
+  )
+    return !gameContext.test(s);
+  if (gameContext.test(s)) return false;
+  const context = recent.filter((r) => r.role === "owner").slice(-3);
+  const onTopic =
+    realWorld.test(s) || context.some((r) => realWorld.test(r.text) && !gameContext.test(r.text));
+  if (onTopic) {
+    const clauses = s.split(/[，,；;。]/u).filter(Boolean);
+    if (clauses.some((c) => !socialDetail.test(c) && asksForAction(c))) return false;
+    if (clauses.some((c) => socialDetail.test(c))) return true;
+    if (
+      /^(?:那就|要不|干脆|我们|我也|来接我|只在|能不能换|行[，,])|(?:提早|提前|改成|换成|缩[短小]?一点|摆放位置|试握|坐车|馋了)/u.test(
+        s,
+      )
+    )
+      return true;
+  }
+  return (
+    everydayExchange(s, recent) &&
+    (onTopic || creativeContext.test(s) || /[、，,].+[、，,]/u.test(s))
+  );
+}
+
 // Keep the provider-independent restriction narrow. A model proposing a physical
 // step here must not override a statement about the speaker's own plans.
 export const personalSpeech =

@@ -1219,7 +1219,7 @@ export class MineflayerAdapter implements MinecraftPort {
     return block ? createInspectedBlock(block) : null;
   }
 
-  beginBreakPreview(blocks: readonly BreakTarget[]) {
+  beginBreakPreview(blocks: readonly BreakTarget[], oreRevealTenths?: number) {
     try {
       const session = this.connection.currentSession();
       if (!session || this.reconnectGate) return;
@@ -1236,6 +1236,7 @@ export class MineflayerAdapter implements MinecraftPort {
           this.connection.isCurrentSession(session) &&
           this.connection.currentWorldIdentity() === identity &&
           this.evidenceClients.get(bot) === epoch,
+        oreRevealTenths,
       );
     } catch {
       // Optional display must never disrupt a pending owner decision.

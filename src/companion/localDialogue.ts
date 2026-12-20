@@ -17,7 +17,12 @@ import {
 } from "./intentRouter.js";
 import { isQuotedFollowUp } from "./quotedFollowUp.js";
 import { canQuote, type RecentDialogueLine } from "./recentDialogue.js";
-import { conversationalLines, everydayExchange, personalSpeech } from "./everydayDialogue.js";
+import {
+  conversationalLines,
+  everydayExchange,
+  personalSpeech,
+  socialContinuation,
+} from "./everydayDialogue.js";
 
 const line = (max: number) =>
   z
@@ -238,6 +243,14 @@ export function buildLocalFollowUp(
         : JSON.stringify({ kind: "clarify", question: "刚才那句话我没听明白，你能换个说法吗？" });
     };
     const focus = conversationOnly(input);
+    if (
+      !focus &&
+      !mayRelayMessage(ownerMessage) &&
+      /^(?:我说的是|我的意思是)?(?:别|不要|不许|不用)(?:再)?(?:把|将)?[^你，,。！？?]{0,16}(?:丢|扔|递|交)给我(?:[，,](?:听明白了|听懂了|清楚了|知道了)吗)?[。！？!?]?$/u.test(
+        ownerMessage.trim(),
+      )
+    )
+      return chat("听明白了，我不会把东西丢给你。");
     if (dialogue.recalled?.length && focus) {
       return speak(
         ["recalled（早于最近对话）：" + quote(dialogue.recalled.map(({ text }) => text)), focus],
@@ -248,10 +261,10 @@ export function buildLocalFollowUp(
     if (
       focus === personalSpeech ||
       (!focus &&
-        !input.followsClarification &&
         !mayRelayMessage(ownerMessage) &&
         !temporaryAddressReply(ownerMessage, dialogue.preferences) &&
-        everydayExchange(ownerMessage, recent))
+        ((!input.followsClarification && everydayExchange(ownerMessage, recent)) ||
+          socialContinuation(ownerMessage, recent)))
     ) {
       return speak(
         [

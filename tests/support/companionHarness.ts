@@ -508,6 +508,7 @@ export interface CompanionHarnessOptions {
   storageDirectory?: string;
   requestedTaskLimits?: Partial<TaskLimits>;
   readTaskLimitPreferences?: CompanionServiceDependencies["readTaskLimitPreferences"];
+  readOreRevealTenths?: CompanionServiceDependencies["readOreRevealTenths"];
   runtimeReasoningEffort?: string;
   manualConfirmationTimers?: boolean;
   confirmationTimerSetThrows?: boolean;
@@ -839,6 +840,7 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
             if (event.reason === "model_unavailable") options.onModelAuthorityLost?.();
           },
     requestedTaskLimits: options.requestedTaskLimits,
+    ...(options.readOreRevealTenths ? { readOreRevealTenths: options.readOreRevealTenths } : {}),
     ...(options.readTaskLimitPreferences
       ? { readTaskLimitPreferences: options.readTaskLimitPreferences }
       : {}),

@@ -12,6 +12,7 @@ import type { Locale, MessageKey } from "../i18n/messageKeys.js";
 import { translate } from "../i18n/translator.js";
 import { DocumentConflictNotice } from "../components/DocumentConflictNotice.js";
 import { AutoConnectSetting } from "../components/AutoConnectSetting.js";
+import { OrePreviewSetting } from "../components/OrePreviewSetting.js";
 import { ModelProviderSettings, useModelProvider } from "../components/ModelProviderSettings.js";
 
 interface SettingsPageProps {
@@ -37,6 +38,8 @@ interface SettingsPageProps {
     | "removeMinecraftComponents"
     | "readAutoConnectPreference"
     | "setAutoConnectPreference"
+    | "readOrePreviewDuration"
+    | "setOrePreviewDuration"
   >;
   locale: Locale;
   ownerIdentity: OwnerIdentitySnapshot | null;
@@ -563,6 +566,7 @@ export function SettingsPage({
             </button>
           </section>
         ) : null}
+        <OrePreviewSetting api={api} locale={locale} />
         <section className="settings-card minecraft-component-settings">
           <h2>{translate(locale, "minecraft.components.title")}</h2>
           {componentSupported ? (

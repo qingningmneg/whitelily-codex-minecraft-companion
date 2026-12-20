@@ -49,6 +49,36 @@ final class BreakPreviewNetworkingTest {
     assertTrue(BreakPreviewPayload.decode(format("").getBytes(UTF_8)).blocks().isEmpty());
     assertEquals(32, BreakPreviewPayload.decode(format(rows(32)).getBytes(UTF_8)).blocks().size());
   }
+  @Test void acceptsOnlyOptionalWholeTenthsWithinTheSliderRange() {
+    var packet = EXAMPLE.replace(OAK, "minecraft:iron_ore");
+    for (int units = 3; units <= 50; units++) {
+      String withTiming = packet.replace("\"v\":1", "\"v\":1,\"oreRevealTenths\":" + units);
+      assertEquals(units, BreakPreviewPayload.decode(withTiming.getBytes(UTF_8)).oreRevealTenths());
+    }
+    for (String bad : List.of("-1", "0", "2", "51", "20000000000", "3.0", "5e0", "\"24\"",
+        "null", "false", "[]", "{}", "3,\"oreRevealTenths\":24")) {
+      String malformed = packet.replace("\"v\":1", "\"v\":1,\"oreRevealTenths\":" + bad);
+      assertNull(BreakPreviewPayload.decode(malformed.getBytes(UTF_8)), malformed);
+    }
+    var nested = packet.replace("\"x\":-10", "\"oreRevealTenths\":3,\"x\":-10");
+    assertNull(BreakPreviewPayload.decode(nested.getBytes(UTF_8)));
+  }
+  @Test void timingReachesTheRendererAndDoesNotExtendTheNetworkLifetime() {
+    var grant = approve();
+    var packet = EXAMPLE.replace(OAK, "minecraft:iron_ore");
+    assertEquals(24, BreakPreviewPayload.decode(packet.getBytes(UTF_8)).oreRevealTenths());
+    for (int units : List.of(3, 24, 50)) {
+      var encoded = packet.replace("\"v\":1", "\"v\":1,\"oreRevealTenths\":" + units);
+      var plan = BreakPreviewPayload.decode(encoded.getBytes(UTF_8));
+      session.accept(server, link, player, grant, plan, DIMENSION, b -> true, NOW, 800);
+      assertEquals(units, BreakPreviewRenderer.pending().oreRevealTenths());
+      session.expire(server, NOW + 800_000_000L);
+      assertNull(BreakPreviewRenderer.pending());
+    }
+    var clear = BreakPreviewPayload.decode(format("").getBytes(UTF_8));
+    assertEquals(24, clear.oreRevealTenths());
+    assertTrue(clear.blocks().isEmpty());
+  }
   @Test void rejectsInvalidCoordinatesDuplicateFieldsLargeRequestsAndUnknownKeys() {
     for (String bad : List.of("", "{}", "[]", EXAMPLE + " null", "\uFEFF" + EXAMPLE,
         EXAMPLE.replace("\"v\":1", "\"v\":2"), EXAMPLE.replace("\"v\":1", "\"v\":1,\"v\":1"),

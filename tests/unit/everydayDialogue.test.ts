@@ -197,3 +197,45 @@ it.each([
   );
   expect(d).toEqual({ kind: "clarify", question: "具体要什么？" });
 });
+it.each([
+  ["我们干脆提早一班。", "我不想拿末班车赌。"],
+  ["背包我来拿。", "琴盒重九公斤，背包三公斤。"],
+  ["只在岸边观景台拍。", "潮水涨上来了。"],
+  ["行，那情书就用手写吧。", "我最后买了铅笔盒。"],
+  ["能不能换摆放位置？", "烤箱不能单独调上下火。"],
+  ["先投明信片，再去坐车。", "车票已经买好。"],
+  ["要是先退房就得背包过去。", "我还得去赶车。"],
+  ["那就缩一点。", "我给音乐会写了一大段开场白。"],
+  ["先不剪，拿在旁边比一下。", "花枝是瓶高的两倍。"],
+  ["送给开咖啡店的朋友。", "考虑买盆花。"],
+  ["来接我的舅舅把车停在地下二层。", "落地取行李。"],
+  ["我说的是别把面包扔给我，听明白了吗？", "先别放。"],
+  ["我想请他自己试握。", "这支笔是买给弟弟的。"],
+  ["先去换票，然后再回酒店。", "我们订了酒店。"],
+  ["我来负责行李。", "明早坐火车。"],
+  ["干脆补成金色吧。", "颜色不一样会不会更显眼？"],
+  ["哪个要跟着我走？", "袜子留着换，纪念杯打包寄。"],
+  ["我想给营地带盏灯。", "我们周末露营。"],
+  ["给他留两只原味。", "有个朋友讨厌果干。"],
+  ["我想先喝汤，拿哪个颜色的？", "打包了米粉和两份小菜。"],
+  ["我也正好馋了。", "原定烤鱼，后来换成小馄饨。"],
+  ["招牌，雨鞋，垃圾桶。", "先找三样蓝色的东西吧。"],
+])(
+  "does not authorize the classifier to act on a social clarification: %s",
+  async (ownerMessage, topic) => {
+    const input = { ...scene(ownerMessage, topic), followsClarification: true };
+    const prompt = buildOwnerIntentTurn(input);
+    const route = buildLocalFollowUp(input, prompt)!;
+    const d = JSON.parse(
+      await route(async (p) =>
+        p.startsWith("你在审阅")
+          ? JSON.stringify({ type: "work", proposal: "整理", request: "移动", subject: "主人" })
+          : p.includes(prompt)
+            ? JSON.stringify({ kind: "start_task" })
+            : JSON.stringify({ reply: "听明白了。" }),
+      ),
+    );
+    expect(d.kind).toBe("chat");
+    expect(d.memoryCandidates).toEqual([]);
+  },
+);

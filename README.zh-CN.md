@@ -4,7 +4,11 @@
 
 ## 当前源码预览
 
-本分支包含最近对话、物品交付、容器操作、实时背包和任务限额。白百合等待砍树确认时，Bridge 0.2.2 会用紫色光效标记选中的原木。看清目标后回复“砍吧”或“不是这棵”。如果还需要清开树叶，白百合会另行询问。可选的 [Bloom 1.1.1 外观](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) 需单独安装。
+本分支包含最近对话、物品交付、容器操作、实时背包和任务限额。白百合等待砍树确认时，Bridge 0.2.4 会用紫色光效标记选中的原木。看清目标后回复“砍吧”或“不是这棵”。如果还需要清开树叶，白百合会另行询问。可选的 [Bloom 1.1.1 外观](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) 需单独安装。
+
+装好 Bridge 0.2.4 并重启游戏后，可以说“只挖铁矿”。白百合会跟着你寻找可见、安全且能到达的目标。每批最多 30 块，先显示紫色轮廓和依次点亮的晶面反光。回复“挖吧”只批准当前一批，下一批会再次询问。没有合适的铁矿时，她会继续跟随，不会改挖其他矿。说“停止挖矿”可以结束任务。
+
+在 **设置 → 游戏相关 → 矿石依次点亮时长** 中调整整批点亮时间。范围为 0.3 至 5.0 秒，每次调整 0.1 秒，默认 2.4 秒。设置会自动保存，下次锁定时生效。矿物掉落优先进入白百合的背包，放不下的部分留在地上。
 
 这些功能随源码提供，GitHub Releases 中的旧安装包不含本次更新。请使用自己的模型账号或本机模型。不要提交密钥、运行日志、游戏存档或聊天记录。
 

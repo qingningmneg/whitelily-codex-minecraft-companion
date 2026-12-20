@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { SurvivalController } from "./autonomy/survivalController.js";
 import { PendingEffects } from "./resources/pendingEffects.js";
+import { OrePreviewPreferences } from "./storage/orePreviewPreferences.js";
 import { PendingEffectGuard } from "./resources/pendingEffectGuard.js";
 import { ResourceLandmarkStore, type ResourceLandmarkScope } from "./memory/resourceLandmarks.js";
 import { VerifiedExperienceStore } from "./memory/verifiedExperienceStore.js";
@@ -1025,6 +1026,7 @@ export function createProductionRuntime(
   };
   const unsubscribeRespawn = minecraft.onSaveRespawn(() => revalidateSave(false));
   const ledger = new PendingEffects(paths.dataRoot);
+  const orePreviewPreferences = new OrePreviewPreferences(paths.dataRoot);
   const effectScope = () => {
     const owner = context.ownerIdentity.snapshot();
     const worldId = resourceWorldId();
@@ -1256,6 +1258,7 @@ export function createProductionRuntime(
     reasoningEffort,
     onAuthorityLost: context.reportAuthorityLoss,
     requestedTaskLimits: effectiveWorldSafety.taskLimits,
+    readOreRevealTenths: () => orePreviewPreferences.read(),
     ...(effectiveWorldSafety.preset === "standard" && context.readTaskLimitPreferences
       ? { readTaskLimitPreferences: context.readTaskLimitPreferences }
       : {}),

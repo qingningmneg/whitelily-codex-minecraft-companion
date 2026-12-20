@@ -17,11 +17,24 @@ import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
 
-/** Host-only violet lacquer for the exact blocks covered by a pending confirmation. */
+/** Host-only ore facets and violet lacquer for the exact blocks covered by a pending confirmation. */
 public final class BreakPreviewRenderer {
   public record Target(int x, int y, int z, String blockId) {}
 
-  record Frame(Object server, String dimension, List<Target> targets, long deadlineNanos) {
+  record Frame(Object server, String dimension, List<Target> targets,
+      long startedNanos, long deadlineNanos, boolean crystal, int oreRevealTenths) {
+    // Total duration includes the last fade. A single target uses the entire
+    // interval. Larger selections preserve the original 0.32 / 2.35 fade ratio.
+    double reveal(int index, long now) {
+      double progress = (now - startedNanos) / (oreRevealTenths * 100_000_000.0);
+      if (progress >= 1) return 1;
+      int last = targets.size() - 1;
+      double fade = last == 0 ? 1 : 32.0 / 235.0;
+      double delay = last == 0 ? 0 : (1 - fade) * index / last;
+      double t = Math.clamp((progress - delay) / fade, 0, 1);
+      return t * t * (3 - 2 * t);
+    }
+
     boolean matches(Object currentServer, String currentDimension, long now) {
       return server == currentServer && dimension.equals(currentDimension) && now - deadlineNanos < 0;
     }
@@ -44,9 +57,15 @@ public final class BreakPreviewRenderer {
   // The integrated server publishes a new immutable snapshot in its own thread.
   // No game objects, chunk queries or rendering code cross that thread boundary.
   public static void show(Object server, String dimension, List<Target> targets, int ttlMillis) {
+    show(server, dimension, targets, ttlMillis, BreakPreviewPayload.DEFAULT_REVEAL_TENTHS);
+  }
+
+  static void show(Object server, String dimension, List<Target> targets, int ttlMillis,
+      int oreRevealTenths) {
     if (server == null) return;
     if (!validId(dimension) || targets == null || targets.isEmpty()
-        || targets.size() > MAX_TARGETS || ttlMillis <= 0 || ttlMillis > 65_000) {
+        || targets.size() > MAX_TARGETS || ttlMillis <= 0 || ttlMillis > 65_000
+        || oreRevealTenths < 3 || oreRevealTenths > 50) {
       clear(server);
       return;
     }
@@ -64,7 +83,16 @@ public final class BreakPreviewRenderer {
         }
       }
     }
-    CURRENT.set(new Frame(server, dimension, List.copyOf(targets), System.nanoTime() + ttlMillis * 1_000_000L));
+    var snapshot = List.copyOf(targets);
+    boolean crystal = Boolean.parseBoolean(System.getProperty("whitelily.oreGlint", "true"))
+        && snapshot.stream().allMatch(target -> OreLoot.isOre(target.blockId()));
+    long now = System.nanoTime();
+    CURRENT.updateAndGet(previous -> {
+      boolean renewed = previous != null && previous.matches(server, dimension, now)
+          && previous.targets().equals(snapshot);
+      return new Frame(server, dimension, snapshot, renewed ? previous.startedNanos() : now,
+          now + ttlMillis * 1_000_000L, crystal, oreRevealTenths);
+    });
   }
 
   private static boolean validId(String id) {
@@ -110,19 +138,114 @@ public final class BreakPreviewRenderer {
       }
     }
     var eye = context.camera().getPosition();
-    double seconds = (System.nanoTime() - START) / 1_000_000_000.0;
+    long now = System.nanoTime();
     Matrix4f pose = context.matrixStack().last().pose();
     // Position/color quads use vanilla depth testing with no depth writes or GL state overrides.
     var buffer = context.consumers().getBuffer(RenderType.debugStructureQuads());
     int steps = frame.targets().size() <= 8 ? 16 : 8;
-    for (Target target : frame.targets()) {
+    for (int i = 0; i < frame.targets().size(); i++) {
+      var target = frame.targets().get(i);
       var pos = new BlockPos(target.x(), target.y(), target.z());
       var shape = level.getBlockState(pos).getShape(level, pos);
       if (shape.isEmpty()) continue;
       var boxes = shape.toAabbs();
       int resolution = boxes.size() == 1 ? steps : 4;
-      for (var box : boxes) coat(buffer, pose, box.move(pos), eye, seconds, resolution);
+      for (var box : boxes) paint(buffer, pose, box.move(pos), eye, frame, i, now, resolution);
     }
+  }
+
+  // Client visuals never change the selection or grant permission to break a block.
+  static void paint(VertexConsumer out, Matrix4f pose, AABB box, Vec3 eye, Frame frame, int index,
+      long now, int steps) {
+    if (!frame.crystal()) {
+      coat(out, pose, box, eye, (now - START) / 1_000_000_000.0, steps);
+      return;
+    }
+    double seconds = Math.max(0, now - frame.startedNanos()) / 1_000_000_000.0;
+    // All targets are outlined immediately. Only the initial brightening
+    // follows the slider; the reflection and breathing keep a steady clock.
+    double breath = .5 + .5 * Math.cos((seconds - .45) * 2 * Math.PI / 3.6);
+    double power = frame.reveal(index, now) * (.60 + .40 * breath);
+    double wave = seconds / 3.6 - index * .037;
+    if (eye.z < box.minZ || eye.z > box.maxZ) {
+      double z = eye.z < box.minZ ? box.minZ - OFFSET : box.maxZ + OFFSET;
+      crystalFace(out, pose, eye, power, wave, 0, z, box.minX, box.minY);
+    }
+    if (eye.x < box.minX || eye.x > box.maxX) {
+      double x = eye.x < box.minX ? box.minX - OFFSET : box.maxX + OFFSET;
+      crystalFace(out, pose, eye, power, wave, 1, x, box.minZ, box.minY);
+    }
+    if (eye.y < box.minY || eye.y > box.maxY) {
+      double y = eye.y < box.minY ? box.minY - OFFSET : box.maxY + OFFSET;
+      crystalFace(out, pose, eye, power, wave, 2, y, box.minX, box.minZ);
+    }
+  }
+
+  // Each vanilla ore is a full cube. Two tapered strips around the perimeter
+  // and eight cut facets cost 56 quads per visible face (previously 64 or 256).
+  // All pieces meet edge to edge so translucencies do not add up over the ore.
+  private static void crystalFace(VertexConsumer out, Matrix4f pose, Vec3 eye, double power,
+      double wave, int axis, double plane, double left, double bottom) {
+    double du = (axis == 1 ? eye.z : eye.x) - left - .5;
+    double dv = (axis == 2 ? eye.z : eye.y) - bottom - .5;
+    double depth = (axis == 0 ? eye.z : axis == 1 ? eye.x : eye.y) - plane;
+    double inv = 1 / Math.sqrt(du * du + dv * dv + depth * depth);
+    // A tilted reflection of a cool light source. Movement of the observer,
+    // rather than head rotation alone, changes the apparent cut of the stone.
+    double seed = .137 * left + .203 * bottom + .103 * plane;
+    double reflection = (.55 * du - .38 * dv) * inv + seed + .055 * wave;
+    double centerU = left + .50 + .10 * Math.sin(seed * 6.28);
+    double centerV = bottom + .50 + .13 * Math.cos(seed * 6.28);
+    for (int edge = 0; edge < 4; edge++) {
+      int prev = rim(edge * .25 - wave, power);
+      for (int n = 1; n <= 6; n++) {
+        double a = (n - 1) / 6.0, b = n / 6.0;
+        int next = rim((edge + b) * .25 - wave, power);
+        for (int band = 0; band < 2; band++) {
+          double outer = band == 0 ? 0 : .034;
+          double inner = band == 0 ? .034 : .090;
+          int alpha = band == 0 ? 255 : 186;
+          int fade = band == 0 ? 186 : 30;
+          edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, a, outer, attenuate(prev, alpha));
+          edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, b, outer, attenuate(next, alpha));
+          edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, b, inner, attenuate(next, fade));
+          edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, a, inner, attenuate(prev, fade));
+        }
+        prev = next;
+      }
+      for (int cut = 0; cut < 2; cut++) {
+        double glint = crest(reflection + (edge * 2 + cut) * .375);
+        int alpha = (int) (10 + power * (18 + 49 * glint));
+        int color = ((int) (125 + 68 * glint) << 16) | ((int) (69 + 151 * glint) << 8) | 255;
+        int outer = (alpha << 24) | color;
+        int inner = ((alpha / 2) << 24) | color;
+        // A triangle in the shared vanilla quad buffer.
+        edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, cut * .5, .090, outer);
+        edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, (cut + 1) * .5, .090, outer);
+        vertex(out, pose, eye, axis, plane, centerU, centerV, inner);
+        vertex(out, pose, eye, axis, plane, centerU, centerV, inner);
+      }
+    }
+  }
+
+  private static int rim(double phase, double power) {
+    double streak = crest(phase), sparkle = streak * streak;
+    int a = (int) (78 + power * (106 + 62 * streak));
+    int r = (int) (153 - 77 * streak + 153 * sparkle);
+    int g = (int) (61 + 153 * streak + 33 * sparkle);
+    return (a << 24) | (r << 16) | (g << 8) | 255;
+  }
+
+  private static int attenuate(int color, int alpha) {
+    return (color & 0xffffff) | (((color >>> 24) * alpha / 255) << 24);
+  }
+
+  private static void edgeVertex(VertexConsumer out, Matrix4f pose, Vec3 eye,
+      int axis, double plane, double left, double bottom, int edge, double t, double inset, int color) {
+    double s = inset + t * (1 - 2 * inset);
+    double x = edge == 0 ? s : edge == 1 ? 1 - inset : edge == 2 ? 1 - s : inset;
+    double y = edge == 0 ? inset : edge == 1 ? s : edge == 2 ? 1 - inset : 1 - s;
+    vertex(out, pose, eye, axis, plane, left + x, bottom + y, color);
   }
 
   private static void coat(VertexConsumer out, Matrix4f pose, AABB box, Vec3 eye, double seconds, int steps) {

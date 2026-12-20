@@ -29,7 +29,7 @@ final class ComponentPackStagingTest {
           "fabric-api-0.128.2+1.21.5.jar",
           "minecraft-components-manifest.json",
           "whitelily-avatar-fabric-1.21.5-0.1.1.jar",
-          "whitelily-bridge-fabric-1.21.5-0.2.2.jar");
+          "whitelily-bridge-fabric-1.21.5-0.2.4.jar");
 
   @Test
   void stagesOnlyTheFixedPortableComponentAndLicenseFiles() throws Exception {
@@ -56,7 +56,7 @@ final class ComponentPackStagingTest {
     assertEquals(3, manifest.getAsJsonArray("artifacts").size());
     assertEquals(3, manifest.getAsJsonArray("licenses").size());
     assertArtifact(
-        manifest, 0, "bridge", "whitelily-bridge-fabric-1.21.5-0.2.2.jar", "whitelily_bridge", "0.2.2");
+        manifest, 0, "bridge", "whitelily-bridge-fabric-1.21.5-0.2.4.jar", "whitelily_bridge", "0.2.4");
     assertArtifact(
         manifest, 1, "avatar", "whitelily-avatar-fabric-1.21.5-0.1.1.jar", "whitelily_avatar", "0.1.1");
     assertArtifact(
@@ -171,8 +171,24 @@ final class ComponentPackStagingTest {
     assertEquals(version, artifact.get("version").getAsString());
     if (component.equals("bridge")) {
       JsonArray priorEntries = artifact.getAsJsonArray("prior");
-      assertEquals(5, priorEntries.size());
-      JsonObject beforePreview = priorEntries.get(0).getAsJsonObject();
+      assertEquals(7, priorEntries.size());
+      JsonObject directPickup = priorEntries.get(0).getAsJsonObject();
+      assertEquals("whitelily-bridge-fabric-1.21.5-0.2.3.jar", directPickup.get("fileName").getAsString());
+      assertEquals(164_124, directPickup.get("bytes").getAsLong());
+      assertEquals(
+          "02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc",
+          directPickup.get("sha256").getAsString());
+      assertEquals("whitelily_bridge", directPickup.get("modId").getAsString());
+      assertEquals("0.2.3", directPickup.get("version").getAsString());
+      JsonObject preview = priorEntries.get(1).getAsJsonObject();
+      assertEquals("whitelily-bridge-fabric-1.21.5-0.2.2.jar", preview.get("fileName").getAsString());
+      assertEquals(159_812, preview.get("bytes").getAsLong());
+      assertEquals(
+          "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+          preview.get("sha256").getAsString());
+      assertEquals("whitelily_bridge", preview.get("modId").getAsString());
+      assertEquals("0.2.2", preview.get("version").getAsString());
+      JsonObject beforePreview = priorEntries.get(2).getAsJsonObject();
       assertEquals("whitelily-bridge-fabric-1.21.5-0.2.1.jar", beforePreview.get("fileName").getAsString());
       assertEquals(139_819, beforePreview.get("bytes").getAsLong());
       assertEquals(
@@ -180,7 +196,7 @@ final class ComponentPackStagingTest {
           beforePreview.get("sha256").getAsString());
       assertEquals("whitelily_bridge", beforePreview.get("modId").getAsString());
       assertEquals("0.2.1", beforePreview.get("version").getAsString());
-      JsonObject evidenceBridge = priorEntries.get(1).getAsJsonObject();
+      JsonObject evidenceBridge = priorEntries.get(3).getAsJsonObject();
       assertEquals("whitelily-bridge-fabric-1.21.5-0.2.0.jar", evidenceBridge.get("fileName").getAsString());
       assertEquals(132_111, evidenceBridge.get("bytes").getAsLong());
       assertEquals(
@@ -188,7 +204,7 @@ final class ComponentPackStagingTest {
           evidenceBridge.get("sha256").getAsString());
       assertEquals("whitelily_bridge", evidenceBridge.get("modId").getAsString());
       assertEquals("0.2.0", evidenceBridge.get("version").getAsString());
-      JsonObject previous = priorEntries.get(2).getAsJsonObject();
+      JsonObject previous = priorEntries.get(4).getAsJsonObject();
       assertEquals("whitelily-bridge-fabric-1.21.5-0.1.2.jar", previous.get("fileName").getAsString());
       assertEquals(53_984, previous.get("bytes").getAsLong());
       assertEquals(
@@ -196,7 +212,7 @@ final class ComponentPackStagingTest {
           previous.get("sha256").getAsString());
       assertEquals("whitelily_bridge", previous.get("modId").getAsString());
       assertEquals("0.1.2", previous.get("version").getAsString());
-      JsonObject prior = priorEntries.get(3).getAsJsonObject();
+      JsonObject prior = priorEntries.get(5).getAsJsonObject();
       assertEquals("whitelily-bridge-fabric-1.21.5-0.1.1.jar", prior.get("fileName").getAsString());
       assertEquals(52_087, prior.get("bytes").getAsLong());
       assertEquals(
@@ -204,7 +220,7 @@ final class ComponentPackStagingTest {
           prior.get("sha256").getAsString());
       assertEquals("whitelily_bridge", prior.get("modId").getAsString());
       assertEquals("0.1.1", prior.get("version").getAsString());
-      JsonObject legacy = priorEntries.get(4).getAsJsonObject();
+      JsonObject legacy = priorEntries.get(6).getAsJsonObject();
       assertEquals("whitelily-bridge-fabric-1.21.5-0.1.0.jar", legacy.get("fileName").getAsString());
       assertEquals(51_837, legacy.get("bytes").getAsLong());
       assertEquals(

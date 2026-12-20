@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { resolveDesktopMinecraftComponentResources } from "./main.js";
 
 describe("desktop Minecraft component composition", () => {
-  it("pins break preview Bridge and retains all five exact previous versions", () => {
+  it("pins the timed crystal preview Bridge and retains all seven exact previous versions", () => {
     const { manifest } = resolveDesktopMinecraftComponentResources({
       appPath: String.raw`X:\WhiteLilyTestApp\resources\app.asar`,
       resourcesPath: String.raw`X:\WhiteLilyTestApp\resources`,
@@ -13,9 +13,11 @@ describe("desktop Minecraft component composition", () => {
       development: false,
     });
     const bridge = manifest.artifacts.find(({ modId }) => modId === "whitelily_bridge")!;
-    expect(bridge.version).toBe("0.2.2");
-    expect(bridge.fileName).toBe("whitelily-bridge-fabric-1.21.5-0.2.2.jar");
+    expect(bridge.version).toBe("0.2.4");
+    expect(bridge.fileName).toBe("whitelily-bridge-fabric-1.21.5-0.2.4.jar");
     expect(bridge.prior.map(({ version }) => version)).toEqual([
+      "0.2.3",
+      "0.2.2",
       "0.2.1",
       "0.2.0",
       "0.1.2",
@@ -23,13 +25,27 @@ describe("desktop Minecraft component composition", () => {
       "0.1.0",
     ]);
     expect(bridge.prior[0]).toEqual({
+      fileName: "whitelily-bridge-fabric-1.21.5-0.2.3.jar",
+      bytes: 164_124,
+      sha256: "02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc",
+      modId: "whitelily_bridge",
+      version: "0.2.3",
+    });
+    expect(bridge.prior[1]).toEqual({
+      fileName: "whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+      bytes: 159_812,
+      sha256: "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+      modId: "whitelily_bridge",
+      version: "0.2.2",
+    });
+    expect(bridge.prior[2]).toEqual({
       fileName: "whitelily-bridge-fabric-1.21.5-0.2.1.jar",
       bytes: 139_819,
       sha256: "c9790f8ba6b8b403f6c20e337e7952e38e6f007ed2f5d6b8a19e3063abed12af",
       modId: "whitelily_bridge",
       version: "0.2.1",
     });
-    expect(bridge.prior[1]).toEqual({
+    expect(bridge.prior[3]).toEqual({
       fileName: "whitelily-bridge-fabric-1.21.5-0.2.0.jar",
       bytes: 132_111,
       sha256: "a18d69b03e6369117d2814fc6844b817c07a3d8064c08c9fd248c8c3c26a2e46",
@@ -56,12 +72,26 @@ describe("desktop Minecraft component composition", () => {
       artifacts: [
         {
           component: "bridge",
-          fileName: "whitelily-bridge-fabric-1.21.5-0.2.2.jar",
-          bytes: 159_812,
-          sha256: "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+          fileName: "whitelily-bridge-fabric-1.21.5-0.2.4.jar",
+          bytes: 167_676,
+          sha256: "d3d3024702fd151d26d0606da969bc510fd6fce1736d7ec4507120ab49301542",
           modId: "whitelily_bridge",
-          version: "0.2.2",
+          version: "0.2.4",
           prior: [
+            {
+              fileName: "whitelily-bridge-fabric-1.21.5-0.2.3.jar",
+              bytes: 164_124,
+              sha256: "02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc",
+              modId: "whitelily_bridge",
+              version: "0.2.3",
+            },
+            {
+              fileName: "whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+              bytes: 159_812,
+              sha256: "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+              modId: "whitelily_bridge",
+              version: "0.2.2",
+            },
             {
               fileName: "whitelily-bridge-fabric-1.21.5-0.2.1.jar",
               bytes: 139_819,

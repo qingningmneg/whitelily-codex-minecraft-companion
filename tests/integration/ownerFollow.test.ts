@@ -120,6 +120,145 @@ it("charges the traversed straight-line portion once a step is confirmed", async
   await until(() => expect(h.taskController.current()).toBeNull());
 });
 const impassable = () => Object.assign(new Error("No path to the goal!"), { name: "NoPath" });
+const catchOwner = (game: Awaited<ReturnType<typeof setup>>["game"]) => {
+  const tp = vi.fn(async (username: string, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    expect(username).toBe("TestOwner");
+    game.world.botPosition = { ...game.world.ownerPosition! };
+  });
+  Object.assign(game, { teleportToOwner: tp });
+  return tp;
+};
+it("recovers a dry-walk failure on the next leg after recall, honoring the shared cooldown", async () => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  step
+    .mockRejectedValueOnce(impassable())
+    .mockRejectedValueOnce(
+      new Error("long walk stopped: entered water; use a short move to reach shore"),
+    );
+  game.world.ownerPosition = point(8);
+  tell("跟我走");
+  await until(() => expect(game.chatLog.join("")).toContain("已传送"));
+  const id = h.taskController.current()!.id;
+  game.world.ownerPosition = point(14);
+  await until(() => expect(step).toHaveBeenCalledTimes(2));
+  expect(tp).toHaveBeenCalledTimes(1);
+  expect(h.taskController.current()?.id).toBe(id);
+  await vi.waitFor(() => expect(tp).toHaveBeenCalledTimes(2), { timeout: 5500, interval: 30 });
+  game.world.ownerPosition = point(19);
+  await until(() => expect(game.world.botPosition).toEqual(point(19)));
+  expect(h.taskController.current()?.id).toBe(id);
+  expect(game.chatLog.join("")).not.toContain("没能安全走通");
+  expect(h.taskController.budgetSnapshot().horizontalTravel).toBe(19);
+  tell("停下");
+}, 9000);
+it.each([
+  new Error("long walk requires a dry starting point"),
+  new Error("long walk entered water"),
+  new Error("destination chunk is still not loaded"),
+  Object.assign(new Error("The goal was changed before it could be completed!"), {
+    name: "GoalChanged",
+  }),
+])("recovers only recognized terrain or pathfinder failures (%s)", async (failure) => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  game.world.ownerPosition = point(8);
+  step.mockRejectedValue(failure);
+  tell("跟着我");
+  await until(() => expect(tp).toHaveBeenCalledTimes(1));
+  expect(game.world.botPosition).toEqual(point(8));
+  expect(h.taskController.current()).not.toBeNull();
+  tell("停下");
+});
+it("does not mistake falling away from a vertically separated owner for forward progress", async () => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  game.world.ownerPosition = { ...game.world.botPosition, y: game.world.botPosition.y + 12 };
+  step.mockImplementation(async () => {
+    game.world.botPosition.y -= 0.5;
+    throw Object.assign(new Error("navigation completed without a confirmed arrival"), {
+      name: "NavigationArrivalNotConfirmed",
+    });
+  });
+  tell("跟着我");
+  await until(() => expect(tp).toHaveBeenCalledTimes(1));
+  expect(step.mock.calls.length).toBeLessThanOrEqual(2);
+  expect(h.taskController.current()).not.toBeNull();
+  tell("停下");
+});
+it("waits for tracking to settle when the owner drops out for a tick after teleport", async () => {
+  const { h, game, positions, step, tell, until } = await setup();
+  game.world.ownerPosition = point(8);
+  const tp = vi.fn(async () => {
+    game.world.botPosition = point(8);
+    positions.mockReturnValueOnce(undefined);
+  });
+  Object.assign(game, { teleportToOwner: tp });
+  step.mockRejectedValueOnce(impassable());
+  tell("跟我走");
+  await until(() => expect(game.chatLog.join("")).toContain("已传送"));
+  game.world.ownerPosition = point(13);
+  await until(() => expect(game.world.botPosition).toEqual(point(13)));
+  expect(tp).toHaveBeenCalledTimes(1);
+  expect(h.taskController.current()).not.toBeNull();
+  tell("停下");
+});
+it("charges any extra travel when the owner moves during a water failure", async () => {
+  const { h, game, step, tell, until } = await setup(8);
+  const tp = catchOwner(game);
+  game.world.ownerPosition = point(8);
+  step.mockImplementation(async () => {
+    game.world.ownerPosition = point(15);
+    throw new Error("long walk requires a dry starting point");
+  });
+  tell("跟着我");
+  await until(() => expect(game.chatLog.join("")).toContain("上限"));
+  expect(h.taskController.current()).toBeNull();
+  expect(tp).not.toHaveBeenCalled();
+});
+it("checks for threats again before recovering from a dry-walk failure", async () => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  game.world.ownerPosition = point(8);
+  step.mockImplementation(async () => {
+    game.world.nearbyHostiles = [
+      { entityId: 2, kind: "zombie", position: { ...game.world.botPosition } },
+    ];
+    throw new Error("long walk requires a dry starting point");
+  });
+  tell("跟着我");
+  await until(() => expect(game.chatLog.join("")).toContain("附近有危险"));
+  expect(h.taskController.current()).toBeNull();
+  expect(tp).not.toHaveBeenCalled();
+});
+it("aborts the second recovery during cooldown without reviving a cancelled follow", async () => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  game.world.ownerPosition = point(8);
+  step.mockRejectedValue(new Error("long walk requires a dry starting point"));
+  tell("跟着我");
+  await until(() => expect(game.chatLog.join("")).toContain("已传送"));
+  game.world.ownerPosition = point(14);
+  await until(() => expect(step).toHaveBeenCalledTimes(2));
+  tell("停止跟随");
+  await until(() => expect(h.taskController.current()).toBeNull());
+  await until(() => expect(h.budget.snapshot().active).toBe(false));
+  expect(tp).toHaveBeenCalledTimes(1);
+});
+it.each([
+  "navigation control cleanup failed",
+  "long walk requires a dry starting point: permission denied",
+])("does not treat an unverified or unsafe failure as an obstacle (%s)", async (message) => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  game.world.ownerPosition = point(8);
+  step.mockRejectedValue(new Error(message));
+  tell("跟着我");
+  await until(() => expect(game.chatLog.join("")).toContain("没能安全走通"));
+  expect(h.taskController.current()).toBeNull();
+  expect(tp).not.toHaveBeenCalled();
+});
 it.each(["跟我走吧", "白百合，跟着我走！", "跟我走吧？"])(
   "teleports to the verified owner beyond an impassable path then follows the next leg on the same task (%s)",
   async (command) => {

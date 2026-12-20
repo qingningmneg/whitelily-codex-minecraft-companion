@@ -15,6 +15,7 @@ import {
   type AutoConnectPreferenceInput,
 } from "../../../src/desktop/autoConnectPreference.js";
 import type { AccountSnapshot } from "../../../src/codex/accountService.js";
+import { isOreRevealTenths } from "../../../src/minecraft/orePreviewTiming.js";
 import type { ModelIssue } from "../../../src/codex/modelIssue.js";
 import type { Backpack } from "../../../src/runtime/backpack.js";
 import type { TaskLimits } from "../../../src/safety/taskBudget.js";
@@ -94,6 +95,8 @@ export const WHITE_LILY_IPC_CHANNELS = {
   confirmLanCandidate: "whitelily:confirm-lan-candidate",
   readAutoConnectPreference: "whitelily:read-auto-connect-preference",
   setAutoConnectPreference: "whitelily:set-auto-connect-preference",
+  readOrePreviewDuration: "whitelily:read-ore-preview-duration",
+  setOrePreviewDuration: "whitelily:set-ore-preview-duration",
   getMinecraftComponentStatus: "whitelily:get-minecraft-component-status",
   installMinecraftComponents: "whitelily:install-minecraft-components",
   removeMinecraftComponents: "whitelily:remove-minecraft-components",
@@ -324,6 +327,9 @@ export interface WhiteLilyDesktopApi extends Partial<ModelProviderApi> {
   confirmLanCandidate(candidateId: string): Promise<ConfirmedLanSession>;
   readAutoConnectPreference?(): Promise<AutoConnectPreference>;
   setAutoConnectPreference?(input: AutoConnectPreferenceInput): Promise<AutoConnectPreference>;
+  /** Whole-batch reveal time in tenths of a second, independent of the current world. */
+  readOrePreviewDuration?(): Promise<number>;
+  setOrePreviewDuration?(tenths: number): Promise<number>;
   getMinecraftComponentStatus(candidateId: string): Promise<MinecraftComponentStatus>;
   installMinecraftComponents(
     candidateId: string,
@@ -585,6 +591,21 @@ export function createWhiteLilyApi(transport: PreloadTransport): WhiteLilyAppApi
       });
     },
     getAccount,
+    readOrePreviewDuration: async (...args: readonly unknown[]) => {
+      validateNoDesktopApiInput(args);
+      const value = await transport.invoke(WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration);
+      if (!isOreRevealTenths(value)) throw new Error("invalid ore preview duration");
+      return value;
+    },
+    setOrePreviewDuration: async (...args: readonly unknown[]) => {
+      const [tenths] = args;
+      if (args.length !== 1 || !isOreRevealTenths(tenths)) {
+        throw new Error("invalid ore preview duration");
+      }
+      const saved = await transport.invoke(WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration, tenths);
+      if (saved !== tenths) throw new Error("invalid ore preview response");
+      return tenths;
+    },
     readAutoConnectPreference: async (...args: readonly unknown[]) => {
       validateNoDesktopApiInput(args);
       return autoConnectPreferenceSchema.parse(

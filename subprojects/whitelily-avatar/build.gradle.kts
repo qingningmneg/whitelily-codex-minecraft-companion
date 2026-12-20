@@ -407,7 +407,13 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         val artifact = prepared.artifact
         val prior =
           if (artifact.component == "bridge") {
-            "[{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.1.jar\", \"bytes\": 139819, " +
+            "[{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.3.jar\", \"bytes\": 164124, " +
+              "\"sha256\": \"02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc\", " +
+              "\"modId\": \"whitelily_bridge\", \"version\": \"0.2.3\"}," +
+              "{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.2.jar\", \"bytes\": 159812, " +
+              "\"sha256\": \"4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c\", " +
+              "\"modId\": \"whitelily_bridge\", \"version\": \"0.2.2\"}," +
+              "{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.1.jar\", \"bytes\": 139819, " +
               "\"sha256\": \"c9790f8ba6b8b403f6c20e337e7952e38e6f007ed2f5d6b8a19e3063abed12af\", " +
               "\"modId\": \"whitelily_bridge\", \"version\": \"0.2.1\"}," +
               "{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.0.jar\", \"bytes\": 132111, " +
@@ -550,7 +556,35 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         "{\"name\":" + jsonString(name) + ",\"bytes\":" + bytes +
           ",\"sha256\":" + jsonString(hash) + "}"
       }
-    // Keep the last two pinned distributions, which differ in their desktop notice.
+    // Only replace a previously staged 0.2.3 distribution if all seven files match.
+    val previousPickupFileRequests =
+      listOf(
+        Triple("fabric-api-0.128.2+1.21.5.jar", 2_248_994, "a82fd00827206e911936ed1e0ceaec6eb55d061ca5d3c5d63c7f0031426d29ae"),
+        Triple("Fabric-API-LICENSE.txt", 11_357, "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"),
+        Triple("minecraft-components-manifest.json", 2_629, "d19f8ef73fdfc5de9e5767401141f83ea1dab7d009c1954be720d210673f6c24"),
+        Triple("whitelily-avatar-fabric-1.21.5-0.1.1.jar", 257_936, "11a4375fada69928a4d1e0d8f6d330bc35ba23ab99c8b8e4c444eaa69f3a9271"),
+        Triple("whitelily-bridge-fabric-1.21.5-0.2.3.jar", 164_124, "02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc"),
+        Triple("WhiteLily-LICENSE.txt", 11_123, "226d0e41f61309952c27fcc11a5140c4e735115f702ff0484ff0c25cfbbeee16"),
+        Triple("WhiteLily-NOTICE.txt", 2_038, "4691f7da0c91eaa086d48c6822547a27cefd5d910712a11bb19b1aa66c10828e"),
+      ).map { (name, bytes, hash) ->
+        "{\"name\":" + jsonString(name) + ",\"bytes\":" + bytes +
+          ",\"sha256\":" + jsonString(hash) + "}"
+      }
+    // Only replace a previously staged 0.2.2 distribution if all seven files match.
+    val previousPreviewFileRequests =
+      listOf(
+        Triple("fabric-api-0.128.2+1.21.5.jar", 2_248_994, "a82fd00827206e911936ed1e0ceaec6eb55d061ca5d3c5d63c7f0031426d29ae"),
+        Triple("Fabric-API-LICENSE.txt", 11_357, "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"),
+        Triple("minecraft-components-manifest.json", 2_428, "9fd164020630c5454e9a2c234d90c0977049be519976f7514cd7197a7f92839a"),
+        Triple("whitelily-avatar-fabric-1.21.5-0.1.1.jar", 257_936, "11a4375fada69928a4d1e0d8f6d330bc35ba23ab99c8b8e4c444eaa69f3a9271"),
+        Triple("whitelily-bridge-fabric-1.21.5-0.2.2.jar", 159_812, "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c"),
+        Triple("WhiteLily-LICENSE.txt", 11_123, "226d0e41f61309952c27fcc11a5140c4e735115f702ff0484ff0c25cfbbeee16"),
+        Triple("WhiteLily-NOTICE.txt", 2_038, "4691f7da0c91eaa086d48c6822547a27cefd5d910712a11bb19b1aa66c10828e"),
+      ).map { (name, bytes, hash) ->
+        "{\"name\":" + jsonString(name) + ",\"bytes\":" + bytes +
+          ",\"sha256\":" + jsonString(hash) + "}"
+      }
+    // Keep both 0.2.1 distributions, which differ in their desktop notice.
     val previousBridgeFileRequests =
       listOf(
         Triple("fabric-api-0.128.2+1.21.5.jar", 2_248_994, "a82fd00827206e911936ed1e0ceaec6eb55d061ca5d3c5d63c7f0031426d29ae"),
@@ -598,10 +632,22 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         Files.size(existingManifest) == 2_227L &&
         sha256(Files.readAllBytes(existingManifest)) ==
           "8a9b70dd9f487537d7e2588d3a0ca74436678f4cd5565543704631f5549be1c1"
+    val existingManifestIsPreviousPickup =
+      Files.isRegularFile(existingManifest, LinkOption.NOFOLLOW_LINKS) &&
+        Files.size(existingManifest) == 2_629L &&
+        sha256(Files.readAllBytes(existingManifest)) ==
+          "d19f8ef73fdfc5de9e5767401141f83ea1dab7d009c1954be720d210673f6c24"
+    val existingManifestIsPreviousPreview =
+      Files.isRegularFile(existingManifest, LinkOption.NOFOLLOW_LINKS) &&
+        Files.size(existingManifest) == 2_428L &&
+        sha256(Files.readAllBytes(existingManifest)) ==
+          "9fd164020630c5454e9a2c234d90c0977049be519976f7514cd7197a7f92839a"
     val previousFileRequests =
       when {
         existingNames.contains("geckolib-fabric-1.21.5-5.1.0.jar") -> legacyFileRequests
         existingManifestIsCurrent -> currentFileRequests
+        existingManifestIsPreviousPickup -> previousPickupFileRequests
+        existingManifestIsPreviousPreview -> previousPreviewFileRequests
         existingManifestIsPreviousBridge -> previousBridgeFileRequests
         existingManifestIsPreviousNotice -> previousNoticeFileRequests
         existingManifestIsResourceBaseline -> previousResourceBaselineFileRequests

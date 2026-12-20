@@ -34,8 +34,11 @@ const FIXTURE_PID = process.pid;
 const PROCESS_STARTED_AT = 1_785_196_800_123;
 const BEFORE_PROCESS_START = new Date(PROCESS_STARTED_AT - 10_000);
 const AFTER_PROCESS_START = new Date(PROCESS_STARTED_AT + 10_000);
-const BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.2.jar";
-const PRIOR_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.1.jar";
+const BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
+const PRIOR_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.3.jar";
+const PREVIEW_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.2.jar";
+const BEFORE_PREVIEW_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.1.jar";
+const PREVIOUS_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.0.jar";
 const OLDER_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.1.2.jar";
 const EARLIER_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.1.1.jar";
 const LEGACY_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.1.0.jar";
@@ -53,6 +56,9 @@ interface Fixture {
   readonly candidateId: string;
   readonly bridge: Buffer;
   readonly priorBridge: Buffer;
+  readonly previewBridge: Buffer;
+  readonly beforePreviewBridge: Buffer;
+  readonly previousBridge: Buffer;
   readonly olderBridge: Buffer;
   readonly earlierBridge: Buffer;
   readonly legacyBridge: Buffer;
@@ -101,8 +107,10 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
   await mkdir(mods, { recursive: true });
   await mkdir(resources);
   await mkdir(presence);
-  const bridge = options.bridgeBytes ?? jar("whitelily_bridge", "0.2.2");
-  const priorBridge = jar("whitelily_bridge", "0.2.1");
+  const bridge = options.bridgeBytes ?? jar("whitelily_bridge", "0.2.4");
+  const priorBridge = jar("whitelily_bridge", "0.2.3");
+  const previewBridge = jar("whitelily_bridge", "0.2.2");
+  const beforePreviewBridge = jar("whitelily_bridge", "0.2.1");
   const previousBridge = jar("whitelily_bridge", "0.2.0");
   const olderBridge = jar("whitelily_bridge", "0.1.2");
   const earlierBridge = jar("whitelily_bridge", "0.1.1");
@@ -132,17 +140,31 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
         bytes: bridge.byteLength,
         sha256: sha256(bridge),
         modId: "whitelily_bridge",
-        version: "0.2.2",
+        version: "0.2.4",
         prior: [
           {
             fileName: PRIOR_BRIDGE_FILE,
             bytes: priorBridge.byteLength,
             sha256: sha256(priorBridge),
             modId: "whitelily_bridge",
+            version: "0.2.3",
+          },
+          {
+            fileName: PREVIEW_BRIDGE_FILE,
+            bytes: previewBridge.byteLength,
+            sha256: sha256(previewBridge),
+            modId: "whitelily_bridge",
+            version: "0.2.2",
+          },
+          {
+            fileName: BEFORE_PREVIEW_BRIDGE_FILE,
+            bytes: beforePreviewBridge.byteLength,
+            sha256: sha256(beforePreviewBridge),
+            modId: "whitelily_bridge",
             version: "0.2.1",
           },
           {
-            fileName: "whitelily-bridge-fabric-1.21.5-0.2.0.jar",
+            fileName: PREVIOUS_BRIDGE_FILE,
             bytes: previousBridge.byteLength,
             sha256: sha256(previousBridge),
             modId: "whitelily_bridge",
@@ -208,6 +230,9 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
     presence,
     bridge,
     priorBridge,
+    previewBridge,
+    beforePreviewBridge,
+    previousBridge,
     olderBridge,
     earlierBridge,
     legacyBridge,
@@ -315,7 +340,7 @@ async function writePresence(
       pid: FIXTURE_PID,
       processStartEpochMs: PROCESS_STARTED_AT,
       minecraftVersion: "1.21.5",
-      bridgeVersion: "0.2.2",
+      bridgeVersion: "0.2.4",
       writtenAt: PROCESS_STARTED_AT + 100,
       ...patch,
     })}\n`,
@@ -328,8 +353,10 @@ describe("Minecraft component manager", () => {
     const fixture = await createFixture();
     try {
       const bridge = fixture.manifest.artifacts.find(({ modId }) => modId === "whitelily_bridge")!;
-      expect(bridge.version).toBe("0.2.2");
+      expect(bridge.version).toBe("0.2.4");
       expect(bridge.prior.map(({ version }) => version)).toEqual([
+        "0.2.3",
+        "0.2.2",
         "0.2.1",
         "0.2.0",
         "0.1.2",
@@ -416,6 +443,9 @@ describe("Minecraft component manager", () => {
 
   it.each([
     [PRIOR_BRIDGE_FILE, "priorBridge"],
+    [PREVIEW_BRIDGE_FILE, "previewBridge"],
+    [BEFORE_PREVIEW_BRIDGE_FILE, "beforePreviewBridge"],
+    [PREVIOUS_BRIDGE_FILE, "previousBridge"],
     [OLDER_BRIDGE_FILE, "olderBridge"],
     [EARLIER_BRIDGE_FILE, "earlierBridge"],
     [LEGACY_BRIDGE_FILE, "legacyBridge"],
@@ -534,41 +564,48 @@ describe("Minecraft component manager", () => {
     }
   });
 
-  it("never treats an unreviewed same-name 0.2.1 Bridge as a rollback or upgrade source", async () => {
-    const fixture = await createFixture();
-    try {
-      const foreign = zip([
-        [
-          "fabric.mod.json",
-          Buffer.from(
-            JSON.stringify({
-              schemaVersion: 1,
-              id: "whitelily_bridge",
-              version: "0.2.1",
-              environment: "client",
-              depends: { minecraft: "=1.21.5", fabricloader: ">=0.16.14" },
-            }),
-          ),
-        ],
-        ["fixture.txt", Buffer.from("unreviewed same-version bytes")],
-      ]);
-      const path = await installFixtureFile(fixture, PRIOR_BRIDGE_FILE, foreign);
-      const before = await lstat(path, { bigint: true });
-      await expect(fixture.manager.install(fixture.candidateId, ["bridge"])).resolves.toMatchObject(
-        {
+  it.each([
+    [PRIOR_BRIDGE_FILE, "0.2.3"],
+    [PREVIEW_BRIDGE_FILE, "0.2.2"],
+    [BEFORE_PREVIEW_BRIDGE_FILE, "0.2.1"],
+  ])(
+    "never treats an unreviewed same-name %s as a rollback or upgrade source",
+    async (name, version) => {
+      const fixture = await createFixture();
+      try {
+        const foreign = zip([
+          [
+            "fabric.mod.json",
+            Buffer.from(
+              JSON.stringify({
+                schemaVersion: 1,
+                id: "whitelily_bridge",
+                version,
+                environment: "client",
+                depends: { minecraft: "=1.21.5", fabricloader: ">=0.16.14" },
+              }),
+            ),
+          ],
+          ["fixture.txt", Buffer.from("unreviewed same-version bytes")],
+        ]);
+        const path = await installFixtureFile(fixture, name, foreign);
+        const before = await lstat(path, { bigint: true });
+        await expect(
+          fixture.manager.install(fixture.candidateId, ["bridge"]),
+        ).resolves.toMatchObject({
           state: "bridge_file_conflict",
           bridgeInstalled: false,
-        },
-      );
-      expect(await readFile(path)).toEqual(foreign);
-      expect((await lstat(path, { bigint: true })).ino).toBe(before.ino);
-      await expect(lstat(join(fixture.mods, BRIDGE_FILE))).rejects.toMatchObject({
-        code: "ENOENT",
-      });
-    } finally {
-      await fixture.cleanup();
-    }
-  });
+        });
+        expect(await readFile(path)).toEqual(foreign);
+        expect((await lstat(path, { bigint: true })).ino).toBe(before.ino);
+        await expect(lstat(join(fixture.mods, BRIDGE_FILE))).rejects.toMatchObject({
+          code: "ENOENT",
+        });
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
 
   it("removes only the exact reviewed Avatar set and treats missing targets as idempotent", async () => {
     const fixture = await createFixture();
@@ -619,6 +656,12 @@ describe("Minecraft component manager", () => {
       });
 
       await writePresence(fixture, { processStartEpochMs: PROCESS_STARTED_AT + 1 });
+      await expect(fixture.manager.status(fixture.candidateId)).resolves.toMatchObject({
+        state: "bridge_not_active",
+        bridgeActive: false,
+      });
+
+      await writePresence(fixture, { bridgeVersion: "0.2.3" });
       await expect(fixture.manager.status(fixture.candidateId)).resolves.toMatchObject({
         state: "bridge_not_active",
         bridgeActive: false,

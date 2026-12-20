@@ -23,6 +23,7 @@ final class BreakPreviewPayload implements CustomPacketPayload {
       new Type<>(ResourceLocation.parse("whitelily:break_preview_v1"));
   static final int MAX_BYTES = 4096;
   static final int TTL_MILLIS = 5000;
+  static final int DEFAULT_REVEAL_TENTHS = 24;
   private static final int MAX_BLOCKS = 32;
   private static final Pattern ID = Pattern.compile("[a-z0-9_.-]+:[a-z0-9_./-]+");
   private static final Pattern INTEGER = Pattern.compile("-?(?:0|[1-9][0-9]{0,7})");
@@ -72,7 +73,7 @@ final class BreakPreviewPayload implements CustomPacketPayload {
     return decode(bytes);
   }
 
-  record Plan(String dimension, List<Target> blocks) {}
+  record Plan(String dimension, List<Target> blocks, int oreRevealTenths) {}
 
   static Plan decode(byte[] bytes) {
     if (bytes == null || bytes.length == 0 || bytes.length > MAX_BYTES) return null;
@@ -85,6 +86,7 @@ final class BreakPreviewPayload implements CustomPacketPayload {
         boolean version = false;
         String dimension = null;
         List<Target> blocks = null;
+        Integer oreRevealTenths = null;
         while (in.hasNext()) {
           switch (in.nextName()) {
             case "v" -> {
@@ -94,6 +96,10 @@ final class BreakPreviewPayload implements CustomPacketPayload {
             case "dimension" -> {
               if (dimension != null) return null;
               dimension = id(in);
+            }
+            case "oreRevealTenths" -> {
+              if (oreRevealTenths != null) return null;
+              oreRevealTenths = integer(in, 3, 50);
             }
             case "blocks" -> {
               if (blocks != null) return null;
@@ -114,7 +120,8 @@ final class BreakPreviewPayload implements CustomPacketPayload {
         }
         in.endObject();
         if (!version || dimension == null || blocks == null || in.peek() != JsonToken.END_DOCUMENT) return null;
-        return new Plan(dimension, List.copyOf(blocks));
+        return new Plan(dimension, List.copyOf(blocks),
+            oreRevealTenths == null ? DEFAULT_REVEAL_TENTHS : oreRevealTenths);
       }
     } catch (IOException | IllegalArgumentException | IllegalStateException ignored) {
       return null;

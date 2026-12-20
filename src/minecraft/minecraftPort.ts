@@ -78,7 +78,10 @@ export interface BreakPreview {
 
 export interface MinecraftPort {
   /** Temporary visual hint only. It cannot approve an action or modify blocks. */
-  beginBreakPreview?(blocks: readonly BreakTarget[]): BreakPreview | undefined;
+  beginBreakPreview?(
+    blocks: readonly BreakTarget[],
+    oreRevealTenths?: number,
+  ): BreakPreview | undefined;
   getResourceEvidence?(): import("./resourceEvidencePort.js").ResourceEvidencePort | undefined;
   getResourceDimension?(): string;
   getResourceReader?(): ResourceReadPort;

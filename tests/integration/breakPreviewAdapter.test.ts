@@ -51,6 +51,29 @@ async function fixture() {
   await ready;
   return { write, bot, adapter };
 }
+it.each([3, 24, 50])(
+  "freezes ore reveal time %i through refresh but never adds it to clear",
+  async (tenths) => {
+    const { write, bot, adapter } = await fixture();
+    try {
+      bot.blockAt = () => ({ name: "iron_ore", stateId: 29 });
+      const handle = adapter.beginBreakPreview([{ position, blockName: "iron_ore" }], tenths)!;
+      expect(handle.refresh()).toBe(true);
+      handle.clear();
+      const packets = write.mock.calls.map(([, p]) => JSON.parse(p.data.toString("utf8")));
+      expect(packets[0]).toEqual({
+        v: 1,
+        dimension: "minecraft:overworld",
+        blocks: [{ ...position, blockId: "minecraft:iron_ore" }],
+        oreRevealTenths: tenths,
+      });
+      expect(packets[1]).toEqual(packets[0]);
+      expect(packets[2]).toEqual({ v: 1, dimension: "minecraft:overworld", blocks: [] });
+    } finally {
+      await adapter.disconnect();
+    }
+  },
+);
 it("sends only the selected block while confirmation is pending and clears on denial", async () => {
   const { write, bot, adapter } = await fixture();
   const lease = { id: "test", startedAt: 12 };

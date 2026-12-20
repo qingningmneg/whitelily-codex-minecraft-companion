@@ -20,7 +20,7 @@ import java.util.jar.JarFile;
 import java.util.stream.Collectors;
 
 final class BridgeJarContractAssertions {
-  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.2.2.jar";
+  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
   private static final List<String> ORDERED_ENTRIES =
       List.of(
           "META-INF/MANIFEST.MF",
@@ -66,6 +66,7 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/CraftTransferLedger.class",
           "io/github/whitelily/bridge/HandshakeProof.class",
           "io/github/whitelily/bridge/HandshakeProofSlot.class",
+          "io/github/whitelily/bridge/OreLoot.class",
           "io/github/whitelily/bridge/PendingProfileApprovalSlot$Candidate.class",
           "io/github/whitelily/bridge/PendingProfileApprovalSlot.class",
           "io/github/whitelily/bridge/ResourceEvidenceAdmission$Bucket.class",
@@ -105,6 +106,7 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/WindowsProofHandle.class",
           "io/github/whitelily/bridge/mixin/",
           "io/github/whitelily/bridge/mixin/AbstractContainerMenuMixin.class",
+          "io/github/whitelily/bridge/mixin/BlockOreLootMixin.class",
           "io/github/whitelily/bridge/mixin/ConnectionMixin.class",
           "io/github/whitelily/bridge/mixin/MinecraftServerMixin.class",
           "io/github/whitelily/bridge/mixin/PlayerListMixin.class",
@@ -164,7 +166,11 @@ final class BridgeJarContractAssertions {
           metadata.keySet());
       assertEquals(1, metadata.get("schemaVersion").getAsInt());
       assertEquals("whitelily_bridge", metadata.get("id").getAsString());
-      assertEquals("0.2.2", metadata.get("version").getAsString());
+      assertEquals("0.2.4", metadata.get("version").getAsString());
+      assertEquals(
+          metadata.get("version").getAsString(),
+          BridgePresencePublisher.BRIDGE_VERSION,
+          "runtime presence must match the packaged Fabric Bridge version");
       assertEquals("WhiteLily Bridge", metadata.get("name").getAsString());
       assertEquals("client", metadata.get("environment").getAsString());
       JsonObject entrypoints = metadata.getAsJsonObject("entrypoints");
@@ -196,6 +202,7 @@ final class BridgeJarContractAssertions {
           Set.of(
               "ConnectionMixin",
               "AbstractContainerMenuMixin",
+              "BlockOreLootMixin",
               "ResultSlotMixin",
               "RegistrySyncManagerMixin",
               "ServerHandshakePacketListenerImplMixin",
@@ -217,6 +224,7 @@ final class BridgeJarContractAssertions {
           Set.of(
               "io/github/whitelily/bridge/mixin/MinecraftServerMixin",
               "io/github/whitelily/bridge/mixin/AbstractContainerMenuMixin",
+              "io/github/whitelily/bridge/mixin/BlockOreLootMixin",
               "io/github/whitelily/bridge/mixin/ResultSlotMixin",
               "io/github/whitelily/bridge/mixin/ConnectionMixin",
               "io/github/whitelily/bridge/mixin/PlayerListMixin",
@@ -226,6 +234,12 @@ final class BridgeJarContractAssertions {
               "io/github/whitelily/bridge/mixin/ServerHandshakePacketListenerImplMixin",
               "io/github/whitelily/bridge/mixin/ServerLoginPacketListenerImplMixin"),
           mappings.keySet());
+      String ore = "io/github/whitelily/bridge/mixin/BlockOreLootMixin";
+      String loot = "Lnet/minecraft/world/level/block/Block;getDrops(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)Ljava/util/List;";
+      String drop = "dropResources(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)V";
+      assertEquals(Set.of(loot, drop), mappings.getAsJsonObject(ore).keySet());
+      assertEquals("Lnet/minecraft/class_2248;method_9609(Lnet/minecraft/class_2680;Lnet/minecraft/class_3218;Lnet/minecraft/class_2338;Lnet/minecraft/class_2586;Lnet/minecraft/class_1297;Lnet/minecraft/class_1799;)Ljava/util/List;", mapping(mappings, ore, loot), "ore loot refmap");
+      assertEquals("Lnet/minecraft/class_2248;method_9511(Lnet/minecraft/class_2680;Lnet/minecraft/class_1937;Lnet/minecraft/class_2338;Lnet/minecraft/class_2586;Lnet/minecraft/class_1297;Lnet/minecraft/class_1799;)V", mapping(mappings, ore, drop), "ore drops refmap");
       assertEquals(
           Set.of("disconnect(Lnet/minecraft/network/DisconnectionDetails;)V"),
           mappings.getAsJsonObject("io/github/whitelily/bridge/mixin/ConnectionMixin").keySet());

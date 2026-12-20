@@ -1,6 +1,7 @@
 import type { Bot } from "mineflayer";
 import { Vec3 as BlockPos } from "vec3";
 import type { BreakPreview, BreakTarget } from "./minecraftPort.js";
+import { isOreRevealTenths } from "./orePreviewTiming.js";
 
 const channel = "whitelily:break_preview_v1";
 const ignored = new Set(["minecraft:air", "minecraft:void_air", "minecraft:cave_air"]);
@@ -10,7 +11,7 @@ function namespaced(name: unknown) {
   if (id.length <= 128 && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/u.test(id)) return id;
 }
 
-function pack(dimension: string, targets: readonly BreakTarget[]) {
+function pack(dimension: string, targets: readonly BreakTarget[], oreRevealTenths?: number) {
   if (!targets.length || targets.length > 32) return;
   const seen = new Map<string, string>();
   const blocks = [];
@@ -37,7 +38,15 @@ function pack(dimension: string, targets: readonly BreakTarget[]) {
     seen.set(cell, blockId);
     blocks.push({ x, y, z, blockId });
   }
-  const data = Buffer.from(JSON.stringify({ v: 1, dimension, blocks }));
+  // The serialized selection, including its timing, is immutable across heartbeats.
+  const data = Buffer.from(
+    JSON.stringify({
+      v: 1,
+      dimension,
+      blocks,
+      ...(isOreRevealTenths(oreRevealTenths) ? { oreRevealTenths } : {}),
+    }),
+  );
   if (data.length > 4096) return;
   return { blocks, data };
 }
@@ -49,12 +58,13 @@ export class BreakPreviewChannel {
     bot: Bot,
     targets: readonly BreakTarget[],
     isCurrent: () => boolean,
+    oreRevealTenths?: number,
   ): BreakPreview | undefined {
     try {
       const { world, _client: client } = bot;
       const dimension = namespaced(bot.game.dimension);
       if (!world || !client || !dimension || !isCurrent()) return;
-      const packed = pack(dimension, targets);
+      const packed = pack(dimension, targets, oreRevealTenths);
       if (!packed) return;
       const current = () =>
         isCurrent() &&

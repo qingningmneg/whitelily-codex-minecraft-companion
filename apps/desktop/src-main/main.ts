@@ -26,6 +26,7 @@ import { saveDiagnosticArchive } from "./diagnosticExport.js";
 import { createStartupSettings } from "./startupSettings.js";
 import { DesktopPreferences } from "./desktopPreferences.js";
 import { AutoConnectPreferences } from "./autoConnectPreferences.js";
+import { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
 import { MinecraftComponentPreferences } from "./minecraftComponentPreferences.js";
 import {
   createMinecraftComponentManager,
@@ -82,12 +83,26 @@ const DESKTOP_MINECRAFT_COMPONENT_MANIFEST: MinecraftComponentResourceManifest =
   artifacts: Object.freeze([
     Object.freeze({
       component: "bridge" as const,
-      fileName: "whitelily-bridge-fabric-1.21.5-0.2.2.jar",
-      bytes: 159_812,
-      sha256: "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+      fileName: "whitelily-bridge-fabric-1.21.5-0.2.4.jar",
+      bytes: 167_676,
+      sha256: "d3d3024702fd151d26d0606da969bc510fd6fce1736d7ec4507120ab49301542",
       modId: "whitelily_bridge",
-      version: "0.2.2",
+      version: "0.2.4",
       prior: Object.freeze([
+        Object.freeze({
+          fileName: "whitelily-bridge-fabric-1.21.5-0.2.3.jar",
+          bytes: 164_124,
+          sha256: "02908c43b6f974cc8de0db43f7d1f6acd6890ded99f8c3852aff2989ec1391dc",
+          modId: "whitelily_bridge",
+          version: "0.2.3",
+        }),
+        Object.freeze({
+          fileName: "whitelily-bridge-fabric-1.21.5-0.2.2.jar",
+          bytes: 159_812,
+          sha256: "4135c545161a30738b96f9eeaeda0732620719ad06a6224889d318e722f95f3c",
+          modId: "whitelily_bridge",
+          version: "0.2.2",
+        }),
         Object.freeze({
           fileName: "whitelily-bridge-fabric-1.21.5-0.2.1.jar",
           bytes: 139_819,
@@ -829,6 +844,7 @@ export async function runElectronMain(): Promise<void> {
                       ? () => lifecycle.restart()
                       : undefined,
                     closeToTraySettings,
+                    orePreviewPreferences: new OrePreviewPreferences(prepared.paths.dataRoot),
                     autoConnectPreferences: new AutoConnectPreferences({
                       rootDirectory: prepared.paths.dataRoot,
                       readWorldProfile: () =>

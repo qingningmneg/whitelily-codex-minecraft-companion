@@ -86,7 +86,7 @@ public final class BreakPreviewNetworking {
       host = server;
       owner = source;
       deadline = now + ttlMillis * 1_000_000L;
-      BreakPreviewRenderer.show(server, dimension, plan.blocks(), ttlMillis);
+      BreakPreviewRenderer.show(server, dimension, plan.blocks(), ttlMillis, plan.oreRevealTenths());
     }
 
     void expire(Object server, long now) {

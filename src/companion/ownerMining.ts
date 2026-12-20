@@ -1,0 +1,554 @@
+import { setTimeout as delay } from "node:timers/promises";
+import { validateBlockPlan } from "../actions/blockPlanValidator.js";
+import { survivalPriority } from "../autonomy/survival.js";
+import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
+import {
+  horizontal,
+  pathCharge,
+  sameCell,
+  splitPath,
+  walkingCell,
+} from "../resources/explorationRoute.js";
+import type { ScoutContext } from "./resourceExploration.js";
+import type { CutDecision } from "./loggingConsent.js";
+import { runOwnerFollow } from "./ownerFollow.js";
+import {
+  selectOreBatch,
+  approachOreTarget,
+  selectOreTarget,
+  recheckOreTarget,
+  type OreKind,
+  type OreTarget,
+} from "./oreTarget.js";
+
+const locateActions = ["get_state", "find_blocks", "inspect_block", "look_at"] as const;
+const mineActions = [...locateActions, "move_to", "equip_item", "dig_block"] as const;
+const surveyActions = [...mineActions, "follow_owner"] as const;
+const minerals = new Map<string, OreKind>([
+  ["", "any"],
+  ["煤", "coal"],
+  ["煤炭", "coal"],
+  ["铁", "iron"],
+  ["铜", "copper"],
+  ["红石", "redstone"],
+  ["金", "gold"],
+  ["青金石", "lapis"],
+  ["钻石", "diamond"],
+  ["绿宝石", "emerald"],
+  ["石英", "quartz"],
+  ["下界石英", "quartz"],
+  ["下界金", "nether_gold"],
+  ["远古残骸", "ancient_debris"],
+]);
+export function miningRequest(text: string) {
+  if (text.length > 80 || /[\p{Cc}\u2028\u2029]/u.test(text)) return;
+  let line = text
+    .trim()
+    .replace(/ /gu, "")
+    .replace(/^(?:白百合|WhiteLily)[,，]?/iu, "")
+    .replace(
+      /^(?:我)?(?:给|递给|送给)你(?:一?[把个])?(?:(?:下界合金|钻石|铁|石|金|木)制?)?[稿镐]子?[,，。]/u,
+      "",
+    )
+    .replace(
+      /^(?:请你?|你|麻烦你?)?(?:现在|先|已经可以|一直|持续|继续)?(?:帮我|替我|陪我|和我|跟随我|跟着?我|咱们|我们)?(?:一起|一块儿?|去)?(?:一直|持续|继续)?/u,
+      "",
+    )
+    .replace(/^(?:只|仅|专门|专心)(?=挖|开采|采集)/u, "")
+    .replace(/(?:吧|呗|呀|啊|了)?[。!！]*$/u, "");
+  const quantity =
+    /^(?:开始挖|开采|采集|挖掘|挖)(?:附近的?|周围的?)?(?:这|那)?(一|1|二十五|三十|2[5-9]|30)块/u.exec(
+      line,
+    );
+  const single = /(?:[这那一1]块|一次|一处|最近的那块)/u.test(line);
+  const maximum =
+    quantity?.[1] === "二十五"
+      ? 25
+      : quantity?.[1] === "三十"
+        ? 30
+        : quantity
+          ? Number(quantity[1]) || 1
+          : 30;
+  if (quantity) line = line.replace(/(?:这|那)?(?:一|1|二十五|三十|2[5-9]|30)块/u, "一块");
+  line = line.replace(/这块|那块/u, "一块").replace(/^(挖|开采|挖掘|采集)一块$/u, "$1一块矿石");
+  const m =
+    /^(开始挖|开采|采集|挖掘|挖|锁定|定位|瞄准|看向|找一?下|找找|寻找|搜索|找)(?:一?点|一些|些|一块|一下|一处|个)?(?:离你最近|最近|附近|周围|周边|矿洞里|这里|能看到|露出|裸露)?的?(?:一块|一处)?([一-龥]{0,8}?)((?:矿石?)?)$/u.exec(
+      line,
+    );
+  if (!m || (!m[2] && !m[3])) return;
+  const deepOnly = m[2]!.startsWith("深层");
+  const kind = minerals.get(m[2]!.replace(/^深层/u, ""));
+  if (
+    deepOnly &&
+    (!m[3] || kind === "quartz" || kind === "nether_gold" || kind === "ancient_debris")
+  )
+    return;
+  if (!kind || (!m[3] && /^(铁|铜|金|煤)$/u.test(m[2]!) && !/挖|开采/u.test(m[1]!))) return;
+  const dig = /挖|开采|采集/u.test(m[1]!);
+  const continuous = dig && !single;
+  return {
+    kind,
+    dig,
+    deepOnly,
+    continuous,
+    maximum: continuous ? maximum : 1,
+    actions: continuous ? surveyActions : dig ? mineActions : locateActions,
+  };
+}
+export const mineAssent =
+  /^(?:(?:你)?(?:已经)?(?:可以)?(?:开始|继续)挖了?|挖吧|这批也挖吧|都挖吧|挖这批吧)[吧呀啊]?[!！。]?$/u;
+const drops: Record<string, [string, string]> = {
+  iron_ore: ["raw_iron", "粗铁"],
+  gold_ore: ["raw_gold", "粗金"],
+  copper_ore: ["raw_copper", "粗铜"],
+  coal_ore: ["coal", "煤炭"],
+  redstone_ore: ["redstone", "红石粉"],
+  lapis_ore: ["lapis_lazuli", "青金石"],
+  diamond_ore: ["diamond", "钻石"],
+  emerald_ore: ["emerald", "绿宝石"],
+  nether_gold_ore: ["gold_nugget", "金粒"],
+  nether_quartz_ore: ["quartz", "下界石英"],
+  ancient_debris: ["ancient_debris", "远古残骸"],
+};
+function gain(before: WorldSnapshot, after: WorldSnapshot, target: OreTarget) {
+  const drop = drops[target.blockName.replace(/^deepslate_/u, "")];
+  const count = (w: WorldSnapshot, n: string) =>
+    w.inventorySummary
+      .filter(
+        (i) =>
+          i.name.replace(/^minecraft:/u, "") === n && Number.isSafeInteger(i.count) && i.count > 0,
+      )
+      .reduce((a, i) => a + i.count, 0);
+  for (const [id, label] of [...(drop ? [drop] : []), [target.blockName, target.label] as const]) {
+    const n = count(after, id) - count(before, id);
+    if (n > 0) return { n, label };
+  }
+}
+function receipt(before: WorldSnapshot, after: WorldSnapshot, target: OreTarget) {
+  const got = gain(before, after, target);
+  if (got)
+    return "挖下了这块" + target.label + "，背包里新增了 " + got.n + " 个" + got.label + "。";
+}
+type Kind = (typeof mineActions)[number];
+class Halt extends Error {}
+const stopped = (reply: string) => ({ status: "stopped" as const, reply });
+const completed = (reply: string) => ({ status: "completed" as const, reply });
+const stale = "这次采矿已停止。";
+const changed = "矿石或周围情况变了，我没有改挖其他方块。";
+const limit = "剩余的操作次数、方块或移动额度不够，我先停下。";
+
+type Confirm = (targets: readonly OreTarget[], label: string) => Promise<CutDecision>;
+type Recovery = Parameters<typeof runOwnerFollow>[2];
+const tally = (items: Map<string, number>) =>
+  [...items].map(([item, n]) => n + " 个" + item).join("、");
+const names = (targets: readonly OreTarget[]) => {
+  if (targets.length === 1) return targets[0]!.label;
+  const counts = new Map<string, number>();
+  for (const t of targets) counts.set(t.label, (counts.get(t.label) ?? 0) + 1);
+  return [...counts].map(([label, n]) => label + "×" + n).join("、");
+};
+export async function runOwnerMining(
+  text: string,
+  ctx: ScoutContext,
+  confirm: Confirm,
+  recovery: Recovery,
+) {
+  const command = miningRequest(text);
+  if (!command?.continuous) {
+    const single = await mineOnce(text, ctx, confirm);
+    return single.status === "waiting" ? stopped(single.reply) : single;
+  }
+  const { minecraft: mc, ownerUsername, signal } = ctx;
+  const live = () =>
+    !signal.aborted && ctx.isCurrent() && ctx.taskController.isLeaseLive(ctx.taskLease);
+  let announced = false;
+  try {
+    while (live()) {
+      const round = await mineOnce(text, ctx, confirm);
+      if (!live()) break;
+      if (round.status === "stopped") return round;
+      if (round.status === "completed") {
+        await recovery.notify(round.reply);
+        announced = false;
+        await delay(350, undefined, { signal });
+        continue;
+      }
+      if (!mc.followPositions) return stopped(round.reply);
+      if (!announced) {
+        await recovery.notify(round.reply + "我会继续跟着你，发现新矿再问你。说“停止挖矿”就结束。");
+        announced = true;
+      }
+      const ownerStart = mc.followPositions(ownerUsername)?.owner;
+      const until = Date.now() + 30000;
+      while (live()) {
+        const pair = mc.followPositions(ownerUsername);
+        if (
+          !pair ||
+          horizontal(pair.bot, pair.owner) > 3.2 ||
+          Math.abs(pair.bot.y - pair.owner.y) > 2
+        ) {
+          const followed = await runOwnerFollow(ctx, async () => {}, recovery, true);
+          if (followed.status !== "completed") return followed;
+          break;
+        }
+        if (
+          !ownerStart ||
+          horizontal(pair.owner, ownerStart) >= 2 ||
+          Math.abs(pair.owner.y - ownerStart.y) > 1 ||
+          Date.now() >= until
+        )
+          break;
+        await delay(300, undefined, { signal });
+      }
+    }
+  } catch {
+    /* Cancelled follow and observation failures must not resume digging. */
+  }
+  return stopped(stale);
+}
+
+// A tool turn ends at the batch boundary. All turns share the same task
+// controller, live cancellation state and cumulative owner-defined limits.
+async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
+  const command = miningRequest(text);
+  const { minecraft: mc, taskController: tasks, taskLease, executor, budget } = ctx;
+  const task = tasks.current();
+  if (
+    !command ||
+    !task ||
+    !ctx.isCurrent() ||
+    !tasks.isLeaseLive(taskLease) ||
+    budget.snapshot().active ||
+    executor.isBusy() ||
+    task.disclosure.resourceGoal ||
+    task.constraints?.walkDestination ||
+    !command.actions.every(
+      (k) => task.disclosure.expectedActions.includes(k) && tasks.allowsTaskAction(taskLease, k),
+    )
+  )
+    return stopped(stale);
+  const lease = budget.begin(taskLease, { allowedActions: command.actions });
+  const cancel = new AbortController();
+  const unsubscribe = budget.onInvalidated(() => cancel.abort());
+  const signal = AbortSignal.any([ctx.signal, cancel.signal]);
+  const live = () =>
+    !signal.aborted &&
+    ctx.isCurrent() &&
+    tasks.isLeaseLive(taskLease) &&
+    budget.checkLease(lease).ok;
+  const check = () => {
+    if (!live()) throw new Halt(stale);
+  };
+  const enough = (calls: number, changes = 0, travel = 0) => {
+    const b = tasks.budgetSnapshot();
+    return (
+      b.toolCalls + calls <= b.limits.maxToolCalls &&
+      b.blockChanges + changes <= b.limits.maxBlockChanges &&
+      b.horizontalTravel + travel <= b.limits.maxHorizontalTravel
+    );
+  };
+  function charge(kind: Kind, travel = 0) {
+    check();
+    const blocks = kind === "dig_block" ? 1 : 0;
+    if (
+      !tasks.allowsTaskAction(taskLease, kind) ||
+      !enough(1, blocks, travel) ||
+      !budget.consume(kind, lease, { blockChanges: blocks, horizontalTravel: travel }).ok
+    )
+      throw new Halt(limit);
+    if (travel) budget.recordHorizontalTravel(travel);
+  }
+  async function snapshot() {
+    charge("get_state");
+    return observe();
+  }
+  async function observe() {
+    check();
+    const world = await mc.snapshot(ctx.ownerUsername);
+    check();
+    if (!(world.health > 0) || survivalPriority(world) === "nearby_threat")
+      throw new Halt("附近有危险，我先停下。");
+    return world;
+  }
+  const selection = (world: WorldSnapshot) => ({
+    world,
+    kind: command.kind,
+    deepOnly: command.deepOnly,
+    readonly: !command.dig,
+    minecraft: mc,
+    signal,
+    check,
+    charge: (kind: "inspect_block" | "find_blocks") => {
+      // Neighbor reads are local cache probes within a charged scan or
+      // per-block validation. Keep checking cancellation on every probe.
+      if (command.continuous && kind === "inspect_block") check();
+      else charge(kind);
+    },
+  });
+  async function validate(world: WorldSnapshot, target: OreTarget) {
+    const result = await recheckOreTarget(selection(world), target);
+    check();
+    if (
+      result.status !== "ready" ||
+      result.target.pickaxe !== target.pickaxe ||
+      result.target.blockName !== target.blockName ||
+      !sameCell(target.position, result.target.position)
+    )
+      throw new Halt(result.status === "none" ? result.reply : changed);
+  }
+  const safetyFor = async (world: WorldSnapshot, target: OreTarget) => {
+    check();
+    const safety = await ctx.safetyContextProvider();
+    check();
+    const p = target.position;
+    if (!safety.spawn || horizontal(safety.spawn, p) <= 16)
+      throw new Halt("这里受出生点保护或出生点尚未确认，我先不挖。");
+    const action = { kind: "dig_block", position: p, blockName: target.blockName } as const;
+    if (!command.continuous) charge("inspect_block");
+    const block = await mc.inspectBlock(p);
+    check();
+    if (
+      !block ||
+      !sameCell(block.position, p) ||
+      block.name !== target.blockName ||
+      !mc.canSeeTarget?.(p)
+    )
+      throw new Halt(changed);
+    const plan = validateBlockPlan({
+      actions: [action],
+      allowedActions: ["dig_block"],
+      allowedDigMaterials: [block.name],
+      allowedPlaceMaterials: [],
+      trustedBlocks: [block],
+      snapshot: world,
+      safetyContext: safety,
+      authorization: { center: p, maxHorizontalDistance: 0, minY: p.y, maxY: p.y },
+      maxBlockChanges: 1,
+    });
+    if (!plan.ok) throw new Halt("矿石附近有人或目标不安全，我先不挖。");
+    return safety;
+  };
+  async function act(
+    world: WorldSnapshot,
+    action: Extract<GameAction, { kind: Kind }>,
+    corridor?: Vec3[],
+    target?: OreTarget,
+  ) {
+    check();
+    const safety =
+      action.kind === "dig_block" && target
+        ? await safetyFor(world, target)
+        : await ctx.safetyContextProvider();
+    check();
+    if (action.kind === "dig_block" && !target) throw new Halt(changed);
+    const travel = corridor ? pathCharge(corridor) : 0;
+    if (
+      corridor &&
+      !sameCell(walkingCell(mc, safety.botPosition ?? world.botPosition), corridor[0]!)
+    )
+      throw new Halt(changed);
+    const estimatedTravelDistance = budget.unconfirmedTravel() + travel;
+    charge(action.kind, travel);
+    const result = await executor.execute(
+      action,
+      {
+        ...safety,
+        taskLease,
+        worldGeneration: ctx.worldGeneration,
+        prepaidActionCosts: { toolCalls: 1, blockChanges: action.kind === "dig_block" ? 1 : 0 },
+        estimatedBreakCount: budget.snapshot().attemptedDigCount,
+        estimatedTravelDistance,
+        reservedHorizontalTravel: travel,
+      },
+      { isLive: live, ...(corridor ? { corridor } : {}) },
+    );
+    check();
+    if (result.status !== "completed")
+      throw new Halt(
+        action.kind === "move_to"
+          ? "我没能安全走到矿石旁。"
+          : action.kind === "equip_item"
+            ? "没能拿起合适的镐，我没有开挖。"
+            : action.kind === "look_at"
+              ? "暂时无法面向这块矿石。"
+              : "没能核实开采结果，我不会重复挖。",
+      );
+  }
+  async function walk(world: WorldSnapshot, path: readonly Vec3[]) {
+    for (const leg of splitPath(path)) {
+      const position = leg.at(-1)!;
+      await act(world, { kind: "move_to", position }, leg);
+      world = await snapshot();
+      if (!sameCell(position, walkingCell(mc, world.botPosition)))
+        throw new Halt("没能到达矿石旁的落脚点。");
+    }
+    return world;
+  }
+  let progress = "";
+  let removed = false;
+  const missing =
+    "矿石已经挖下，但没在背包里确认新增掉落物。可能是背包已满、关闭了方块掉落，或游戏里还没有新版 Bridge。我不会再走过去捡。";
+  try {
+    let world = await snapshot();
+    if (command.continuous) {
+      const initial = tasks.budgetSnapshot();
+      // One bounded survey over the local chunk cache. Each subsequent
+      // transaction charges a fresh area check plus the physical break.
+      // Movement, equipment and looking are separate charged actions.
+      const max = Math.min(
+        command.maximum,
+        initial.limits.maxBlockChanges - initial.blockChanges,
+        Math.floor((initial.limits.maxToolCalls - initial.toolCalls - 6) / 2),
+      );
+      if (max < 1) return stopped(limit);
+      const group = await selectOreBatch(selection(world), max);
+      check();
+      if (group.status === "none") {
+        if (group.reason === "tool" || group.reason === "changed") return stopped(group.reply);
+        return { status: "waiting" as const, reply: group.reply };
+      }
+      const safety = await ctx.safetyContextProvider();
+      check();
+      const spawn = safety.spawn;
+      const targets = group.targets.filter((t) => spawn && horizontal(spawn, t.position) > 16);
+      if (!targets.length) return stopped("这里受出生点保护或出生点尚未确认，我先不挖。");
+      const face = targets[0]!.position;
+      await act(world, {
+        kind: "look_at",
+        position: { x: face.x + 0.5, y: face.y + 0.5, z: face.z + 0.5 },
+      });
+      if (!enough(targets.length * 2 + 1, targets.length)) return stopped(limit);
+      const answer = await confirm(structuredClone(targets), names(targets));
+      check();
+      if (answer !== "allowed")
+        return stopped(
+          answer === "timeout"
+            ? "等了 45 秒没有确认，我已停止采矿。"
+            : answer === "denied"
+              ? "好，已取消，不挖这批矿了。"
+              : "矿石或标记变了，我已取消这批采矿。",
+        );
+      const bag = new Map<string, number>();
+      let equipped: string | undefined;
+      let total = 0;
+      const report = () => "这批挖了 " + total + " 块，背包新增 " + tally(bag) + "。";
+      for (const target of targets) {
+        check();
+        if (!enough(2 + (equipped === target.pickaxe ? 0 : 1), 1)) throw new Halt(limit);
+        charge("inspect_block");
+        world = await observe();
+        const next = await approachOreTarget(selection(world), target);
+        check();
+        if (next.status === "none") throw new Halt(next.reply);
+        if (next.status === "approach") world = await walk(world, next.path);
+        if (equipped !== target.pickaxe) {
+          await act(world, { kind: "equip_item", itemName: target.pickaxe, destination: "hand" });
+          equipped = target.pickaxe;
+        }
+        const before = await observe();
+        await validate(before, target);
+        await act(
+          before,
+          { kind: "dig_block", position: target.position, blockName: target.blockName },
+          undefined,
+          target,
+        );
+        const remaining = await mc.inspectBlock(target.position);
+        check();
+        if (
+          !remaining ||
+          !sameCell(target.position, remaining.position) ||
+          !["air", "cave_air", "void_air"].includes(remaining.name)
+        )
+          throw new Halt("没能确认方块已挖下，我先停下，不再重复挖。");
+        removed = true;
+        for (let i = 0; i < 5; i++) {
+          if (i) await delay(250, undefined, { signal });
+          const got = gain(before, await observe(), target);
+          if (got) {
+            bag.set(got.label, (bag.get(got.label) ?? 0) + got.n);
+            removed = false;
+            total++;
+            progress = report();
+            break;
+          }
+        }
+        if (removed) throw new Halt(missing);
+      }
+      return completed(report());
+    }
+    const selected = await selectOreTarget(selection(world));
+    check();
+    if (selected.status === "none") return stopped(selected.reply);
+    const target = selected.target;
+    if (selected.status === "approach") {
+      if (!command.dig) return stopped("附近没有能直接看到的目标。");
+      world = await walk(world, selected.path);
+      await validate(world, target);
+    }
+    const { x, y, z } = target.position;
+    await act(world, { kind: "look_at", position: { x: x + 0.5, y: y + 0.5, z: z + 0.5 } });
+    if (!command.dig) {
+      await validate(await snapshot(), target);
+      const p = world.botPosition;
+      const gap = Math.round(Math.hypot(x + 0.5 - p.x, y + 0.5 - p.y - 1.62, z + 0.5 - p.z));
+      return completed("我正看向约 " + gap + " 格外的" + target.label + "，没有开挖。");
+    }
+    await safetyFor(world, target);
+    if (!target.pickaxe || !enough(21, 1)) return stopped(limit);
+    const answer = await confirm([structuredClone(target)], target.label);
+    check();
+    if (answer !== "allowed")
+      return stopped(
+        answer === "timeout"
+          ? "等了 45 秒还没有确认，这块矿石不挖了。"
+          : answer === "denied"
+            ? "好，已取消，我不会挖这块矿石。"
+            : "矿石或预览状态变了，已取消。",
+      );
+    world = await snapshot();
+    await validate(world, target);
+    await act(world, { kind: "equip_item", itemName: target.pickaxe, destination: "hand" });
+    const before = await snapshot();
+    await validate(before, target);
+    if (!enough(4, 1)) return stopped(limit);
+    await act(
+      before,
+      { kind: "dig_block", position: target.position, blockName: target.blockName },
+      undefined,
+      target,
+    );
+    charge("inspect_block");
+    const after = await mc.inspectBlock(target.position);
+    check();
+    if (
+      !after ||
+      !sameCell(after.position, target.position) ||
+      !["air", "cave_air", "void_air"].includes(after.name)
+    )
+      return stopped("还没有核实矿石已挖下，我不再重复操作。");
+    removed = true;
+    // The integrated server routes actual ore loot into this inventory.
+    // No post-break movement, fallback collection or synthetic grant.
+    for (let i = 0; i < 5 && enough(1); i++) {
+      if (i) await delay(250, undefined, { signal });
+      const got = receipt(before, await snapshot(), target);
+      if (got) return completed(got);
+    }
+    return stopped(missing);
+  } catch (error) {
+    return stopped(
+      progress +
+        (removed
+          ? missing
+          : error instanceof Halt
+            ? error.message
+            : live()
+              ? "矿石或路线暂时无法核实，我先停下。"
+              : stale),
+    );
+  } finally {
+    unsubscribe();
+    if (budget.checkLease(lease).ok) budget.end();
+  }
+}

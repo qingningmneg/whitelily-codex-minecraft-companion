@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -120,6 +120,79 @@ function deferred<T>() {
 
 describe("SettingsPage", () => {
   afterEach(cleanup);
+
+  it("shows the duration of the whole ore reveal even without a LAN world", async () => {
+    const save = vi.fn(async (value: number) => value);
+    renderSettings(api({ readOrePreviewDuration: async () => 24, setOrePreviewDuration: save }), {
+      locale: "zh-CN",
+    });
+    expect(await screen.findByRole("heading", { name: "游戏相关" })).toBeTruthy();
+    const slider = screen.getByRole<HTMLInputElement>("slider", { name: "矿石依次点亮时长" });
+    await waitFor(() => expect(slider.disabled).toBe(false));
+    expect([slider.min, slider.max, slider.step, slider.value]).toEqual(["0.3", "5", "0.1", "2.4"]);
+    expect(slider.getAttribute("aria-valuetext")).toBe("2.4 秒");
+    expect(screen.getByText("0.3 秒")).toBeTruthy();
+    expect(screen.getByText("5.0 秒")).toBeTruthy();
+    expect(screen.getByText(/整批.*下次锁定/)).toBeTruthy();
+    fireEvent.change(slider, { target: { value: "0.3" } });
+    fireEvent.change(slider, { target: { value: "1.7" } });
+    fireEvent.change(slider, { target: { value: "5" } });
+    expect(slider.getAttribute("aria-valuetext")).toBe("5.0 秒");
+    await waitFor(() => expect(save.mock.calls).toEqual([[50]]));
+    await userEvent.click(screen.getByRole("button", { name: "恢复默认" }));
+    expect(slider.value).toBe("2.4");
+    await waitFor(() => expect(save.mock.calls).toEqual([[50], [24]]));
+  });
+
+  it("keeps the latest slider value when an older save fails after a reset", async () => {
+    const slow = deferred<number>();
+    const save = vi.fn(async (value: number) => value).mockImplementationOnce(() => slow.promise);
+    renderSettings(api({ readOrePreviewDuration: async () => 13, setOrePreviewDuration: save }));
+    const slider = await screen.findByRole<HTMLInputElement>("slider", {
+      name: "Ore highlight duration",
+    });
+    await waitFor(() => expect(slider.value).toBe("1.3"));
+    fireEvent.change(slider, { target: { value: "3.6" } });
+    fireEvent.blur(slider);
+    expect(save.mock.calls).toEqual([[36]]);
+    await userEvent.click(screen.getByRole("button", { name: "Restore default" }));
+    await screen.findByText("Saved");
+    await act(async () => slow.reject(new Error("older write")));
+    expect(screen.getByText("Saved")).toBeTruthy();
+    expect(slider.value).toBe("2.4");
+    expect(screen.queryByText(/Could not save the duration/)).toBeNull();
+  });
+
+  it("retries failed reads and writes without exposing filesystem errors", async () => {
+    const read = vi.fn(async () => 21).mockRejectedValueOnce(new Error("private details"));
+    const save = vi
+      .fn(async (value: number) => value)
+      .mockRejectedValueOnce(new Error("private details"));
+    renderSettings(api({ readOrePreviewDuration: read, setOrePreviewDuration: save }));
+    await screen.findByText(/Could not read the duration/);
+    const slider = screen.getByRole<HTMLInputElement>("slider");
+    expect(slider.disabled).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(slider.value).toBe("2.1"));
+    fireEvent.change(slider, { target: { value: "0.3" } });
+    await screen.findByText(/Could not save the duration/);
+    expect(screen.queryByText(/private details/)).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await screen.findByText("Saved");
+    expect(save.mock.calls).toEqual([[3], [3]]);
+  });
+
+  it("flushes a pending slider change on page navigation", async () => {
+    const save = vi.fn(async (value: number) => value);
+    const page = renderSettings(
+      api({ readOrePreviewDuration: async () => 17, setOrePreviewDuration: save }),
+    );
+    const slider = await screen.findByRole<HTMLInputElement>("slider");
+    await waitFor(() => expect(slider.value).toBe("1.7"));
+    fireEvent.change(slider, { target: { value: "3.3" } });
+    page.unmount();
+    expect(save.mock.calls).toEqual([[33]]);
+  });
 
   it("allows fresh opt-in from a safety-review pause without restoring the old standard preset", async () => {
     const setPreference = vi.fn(async () => ({

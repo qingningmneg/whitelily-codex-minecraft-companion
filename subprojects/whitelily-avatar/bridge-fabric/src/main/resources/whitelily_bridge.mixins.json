@@ -5,6 +5,7 @@
   "refmap": "whitelily-bridge-fabric-refmap.json",
   "client": [
     "AbstractContainerMenuMixin",
+    "BlockOreLootMixin",
     "ResultSlotMixin",
     "ConnectionMixin",
     "RegistrySyncManagerMixin",
