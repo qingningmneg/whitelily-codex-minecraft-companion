@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { validateBlockPlan } from "../actions/blockPlanValidator.js";
+import { ORE_TOOL_REQUIRED } from "../minecraft/oreGuard.js";
 import { survivalPriority } from "../autonomy/survival.js";
 import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
 import {
@@ -40,12 +41,38 @@ const minerals = new Map<string, OreKind>([
   ["下界金", "nether_gold"],
   ["远古残骸", "ancient_debris"],
 ]);
+// Interpret a shortage only alongside a complete mining request. A shortage,
+// a conflicting ore or another clause by itself never instructs the bot to dig.
+function miningInvitation(line: string) {
+  const parts = line.split(/[，,。；;]/u);
+  if (parts.length !== 2) return line;
+  for (const [request, need] of [
+    [parts[0]!, parts[1]!],
+    [parts[1]!, parts[0]!],
+  ] as const) {
+    if (
+      !/^(?:咱们|我们|陪我|帮我|跟我|和我|请你|你)?(?:一起)?(?:去)?挖(?:点|一些|些)?矿石?[吧啊呀呗]?$/u.test(
+        request,
+      )
+    )
+      continue;
+    const m =
+      /^(?:现在|最近|目前)?(?:我|咱们|我们)?(?:现在|目前)?(?:有点|有些|还|比较)?(?:缺少?|需要)(?:一点|点|一些|些)?([一-龥]{1,6}?)(?:矿石?)?了?$/u.exec(
+        need,
+      );
+    if (m && minerals.has(m[1]!)) return "只挖" + m[1] + "矿";
+  }
+  return line;
+}
 export function miningRequest(text: string) {
   if (text.length > 80 || /[\p{Cc}\u2028\u2029]/u.test(text)) return;
-  let line = text
-    .trim()
-    .replace(/ /gu, "")
-    .replace(/^(?:白百合|WhiteLily)[,，]?/iu, "")
+  let line = miningInvitation(
+    text
+      .trim()
+      .replace(/ /gu, "")
+      .replace(/^(?:白百合|WhiteLily)[,，]?/iu, "")
+      .replace(/[。!！]+$/u, ""),
+  )
     .replace(
       /^(?:我)?(?:给|递给|送给)你(?:一?[把个])?(?:(?:下界合金|钻石|铁|石|金|木)制?)?[稿镐]子?[,，。]/u,
       "",
@@ -328,6 +355,8 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
     if (!plan.ok) throw new Halt("矿石附近有人或目标不安全，我先不挖。");
     return safety;
   };
+  const approved = new Set<OreTarget>();
+  const mainHand = () => mc.currentMainHand?.()?.replace(/^minecraft:/u, "");
   async function act(
     world: WorldSnapshot,
     action: Extract<GameAction, { kind: Kind }>,
@@ -340,7 +369,9 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
         ? await safetyFor(world, target)
         : await ctx.safetyContextProvider();
     check();
-    if (action.kind === "dig_block" && !target) throw new Halt(changed);
+    if (action.kind === "dig_block" && (!target || !approved.has(target))) throw new Halt(changed);
+    if (target && mc.currentMainHand && mainHand() !== target.pickaxe)
+      throw new Halt(ORE_TOOL_REQUIRED);
     const travel = corridor ? pathCharge(corridor) : 0;
     if (
       corridor &&
@@ -360,9 +391,28 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
         estimatedTravelDistance,
         reservedHorizontalTravel: travel,
       },
-      { isLive: live, ...(corridor ? { corridor } : {}) },
+      {
+        isLive: live,
+        ...(corridor ? { corridor } : {}),
+        ...(target
+          ? {
+              takeOrePickaxe: (p: Vec3, name: string) => {
+                if (
+                  !live() ||
+                  target.blockName !== name ||
+                  !sameCell(target.position, p) ||
+                  !approved.delete(target)
+                )
+                  return;
+                return target.pickaxe;
+              },
+            }
+          : {}),
+      },
     );
     check();
+    if (result.status === "failed" && result.reason.includes(ORE_TOOL_REQUIRED))
+      throw new Halt(ORE_TOOL_REQUIRED);
     if (result.status !== "completed")
       throw new Halt(
         action.kind === "move_to"
@@ -428,20 +478,24 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
               ? "好，已取消，不挖这批矿了。"
               : "矿石或标记变了，我已取消这批采矿。",
         );
+      for (const target of targets) approved.add(target);
       const bag = new Map<string, number>();
       let equipped: string | undefined;
       let total = 0;
       const report = () => "这批挖了 " + total + " 块，背包新增 " + tally(bag) + "。";
       for (const target of targets) {
         check();
-        if (!enough(2 + (equipped === target.pickaxe ? 0 : 1), 1)) throw new Halt(limit);
+        if (
+          !enough(2 + ((mc.currentMainHand ? mainHand() : equipped) === target.pickaxe ? 0 : 1), 1)
+        )
+          throw new Halt(limit);
         charge("inspect_block");
         world = await observe();
         const next = await approachOreTarget(selection(world), target);
         check();
         if (next.status === "none") throw new Halt(next.reply);
         if (next.status === "approach") world = await walk(world, next.path);
-        if (equipped !== target.pickaxe) {
+        if ((mc.currentMainHand ? mainHand() : equipped) !== target.pickaxe) {
           await act(world, { kind: "equip_item", itemName: target.pickaxe, destination: "hand" });
           equipped = target.pickaxe;
         }
@@ -506,6 +560,7 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
             ? "好，已取消，我不会挖这块矿石。"
             : "矿石或预览状态变了，已取消。",
       );
+    approved.add(target);
     world = await snapshot();
     await validate(world, target);
     await act(world, { kind: "equip_item", itemName: target.pickaxe, destination: "hand" });

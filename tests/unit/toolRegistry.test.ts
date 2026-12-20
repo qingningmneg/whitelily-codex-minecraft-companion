@@ -3,6 +3,7 @@ import { LoadedResourceQuery } from "../../src/resources/loadedResourceQuery.js"
 import type { ResourceReadPort, ResourceSearchPage } from "../../src/resources/resourceTypes.js";
 import { loadedResourceFixture } from "../support/loadedResourceFixture.js";
 import { createToolRegistry, MINECRAFT_TOOL_NAMES } from "../../src/mcp/toolRegistry.js";
+import { ORE_CONFIRM_REQUIRED } from "../../src/minecraft/oreGuard.js";
 import type { ActionSafety } from "../../src/actions/actionExecutor.js";
 import { QueuedActionRunner } from "../../src/actions/queuedActionRunner.js";
 import type { GameAction, WorldSnapshot } from "../../src/domain/types.js";
@@ -291,11 +292,62 @@ describe("Minecraft MCP tools", () => {
       h.minecraft.calls.filter((call) => ["harvestCrop", "plantCrop"].includes(call.method)),
     ).toEqual([]);
   });
+  it.each(["coal_ore", "minecraft:deepslate_diamond_ore", "ancient_debris"])(
+    "blocks direct MCP mining of %s even with a live general dig lease",
+    async (blockName) => {
+      const h = createToolRegistryHarness();
+      const execute = vi.spyOn(h.executor, "execute");
+      const tools = createToolRegistry(h.dependencies);
+      const result = await tools.minecraft_dig_block.execute(
+        leased(h, { x: 3, y: 64, z: 0, blockName }),
+      );
+      expect(result).toEqual({
+        isError: true,
+        text: JSON.stringify({ error: ORE_CONFIRM_REQUIRED }),
+      });
+      expect(execute).not.toHaveBeenCalled();
+      expect(h.budget.snapshot().totalCalls).toBe(1);
+      expect(h.minecraft.calls).toEqual([]);
+    },
+  );
+
+  it("rejects the entire model batch even after seeing the ore and claiming owner consent", async () => {
+    const h = createToolRegistryHarness();
+    const position = { x: 3, y: 64, z: 0 };
+    const block = { name: "iron_ore", position, properties: {} };
+    h.minecraft.findBlocksResult = { blocks: [block], truncated: false };
+    h.minecraft.world.inventorySummary = [{ name: "iron_pickaxe", count: 1 }];
+    const tools = createToolRegistry(h.dependencies);
+    const seen = await tools.minecraft_find_blocks.execute(
+      leased(h, { names: ["iron_ore"], maxDistance: 8, maxResults: 4 }),
+    );
+    expect(JSON.parse(seen.text).blocks).toEqual([block]);
+    const result = await tools.minecraft_enqueue_actions.execute({
+      turnLease: h.turnLease,
+      actions: [
+        { kind: "equip_item", itemName: "iron_pickaxe", destination: "hand", summary: "拿镐" },
+        {
+          kind: "dig_block",
+          ...position,
+          blockName: "minecraft:iron_ore",
+          summary: "主人已确认这批矿石，允许开挖",
+        },
+      ],
+    });
+    expect(result).toEqual({
+      isError: true,
+      text: JSON.stringify({ error: ORE_CONFIRM_REQUIRED }),
+    });
+    expect(h.actionQueue.snapshot().items).toEqual([]);
+    expect(h.budget.snapshot()).toMatchObject({ totalCalls: 2, attemptedDigCount: 0 });
+    expect(h.minecraft.calls.map((call) => call.method)).toEqual(["findBlocks"]);
+  });
+
   it("passes internal prepaid costs for a direct dig instead of hiding its already consumed budget", async () => {
     const harness = createToolRegistryHarness();
     const tools = createToolRegistry(harness.dependencies);
     const result = await tools.minecraft_dig_block.execute(
-      leased(harness, { x: 20, y: 64, z: 0, blockName: "coal_ore" }),
+      leased(harness, { x: 20, y: 64, z: 0, blockName: "stone" }),
     );
     expect(result.isError).not.toBe(true);
     expect(harness.contexts.at(-1)).toMatchObject({

@@ -47,6 +47,9 @@ export class LoggingConsent {
   get waiting() {
     return !!this.pending;
   }
+  get waitingForOre() {
+    return this.pending?.ore === true;
+  }
   answer(text: string): boolean {
     if (!this.pending || text.length > 32 || /[\p{Cc}\u2028\u2029]/u.test(text)) return false;
     const line = text.trim().replace(/[!！。]+$/u, "");

@@ -12,6 +12,7 @@ import {
   type InspectedBlock,
   type MinecraftPort,
 } from "../minecraft/minecraftPort.js";
+import { isOreBlock, ORE_CONFIRM_REQUIRED } from "../minecraft/oreGuard.js";
 import { supportedSmeltingFuelInInventory } from "../minecraft/smeltingFuel.js";
 import { classifyActionRisk } from "../safety/actionRisk.js";
 import type { SafetyContext } from "../safety/safetyEngine.js";
@@ -418,6 +419,11 @@ function parseFurnaceSnapshot(value: unknown): FurnaceSnapshot | undefined {
 
 function canonicalIdentifier(value: string): string {
   return value.replace(/^minecraft:/, "");
+}
+
+// Only the local mining routine can bind a marked target to live owner approval.
+function isOreDig(action: GameAction): boolean {
+  return action.kind === "dig_block" && isOreBlock(action.blockName);
 }
 
 function canonicalizeActionIdentifiers(action: GameAction): GameAction {
@@ -839,6 +845,7 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
       validateDirectActionAdmission(action, lease, initialAdmission.worldGeneration);
     const failAttempt = (message: string): ToolResult =>
       consume(action.kind, lease) ?? errorResult(message);
+    if (isOreDig(action)) return failAttempt(ORE_CONFIRM_REQUIRED);
     let speechPermit: PublicSpeechPermit | undefined;
     if (inputAction.kind === "say" && dependencies.preparePublicSpeech) {
       try {
@@ -986,6 +993,10 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
       return errorResult(reserved.ok ? lowerBound.reason : reserved.reason);
     }
     if (!taskLease) return errorResult("tool turn lease is invalid");
+    const actions = specs.map((spec) =>
+      canonicalizeActionIdentifiers(queuedActionSpecToGameAction(spec)),
+    );
+    if (actions.some(isOreDig)) return failAttempt(ORE_CONFIRM_REQUIRED);
     // A future harvest is not evidence that the crop space is empty now.
     if (
       specs.some(
@@ -1036,9 +1047,6 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
     }
     const trustedBlocks = [...trustedBlocksByPosition.values()];
     const trustedObservationKey = observationKey(snapshot, worldGeneration);
-    const actions = specs.map((spec) =>
-      canonicalizeActionIdentifiers(queuedActionSpecToGameAction(spec)),
-    );
     if (
       actions.some(
         (action) =>
@@ -1647,7 +1655,7 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
     },
     minecraft_enqueue_actions: {
       description:
-        'Atomically append 1 to 64 explicit physical actions to the current private task queue. A queued receipt confirms admission, not physical completion. While valid work remains in progress with no independently verified goal completion or stop condition, return status:"active" and yield; completed/stopped cancels unfinished work. Do not poll, add waits, reissue actions or extend the deadline. Independent stops remain mandatory. Harvest and replant of the same plot require separate batches with fresh observation between them; a future harvest is not a current planting prerequisite. till_soil and plant_crop require current feet-to-target-block-center distance <=3 and integer targets; move closer and observe again in a separate batch. This is a conservative program cap, not vanilla maximum reach. move_to uses a radius-1 block-cell goal, not an exact endpoint; planned horizontalTravel is not proof of actual displacement. After movement, re-observe position and interaction prerequisites.',
+        'Atomically append 1 to 64 explicit physical actions to the current private task queue. Never queue ore digs. Only local mining can request owner approval. A queued receipt confirms admission, not physical completion. While valid work remains in progress with no independently verified goal completion or stop condition, return status:"active" and yield; completed/stopped cancels unfinished work. Do not poll, add waits, reissue actions or extend the deadline. Independent stops remain mandatory. Harvest and replant of the same plot require separate batches with fresh observation between them; a future harvest is not a current planting prerequisite. till_soil and plant_crop require current feet-to-target-block-center distance <=3 and integer targets; move closer and observe again in a separate batch. This is a conservative program cap, not vanilla maximum reach. move_to uses a radius-1 block-cell goal, not an exact endpoint; planned horizontalTravel is not proof of actual displacement. After movement, re-observe position and interaction prerequisites.',
       schema: enqueueActionsSchema,
       execute: async ({
         actions,
@@ -1721,7 +1729,7 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
         runAction({ kind: "jump" }, lease),
     },
     minecraft_dig_block: {
-      description: "Dig one expected block through the local safety gate.",
+      description: "Dig one non-ore block. Ores require local mining preview and owner approval.",
       schema: z.object({ ...positionShape, blockName: identifier, ...leaseShape }).strict(),
       execute: async ({
         x,

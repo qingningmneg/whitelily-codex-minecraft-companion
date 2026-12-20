@@ -1,4 +1,5 @@
 import type { GameAction, SafetyDecision, Vec3 } from "../domain/types.js";
+import { isOreBlock, ORE_CONFIRM_REQUIRED } from "../minecraft/oreGuard.js";
 import type { FoodDelta, MinecraftPort, SmeltingOperation } from "../minecraft/minecraftPort.js";
 import type { ConfirmationStore } from "../safety/confirmationStore.js";
 import type { SafetyContext } from "../safety/safetyEngine.js";
@@ -39,6 +40,8 @@ export interface ActionDispatchFence {
   readonly corridor?: readonly Vec3[];
   /** Never serialized. A queued, confirmed or model-supplied action alone cannot transfer items. */
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
+  /** Local, single-use capability bound to one target of the owner's approved preview. */
+  readonly takeOrePickaxe?: (position: Vec3, blockName: string) => string | undefined;
   readonly queueItemId?: string;
   isLive(): boolean;
 }
@@ -442,6 +445,14 @@ export class ActionExecutor {
         this.finishUser(job, { status: "cancelled" });
         return;
       }
+      if (
+        job.action.kind === "dig_block" &&
+        isOreBlock(job.action.blockName) &&
+        (!job.context.taskLease || !job.dispatchFence?.takeOrePickaxe || job.confirmed)
+      ) {
+        this.finishUser(job, { status: "denied", reason: ORE_CONFIRM_REQUIRED });
+        return;
+      }
       const restrictionAllows = () =>
         !job.observation.taskLease ||
         this.confirmedActionAuthority.allowsTaskAction?.(
@@ -617,6 +628,11 @@ export class ActionExecutor {
                 signal,
                 job.dispatchFence.ownerStep,
               );
+            } else if (job.action.kind === "dig_block" && isOreBlock(job.action.blockName)) {
+              const { position, blockName } = job.action;
+              const tool = job.dispatchFence?.takeOrePickaxe?.(position, blockName);
+              if (!tool || !isLive()) throw new Error(ORE_CONFIRM_REQUIRED);
+              await this.minecraft.digBlock(position, blockName, signal, tool);
             } else await this.dispatch(job.action, signal, job.corridor);
             if (job.action.kind === "say") {
               try {

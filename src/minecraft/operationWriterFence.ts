@@ -27,6 +27,7 @@ export interface WriterFenceOptions {
   onRejectedWrite(event: WriterRejection): void;
 }
 interface WriterState {
+  pendingDig?: { x: number; y: number; z: number; revision: bigint };
   operationId: string;
   allowPacket: ((name: string, packet: unknown) => boolean) | undefined;
   authority: EvidenceActionAuthority | null;
@@ -122,6 +123,15 @@ export class OperationWriterFence {
         return undefined;
       }
       const revision = ++fence.writeRevision;
+      if (name === "block_dig") {
+        const state = fence.states.get(cap)!;
+        const dig = packet as
+          { status?: number; location?: { x: number; y: number; z: number } } | undefined;
+        const p = dig?.location;
+        delete state.pendingDig;
+        if (dig?.status === 0 && p && [p.x, p.y, p.z].every(Number.isSafeInteger))
+          state.pendingDig = { x: p.x, y: p.y, z: p.z, revision };
+      }
       try {
         return fence.originalWrite.call(this, name, packet);
       } finally {
@@ -249,6 +259,74 @@ export class OperationWriterFence {
     } finally {
       this.revoke(cap);
     }
+  }
+  /** A normal owner stop revokes the operation before Mineflayer emits ABORT.
+   * Only the last START of this same operation can be cancelled, synchronously.
+   * Never revive the writer that was allowed to start or finish mining. */
+  captureDigCancellation(
+    current: () => boolean,
+    target: () => { x: number; y: number; z: number } | undefined,
+  ): (stop: () => unknown) => unknown {
+    const origin = writerContext.getStore();
+    const unowned = (stop: () => unknown) => writerContext.run(undefined, stop);
+    if (origin?.fence !== this || !this.isLive(origin.capability)) return unowned;
+    const dig = this.states.get(origin.capability)!;
+    let used = false;
+    return (stop) => {
+      const p = dig.pendingDig;
+      const matches = (v: { x: number; y: number; z: number } | undefined) =>
+        !!p && !!v && p.x === v.x && p.y === v.y && p.z === v.z;
+      if (
+        used ||
+        this.closed ||
+        this.active ||
+        !dig.revoked ||
+        dig.rejected ||
+        !p ||
+        this.writeRevision !== p.revision ||
+        dig.operationId !== String(this.lastOperation) ||
+        this.options.now() > dig.deadlineAt + 1000 ||
+        !current() ||
+        !matches(target())
+      ) {
+        // Still clear SDK timers. A rejected cancellation retains the existing
+        // disconnect fallback when a session, block or write cannot be verified.
+        return unowned(stop);
+      }
+      used = true;
+      delete dig.pendingDig;
+      let sent = false;
+      const cap = this.reserve(
+        {
+          taskLease: null,
+          worldGeneration: dig.worldGeneration,
+          actionDeadlineAt: this.options.now() + 250,
+          isLive: current,
+        },
+        "dig_abort",
+        (name, packet) => {
+          const request = packet as
+            { status?: number; location?: { x: number; y: number; z: number } } | undefined;
+          if (
+            sent ||
+            name !== "block_dig" ||
+            request?.status !== 1 ||
+            !matches(request.location) ||
+            !matches(target())
+          )
+            return false;
+          sent = true;
+          return true;
+        },
+      );
+      try {
+        const result = this.run(cap, stop);
+        if (!sent) throw rejectedWriter();
+        return result;
+      } finally {
+        this.revoke(cap);
+      }
+    };
   }
   /** Cancellation revokes the cast before abort listeners run. A single, synchronous
    * main-hand reel may clean up that cast without restoring its general authority. */

@@ -254,12 +254,12 @@ describe("crop stewardship actual local dispatch boundaries (automated)", () => 
   });
   it("does not invent prepaid credit from a fresh confirmation context when the stored ticket has none", async () => {
     const f = await fixture({ remainingBlockChanges: 0 });
-    f.put(crop, "coal_ore");
+    f.put(crop, "stone");
     const confirmations = new ConfirmationStore();
     const lease = { id: "goal-1", startedAt: 0 };
     const ticket = confirmations.createGameAction(
       "fixture confirmation",
-      { kind: "dig_block", position: crop, blockName: "coal_ore" },
+      { kind: "dig_block", position: crop, blockName: "stone" },
       lease,
     );
     const executor = new ActionExecutor(
@@ -287,7 +287,7 @@ describe("crop stewardship actual local dispatch boundaries (automated)", () => 
   });
   it("preserves exact already paid costs across a real one-shot safety confirmation at the final block budget", async () => {
     const f = await fixture({ remainingBlockChanges: 0 });
-    f.put(crop, "coal_ore");
+    f.put(crop, "stone");
     f.planting(false);
     const budget = new TaskControllerBudget({ now: () => 0, randomId: () => "goal-1" });
     const lease = budget.begin({ maxBlockChanges: 1 });
@@ -315,7 +315,7 @@ describe("crop stewardship actual local dispatch boundaries (automated)", () => 
       },
       f.guard,
     );
-    const action = { kind: "dig_block" as const, position: crop, blockName: "coal_ore" };
+    const action = { kind: "dig_block" as const, position: crop, blockName: "stone" };
     const freshContext = {
       ...f.safetyContext,
       spawn: { x: -100, y: 64, z: -100 },
@@ -416,9 +416,11 @@ describe("crop stewardship actual local dispatch boundaries (automated)", () => 
     const f = await fixture();
     f.put(crop, "coal_ore");
     f.planting(false);
+    let prepared = false;
     const prepare = f.guard.prepare.bind(f.guard);
     f.guard.prepare = async (...args) => {
       const result = await prepare(...args);
+      prepared = result.allowed;
       f.live(false);
       return result;
     };
@@ -427,9 +429,11 @@ describe("crop stewardship actual local dispatch boundaries (automated)", () => 
         await f.executor.execute(
           { kind: "dig_block", position: crop, blockName: "coal_ore" },
           f.safetyContext,
+          { isLive: () => true, takeOrePickaxe: () => "iron_pickaxe" },
         )
       ).status,
     ).toBe("denied");
+    expect(prepared).toBe(true);
     expect(f.minecraft.calls.filter((call) => call.method === "digBlock")).toEqual([]);
     expect(await f.store.load()).toEqual([]);
   });

@@ -213,6 +213,66 @@ function wall(f: Awaited<ReturnType<typeof setup>>, n = 30) {
   f.dig.mockImplementation(dig);
   return { cells, blocks, dig, stack };
 }
+it.each([
+  ["我们去挖矿吧,现在有点缺铁矿石", "iron"],
+  ["我们一起去挖矿吧，现在缺点铜矿。", "copper"],
+  ["咱们去挖矿吧", "any"],
+  ["我有点缺铁，帮我挖矿吧", "iron"],
+  ["帮我去挖点矿，我们需要一些钻石", "diamond"],
+] as const)("keeps the requested material in a conversational request: %s", (text, kind) => {
+  expect(miningRequest(text)).toMatchObject({ kind, continuous: true, dig: true });
+});
+it.each([
+  "我有点缺铁",
+  "我缺铁，别去挖矿",
+  "去挖矿吧，现在不缺铁",
+  "去挖矿吧，缺铁和铜",
+  "去挖矿吧，先别挖",
+  "去挖铁矿吧，现在缺铜",
+  "去挖矿吧，缺铁吗？",
+])("does not infer mining permission from %s", (text) => {
+  expect(miningRequest(text)).toBeUndefined();
+});
+it("keeps a mine invitation local, waits through travel talk, and re-equips if the hand changed", async () => {
+  const f = await setup(),
+    w = wall(f, 3);
+  let held = "cooked_mutton";
+  Object.assign(f.mc, { currentMainHand: () => held });
+  f.equip.mockImplementation(async (item) => {
+    held = item;
+  });
+  f.dig.mockImplementation(async (p) => {
+    expect(held).toBe("iron_pickaxe");
+    await w.dig(p);
+    if (w.stack.count === 1) held = "cooked_mutton";
+  });
+  f.tell("我们去挖矿吧,现在有点缺铁矿石");
+  await f.wait(/3 块.*铁.*挖吧/);
+  f.tell("那走吧");
+  await f.wait(/还没.*确认|等.*确认|先.*确认/);
+  expect(f.preview.mock.results[0]!.value.clear).not.toHaveBeenCalled();
+  expect(f.dig).not.toHaveBeenCalled();
+  expect(f.equip).not.toHaveBeenCalled();
+  f.tell("挖吧");
+  await vi.waitFor(() => expect(f.dig).toHaveBeenCalledTimes(3));
+  expect(f.equip).toHaveBeenCalledTimes(2);
+  expect(f.dig.mock.calls.every((call: readonly unknown[]) => call[3] === "iron_pickaxe")).toBe(
+    true,
+  );
+  expect(f.h.codex.turnsFor("intent")).toHaveLength(0);
+  expect(f.h.codex.turnsFor("execution")).toHaveLength(0);
+  f.tell("停止挖矿");
+});
+it("never uses a food stack when the SDK reports an unsuccessful equipment change", async () => {
+  const f = await setup();
+  wall(f, 2);
+  Object.assign(f.mc, { currentMainHand: () => "cooked_mutton" });
+  f.tell("只挖铁矿");
+  await f.wait(/挖吧/);
+  f.tell("挖吧");
+  await f.wait(/主手|拿稳|拿起合适/);
+  expect(f.dig).not.toHaveBeenCalled();
+});
 it("mines one approved 30-block wall, locks new ore and waits for another owner answer", async () => {
   const f = await setup(),
     w = wall(f);

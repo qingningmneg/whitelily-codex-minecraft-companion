@@ -25,6 +25,28 @@ const context: SafetyContext = {
 const taskLease: TaskLease = { id: "task-lease-a", startedAt: 1_000 };
 
 describe("task-attributed action results", () => {
+  it.each(["iron_ore", "deepslate_copper_ore", "minecraft:nether_gold_ore", "ancient_debris"])(
+    "denies generic %s digging despite a permissive plan and a live task",
+    async (blockName) => {
+      const mc = new FakeMinecraftPort();
+      const executor = new ActionExecutor(
+        mc,
+        { evaluate: () => ({ kind: "allow" }), evaluatePermanent: () => ({ kind: "allow" }) },
+        new ConfirmationStore(),
+        () => "TestOwner",
+      );
+      const result = await executor.execute(
+        { kind: "dig_block", position: { x: 34, y: 64, z: 1 }, blockName },
+        { ...context, taskLease },
+        { isLive: () => true },
+      );
+      expect(result).toMatchObject({
+        status: "denied",
+        reason: expect.stringContaining("逐批确认"),
+      });
+      expect(mc.calls.some((c) => c.method === "digBlock")).toBe(false);
+    },
+  );
   it("checks a tightened action restriction after preparation, even without a queued ticket", async () => {
     const minecraft = new FakeMinecraftPort();
     const confirmations = new ConfirmationStore();
@@ -1313,6 +1335,34 @@ describe("ActionExecutor", () => {
       status: "confirmation_invalid",
       reason: "missing",
     });
+  });
+
+  it("never treats a prepaid generic safety confirmation as approval for ore mining", async () => {
+    const minecraft = new FakeMinecraftPort();
+    const confirmations = new ConfirmationStore();
+    const executor = confirmedExecutor(
+      minecraft,
+      new SafetyEngine(confirmations, undefined, () => true),
+      confirmations,
+    );
+    const ticket = confirmations.createGameAction(
+      "generic dig",
+      { kind: "dig_block", blockName: "coal_ore", position: { x: 34, y: 64, z: 1 } },
+      taskLease,
+      0,
+      { toolCalls: 1, blockChanges: 1 },
+    );
+    await expect(
+      executor.executeConfirmed(ticket.id, { ...context, taskLease }, taskLease),
+    ).resolves.toMatchObject({
+      status: "denied",
+      reason: expect.stringContaining("逐批确认"),
+    });
+    await expect(executor.executeConfirmed(ticket.id, context, taskLease)).resolves.toEqual({
+      status: "confirmation_invalid",
+      reason: "missing",
+    });
+    expect(minecraft.calls.some((c) => c.method === "digBlock")).toBe(false);
   });
 
   it("does not consume another task's confirmation and executes it once for the live owner task", async () => {

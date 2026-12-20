@@ -5,6 +5,7 @@ import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
 import { isReplaceableTarget } from "../actions/blockPlanValidator.js";
 import { OwnerSighting } from "./ownerSighting.js";
 import { BreakPreviewChannel } from "./breakPreview.js";
+import { isOreBlock, ORE_CONFIRM_REQUIRED, ORE_TOOL_REQUIRED } from "./oreGuard.js";
 import { corridorGoal, dryFeetCell, probePath, visibleTarget } from "./explorationNavigation.js";
 import { floorCell, sameCell } from "../resources/explorationRoute.js";
 import {
@@ -820,6 +821,7 @@ export class MineflayerAdapter implements MinecraftPort {
   private readonly ownerSighting: OwnerSighting;
   private readonly inventoryMirrors = new WeakMap<Bot, ServerInventoryMirror>();
   private readonly operationWriters = new WeakMap<Bot, OperationWriterFence>();
+  private readonly startingOreDig = new WeakSet<Bot>();
   private readonly evidenceClients = new WeakMap<Bot, ResourceEvidenceClient>();
   private readonly evidenceCoordinators = new WeakMap<Bot, ResourceEvidenceCoordinator>();
   private inventoryMirror: ServerInventoryMirror | undefined;
@@ -1939,7 +1941,7 @@ export class MineflayerAdapter implements MinecraftPort {
   async lookAt(position: Vec3, signal: AbortSignal): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
-    await this.abortable(signal, session, "fence", () =>
+    await this.abortable(signal, session, "motion", () =>
       session.bot.lookAt(minecraftVec3(position)),
     );
   }
@@ -1959,16 +1961,129 @@ export class MineflayerAdapter implements MinecraftPort {
     });
   }
 
-  async digBlock(position: Vec3, expectedBlockName: string, signal: AbortSignal): Promise<void> {
+  currentMainHand(): string | undefined {
+    return this.requireBot().heldItem?.name;
+  }
+
+  async digBlock(
+    position: Vec3,
+    expectedBlockName: string,
+    signal: AbortSignal,
+    approvedPickaxe?: string,
+  ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
     const bot = session.bot;
-    this.requireBlock(bot, expectedBlockName);
-    const block = bot.blockAt(minecraftVec3(position));
-    if (!block || block.name !== expectedBlockName) {
+    const ore = isOreBlock(expectedBlockName);
+    if (ore && !approvedPickaxe) throw new Error(ORE_CONFIRM_REQUIRED);
+    const name = ore ? expectedBlockName.replace(/^minecraft:/u, "") : expectedBlockName;
+    const expected = this.requireBlock(bot, name);
+    const pos = minecraftVec3(position);
+    const block = bot.blockAt(pos);
+    if (!block || block.name !== name) {
       throw new Error("block at position does not match expected block name");
     }
-    await this.abortable(signal, session, "dig", () => bot.dig(block));
+    if (!ore) return this.abortable(signal, session, "dig", () => bot.dig(block));
+
+    const { world, _client: client } = bot;
+    const dimension = bot.game.dimension;
+    const stateId = block.stateId;
+    const slot = bot.quickBarSlot;
+    const toolReady = () => {
+      const held = bot.heldItem;
+      return (
+        Number.isInteger(slot) &&
+        slot >= 0 &&
+        slot < 9 &&
+        bot.quickBarSlot === slot &&
+        !bot.currentWindow &&
+        !bot.inventory.selectedItem &&
+        !bot.usingHeldItem &&
+        !!held &&
+        held === bot.inventory.slots[bot.inventory.hotbarStart + slot] &&
+        held.count === 1 &&
+        held.name === approvedPickaxe &&
+        /^(?:wooden|golden|stone|iron|diamond|netherite)_pickaxe$/u.test(held.name) &&
+        bot.registry.itemsByName[held.name]?.id === held.type &&
+        block.harvestTools?.[held.type] === true &&
+        block.canHarvest(held.type)
+      );
+    };
+    const verify = () => {
+      this.assertActive(session, signal);
+      if (bot._client !== client || bot.world !== world || bot.game.dimension !== dimension)
+        throw abortError();
+      const current = bot.blockAt(pos, false);
+      if (
+        !current ||
+        current.type !== expected.id ||
+        current.name !== name ||
+        current.stateId !== stateId ||
+        !sameCell(current.position, pos) ||
+        !bot.canDigBlock(current) ||
+        !visibleTarget(bot, pos)
+      )
+        throw new Error("ore target changed or is out of reach");
+      if (!toolReady()) throw new Error(ORE_TOOL_REQUIRED);
+      return current;
+    };
+    await this.abortable(signal, session, "dig", async () => {
+      verify();
+      await bot.lookAt(pos.offset(0.5, 0.5, 0.5));
+      verify();
+      // Mineflayer's equip skips same-slot selections. Reassert the validated slot
+      // on the same ordered connection before START_DESTROY_BLOCK.
+      const writers = this.operationWriters.get(bot);
+      if (!writers) throw new Error(ORE_TOOL_REQUIRED);
+      const rejected = writers.rejectionRevision();
+      client.write("held_item_slot", { slotId: slot });
+      if (writers.rejectionRevision() !== rejected) throw new Error(ORE_TOOL_REQUIRED);
+      const changed = Promise.withResolvers<boolean>();
+      let target: ReturnType<typeof verify> | undefined;
+      const onHand = () => {
+        if (target && bot.targetDigBlock === target && !toolReady()) changed.resolve(true);
+      };
+      bot.on("heldItemChanged", onHand);
+      try {
+        // "ignore" suppresses the SDK's second asynchronous look. The final
+        // validation and the SDK start packet now run on one synchronous turn.
+        target = verify();
+        // Some 1.21.5 registry entries expose a tool exclusion tag as the
+        // material. Restore pickaxe speed only for this verified harvest. The
+        // SDK still calculates hardness, enchantments, effects and penalties.
+        const toolId = bot.heldItem!.type;
+        const materials = bot.registry.materials;
+        if (
+          target.material === "incorrect_for_wooden_tool" &&
+          !materials[target.material]?.[toolId] &&
+          materials["mineable/pickaxe"]?.[toolId]
+        ) {
+          target = Object.assign(
+            Object.create(Object.getPrototypeOf(target)) as MinecraftBlock,
+            target,
+            {
+              material: "mineable/pickaxe",
+            },
+          );
+        }
+        let digging: Promise<void>;
+        this.startingOreDig.add(bot);
+        try {
+          digging = bot.dig(target, "ignore");
+        } finally {
+          this.startingOreDig.delete(bot);
+        }
+        // A hand change can fire during the first swing, just before the SDK
+        // installs stopDigging. Cancel from this operation, never its emitter.
+        if (await Promise.race([changed.promise, digging.then(() => false)])) {
+          this.assertActive(session, signal);
+          if (bot.targetDigBlock === target) await bot.stopDigging();
+          throw new Error(ORE_TOOL_REQUIRED);
+        }
+      } finally {
+        bot.removeListener("heldItemChanged", onHand);
+      }
+    });
   }
 
   async placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void> {
@@ -4011,6 +4126,16 @@ export class MineflayerAdapter implements MinecraftPort {
     getMotionFailure?: () => Error | undefined,
   ): Promise<void> {
     if (signal.aborted) throw abortError();
+    const evidence = this.evidenceClients.get(session.bot);
+    const cancelDig =
+      cancellation === "dig"
+        ? this.operationWriters.get(session.bot)?.captureDigCancellation(
+            () =>
+              evidence?.isCurrentSession() === true &&
+              this.evidenceClients.get(session.bot) === evidence,
+            () => session.bot.targetDigBlock?.position,
+          )
+        : undefined;
     await new Promise<void>((resolve, reject) => {
       let settled = false;
       let started = false;
@@ -4066,7 +4191,13 @@ export class MineflayerAdapter implements MinecraftPort {
           };
           let cancellationResult: unknown;
           try {
-            cancellationResult = session.bot.stopDigging();
+            const stop = () =>
+              cancelDig ? cancelDig(() => session.bot.stopDigging()) : session.bot.stopDigging();
+            // SDK installs stopDigging after sending START and swinging. A stop
+            // re-entering either callback must wait for that same stack to finish.
+            cancellationResult = this.startingOreDig.has(session.bot)
+              ? Promise.resolve().then(stop)
+              : stop();
           } catch {
             finishAfterFence("dig cancellation failed");
             return;

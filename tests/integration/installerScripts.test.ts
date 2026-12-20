@@ -1588,6 +1588,7 @@ describe("WhiteLily installer packaging scripts", () => {
     }
   });
 
+  // The first run also unpacks NSIS and compiles the fixture before the intentional delay.
   it("allows a cold component preference authority to take longer than five seconds", async () => {
     const fixture = await createNsisComponentPreferenceFixture();
 
@@ -1597,7 +1598,7 @@ describe("WhiteLily installer packaging scripts", () => {
     await expect(readFile(fixture.preferences, "utf8")).resolves.toBe(
       '{"schemaVersion":1,"bridgeEnabled":true,"avatarEnabled":true}',
     );
-  }, 30_000);
+  }, 120_000);
 
   it("executes no-clobber component preference publication across collision and cleanup boundaries", async () => {
     const fixture = await createNsisComponentPreferenceFixture();

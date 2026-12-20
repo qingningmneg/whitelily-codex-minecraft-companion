@@ -41,6 +41,80 @@ function harness() {
 }
 
 describe("operation writer fence", () => {
+  it.each(["unowned", "retired", "replay"])(
+    "isolates %s dig cleanup from a new live writer",
+    (scenario) => {
+      const h = harness();
+      const p = { x: 1, y: 63, z: 2 };
+      const capture = () =>
+        h.fence.captureDigCancellation(
+          () => true,
+          () => p,
+        );
+      const send = (status: number) => h.client.write("block_dig", { status, location: p });
+      const first = h.fence.open(h.authority(), "1");
+      const cancel = scenario === "unowned" ? capture() : h.fence.run(first, capture);
+      h.fence.run(first, () => send(0));
+      h.fence.revoke(first);
+      if (scenario === "replay") cancel(() => send(1));
+      const before = h.writes.length;
+      const next = h.fence.open(h.authority(), "2");
+      h.fence.run(next, () => {
+        cancel(() => {
+          send(0);
+          send(2);
+          send(1);
+        });
+        expect(h.writes).toHaveLength(before);
+        expect(h.rejected.map((r) => r.operationId)).toEqual([null, null, null]);
+        send(0);
+      });
+      expect(h.writes).toHaveLength(before + 1);
+    },
+  );
+  it.each([
+    "abort",
+    "finish",
+    "start",
+    "mismatch",
+    "other write",
+    "wrong world",
+    "retired",
+    "replay",
+    "timeout",
+  ] as const)("grants a revoked dig only one matching cancellation: %s", (scenario) => {
+    const h = harness();
+    const cap = h.fence.open(h.authority(), "1");
+    const position = { x: 1, y: 63, z: 2 };
+    const run = h.fence.run(cap, () => {
+      const cancel = h.fence.captureDigCancellation(
+        () => scenario !== "wrong world",
+        () => position,
+      );
+      h.client.write("block_dig", { status: 0, location: { ...position } });
+      return cancel;
+    });
+    h.fence.revoke(cap);
+    if (scenario === "retired") h.fence.revoke(h.fence.open(h.authority(), "2"));
+    if (scenario === "timeout") h.advance(1101);
+    const command = () =>
+      h.client.write(scenario === "other write" ? "held_item_slot" : "block_dig", {
+        status: scenario === "finish" ? 2 : scenario === "start" ? 0 : 1,
+        location: scenario === "mismatch" ? { ...position, x: 99 } : position,
+      });
+    try {
+      run(command);
+      if (scenario === "replay") run(command);
+    } catch {
+      /* fail closed */
+    }
+    expect(h.writes).toHaveLength(["abort", "replay"].includes(scenario) ? 2 : 1);
+    expect(
+      h.writes
+        .slice(1)
+        .every((w) => w.name === "block_dig" && (w.packet as { status: number }).status === 1),
+    ).toBe(true);
+  });
   it.each(["chat_command", "chat_command_signed"])(
     "consumes only a dedicated live owner teleport permit for %s",
     (packetName) => {

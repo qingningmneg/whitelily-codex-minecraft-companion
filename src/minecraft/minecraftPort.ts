@@ -125,7 +125,13 @@ export interface MinecraftPort {
   ): Promise<"aligned" | "missing" | "overlap" | "unconfirmed">;
   lookAt(position: Vec3, signal: AbortSignal): Promise<void>;
   jump(signal: AbortSignal): Promise<void>;
-  digBlock(position: Vec3, expectedBlockName: string, signal: AbortSignal): Promise<void>;
+  currentMainHand?(): string | undefined;
+  digBlock(
+    position: Vec3,
+    expectedBlockName: string,
+    signal: AbortSignal,
+    approvedPickaxe?: string,
+  ): Promise<void>;
   placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void>;
   craftItem(itemName: string, count: number, signal: AbortSignal): Promise<void>;
   smeltItem(itemName: string, count: number, signal: AbortSignal): Promise<void>;

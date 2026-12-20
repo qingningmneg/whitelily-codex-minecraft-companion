@@ -2891,6 +2891,19 @@ export class CompanionService {
         this.transcript.append("owner", message);
         return;
       }
+      if (
+        this.loggingConsent.waitingForOre &&
+        this.canAdmitOwnerMessage() &&
+        /^(?:那|那就|好[啊呀的]?[，, ]?)?(?:走吧|出发吧?|跟我走吧?|去吧|跟上)[！!。]?$/u.test(
+          message.trim(),
+        )
+      ) {
+        this.transcript.append("owner", message);
+        const reply = "我还没收到这批矿石的开采确认。要挖标记的矿请说“挖吧”，不挖就说“取消”。";
+        if (source === "desktop") this.transcript.append("companion", reply);
+        else void this.say(reply).catch(() => undefined);
+        return;
+      }
       this.loggingConsent.cancel();
     }
     if (
@@ -2934,7 +2947,7 @@ export class CompanionService {
       localTask?.routine &&
       !localTask.controller.signal.aborted &&
       this.dependencies.taskController.isLeaseLive(localTask.lease) &&
-      (/^(?:停下|停下来|停止|停|算了|取消|停一下|别动|原地待命)(?:吧|呀)?[。!！]?$/u.test(
+      (/^(?:停下|停下来|停止|停(?:[，, ]?停)*|算了|取消|停一下|别动|原地待命)(?:吧|呀)?[。!！]*$/u.test(
         message.trim(),
       ) ||
         ((localTask.routine === "follow" || localTask.routine === "mining") && follow === "stop") ||
@@ -2973,7 +2986,9 @@ export class CompanionService {
       this.dependencies.taskController.isLeaseLive(localTask.lease) &&
       this.canAdmitOwnerMessage() &&
       ((localTask.routine === "follow" && follow === "start") ||
-        (localTask.routine === "mining" && mineAssent.test(message.trim())) ||
+        (localTask.routine === "mining" &&
+          (mineAssent.test(message.trim()) ||
+            /^(?:那|那就)?(?:走吧|出发吧?)[！!。]?$/u.test(message.trim()))) ||
         (localTask.routine === "logging" &&
           /^(?:砍完了吗|砍好了吗|砍到了吗|还在砍吗|继续|继续砍|继续砍树|可以呀?|好的?|好呀|行)[?？!！。]?$/u.test(
             message.trim(),

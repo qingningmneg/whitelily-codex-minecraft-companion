@@ -51,6 +51,7 @@ import {
 } from "../../src/minecraft/mineflayerAdapter.js";
 import { ActionExecutor } from "../../src/actions/actionExecutor.js";
 import { captureWriterCallback } from "../../src/minecraft/operationWriterFence.js";
+import { ORE_CONFIRM_REQUIRED, ORE_TOOL_REQUIRED } from "../../src/minecraft/oreGuard.js";
 import {
   createWorldSnapshot,
   type EntityTracking,
@@ -7190,6 +7191,218 @@ describe("MineflayerAdapter", () => {
     vi.useRealTimers();
   });
 
+  describe("approved ore digging", () => {
+    async function fixture(held = "iron_pickaxe", name = "iron_ore") {
+      const require = createRequire(import.meta.url);
+      const registry = require("prismarine-registry")("1.21.5");
+      const Item = require("prismarine-item")(registry);
+      const Block = require("prismarine-block")(registry);
+      const position = new Vec3(1, 65, 1);
+      const ore = Block.fromStateId(registry.blocksByName[name].defaultState, 0);
+      ore.position = position;
+      const bot = new FakeBot();
+      bot.entity.position = new Vec3(0, 64, 0);
+      // Keep the real 1.21.5 selected-slot, heldItemChanged and dig packet behavior.
+      const sdk: any = Object.assign(bot, {
+        registry,
+        version: "1.21.5",
+        supportFeature: registry.supportFeature,
+        swingArm: vi.fn(),
+        _updateBlockState: () => bot.emit("blockUpdate:" + position, ore, { type: 0 }),
+      });
+      require("mineflayer/lib/plugins/inventory.js")(sdk, { hideErrors: true });
+      require("mineflayer/lib/plugins/simple_inventory.js")(sdk);
+      require("mineflayer/lib/plugins/digging.js")(sdk);
+      sdk.digTime = () => 25;
+      sdk.quickBarSlot = 0;
+      sdk.inventory.updateSlot(36, new Item(registry.itemsByName[held].id, 1));
+      sdk.inventory.updateSlot(37, new Item(registry.itemsByName.cooked_beef.id, 3));
+      bot.blockAt.mockReturnValue(ore);
+      bot.world.raycast.mockReturnValue(ore);
+      inventoryEvidenceResponder(bot);
+      const transport = bot._client.write;
+      createBot.mockReturnValue(bot);
+      const adapter = createOwnedAdapter(config());
+      const connecting = adapter.connect();
+      await flush();
+      bot.emit("spawn");
+      await connecting;
+      const packets = () =>
+        transport.mock.calls.flatMap(([packet, body]) =>
+          packet === "held_item_slot"
+            ? ["hand:" + body.slotId]
+            : packet === "block_dig"
+              ? ["dig:" + body.status]
+              : [],
+        );
+      const owner = new AbortController();
+      const run = (approved?: string) =>
+        adapter.getResourceEvidence().runAction(
+          { kind: "dig_block", blockName: name, position },
+          {
+            taskLease: null,
+            worldGeneration: 0,
+            actionDeadlineAt: Date.now() + 5_000,
+            isLive: () => true,
+          },
+          owner.signal,
+          (signal) => adapter.digBlock(position, name, signal, approved),
+        );
+      return { bot, sdk, adapter, ore, run, packets, transport, owner };
+    }
+
+    it.each(["start", "swing"])(
+      "handles a synchronous owner stop during the first %s callback",
+      async (stage) => {
+        const f = await fixture();
+        if (stage === "swing") f.sdk.swingArm.mockImplementationOnce(() => f.owner.abort());
+        else {
+          const send = f.transport.getMockImplementation()!;
+          f.transport.mockImplementation((name, body) => {
+            if (name === "block_dig" && body.status === 0) f.owner.abort();
+            return send(name, body);
+          });
+        }
+        await expect(f.run("iron_pickaxe")).rejects.toThrow();
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:1"]);
+        expect(f.bot.end).not.toHaveBeenCalled();
+        expect(f.sdk.targetDigBlock).toBeNull();
+      },
+    );
+
+    it.each([
+      ["iron_pickaxe", "iron_ore", 750],
+      ["iron_pickaxe", "deepslate_iron_ore", 1150],
+      ["stone_pickaxe", "iron_ore", 1150],
+      ["iron_pickaxe", "coal_ore", 750],
+    ] as const)(
+      "uses SDK mining speed for %s on %s without changing the world block",
+      async (held, name, expected) => {
+        const f = await fixture(held, name);
+        const original = f.ore.material;
+        const times: number[] = [];
+        f.sdk.digTime = (block: typeof f.ore) => {
+          const tool = f.sdk.heldItem.type;
+          times.push(
+            block.digTime(tool, false, false, false),
+            block.digTime(tool, false, true, false),
+          );
+          return 25;
+        };
+        await f.run(held);
+        expect(f.ore.material).toBe(original);
+        expect(f.sdk.registry.blocksByName[name].material).toBe(original);
+        expect(times[0]).toBe(expected);
+        expect(times[1]).toBeGreaterThan(expected);
+      },
+    );
+
+    it("stops a pending preview look without dropping the session or digging", async () => {
+      const f = await fixture();
+      const turn = deferred<void>();
+      f.bot.lookAt.mockImplementationOnce(async () => {
+        await turn.promise;
+        return undefined;
+      });
+      const owner = new AbortController();
+      const pending = f.adapter.lookAt(f.ore.position, owner.signal);
+      await vi.waitFor(() => expect(f.bot.lookAt).toHaveBeenCalledOnce());
+      owner.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      turn.resolve();
+      await flush();
+      expect(f.bot.end).not.toHaveBeenCalled();
+      expect(f.packets()).toEqual([]);
+      expect(f.adapter.currentMainHand()).toBe("iron_pickaxe");
+    });
+
+    it("refuses ore without an approval even when the right pickaxe is already selected", async () => {
+      const f = await fixture();
+      await expect(f.run()).rejects.toThrow(ORE_CONFIRM_REQUIRED);
+      expect(f.packets()).toEqual([]);
+    });
+
+    it.each([
+      ["cooked_beef", "iron_ore", "iron_pickaxe"],
+      ["cooked_beef", "coal_ore", "cooked_beef"],
+      ["golden_pickaxe", "iron_ore", "golden_pickaxe"],
+      ["stone_pickaxe", "deepslate_diamond_ore", "stone_pickaxe"],
+      ["iron_pickaxe", "ancient_debris", "iron_pickaxe"],
+      ["diamond_pickaxe", "iron_ore", "iron_pickaxe"],
+    ])("rejects %s for %s when approved for %s", async (held, ore, approved) => {
+      const f = await fixture(held, ore);
+      await expect(f.run(approved)).rejects.toThrow(ORE_TOOL_REQUIRED);
+      expect(f.packets()).toEqual([]);
+    });
+
+    it.each(["hand", "block", "visibility", "world"] as const)(
+      "rechecks %s after the final look before sending any dig packet",
+      async (change) => {
+        const f = await fixture();
+        f.bot.lookAt.mockImplementationOnce(async () => {
+          if (change === "hand") f.bot._client.emit("held_item_slot", { slot: 1 });
+          if (change === "block") f.bot.blockAt.mockReturnValue({ ...f.ore, name: "stone" });
+          if (change === "visibility") f.bot.world.raycast.mockReturnValue(null);
+          if (change === "world") f.bot.game.dimension = "the_nether";
+        });
+        await expect(f.run("iron_pickaxe")).rejects.toThrow();
+        expect(f.bot.lookAt).toHaveBeenCalledOnce();
+        expect(f.packets()).toEqual([]);
+      },
+    );
+
+    it("reasserts the selected hotbar slot immediately before starting and only looks once", async () => {
+      const f = await fixture("diamond_pickaxe", "ancient_debris");
+      const listeners = f.bot.listenerCount("heldItemChanged");
+      await f.run("diamond_pickaxe");
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:2"]);
+      expect(f.bot.lookAt).toHaveBeenCalledOnce();
+      expect(f.bot.listenerCount("heldItemChanged")).toBe(listeners);
+    });
+
+    it("fails closed when the slot is corrected during the final selection write", async () => {
+      const f = await fixture();
+      const send = f.transport.getMockImplementation()!;
+      f.transport.mockImplementation((name, body) => {
+        if (name === "held_item_slot") f.bot._client.emit("held_item_slot", { slot: 1 });
+        return send(name, body);
+      });
+      await expect(f.run("iron_pickaxe")).rejects.toThrow(ORE_TOOL_REQUIRED);
+      expect(f.packets()).toEqual(["hand:0"]);
+    });
+
+    it("stops when the pickaxe disappears during the SDK's first synchronous swing", async () => {
+      const f = await fixture();
+      f.sdk.swingArm.mockImplementationOnce(() => f.sdk.inventory.updateSlot(36, null));
+      await expect(f.run("iron_pickaxe")).rejects.toThrow(ORE_TOOL_REQUIRED);
+      expect(f.adapter.currentMainHand()).toBeUndefined();
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:1"]);
+      expect(f.bot.end).not.toHaveBeenCalled();
+    });
+
+    it("does not interrupt a dig for an unrelated inventory update", async () => {
+      const f = await fixture();
+      f.sdk.swingArm.mockImplementationOnce(() => f.sdk._setSlot(37, null));
+      await f.run("iron_pickaxe");
+      expect(f.adapter.currentMainHand()).toBe("iron_pickaxe");
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:2"]);
+    });
+
+    it("cancels instead of finishing after the server switches back to food mid-dig", async () => {
+      const f = await fixture();
+      const listeners = f.bot.listenerCount("heldItemChanged");
+      f.sdk.swingArm.mockImplementationOnce(() =>
+        queueMicrotask(() => f.bot._client.emit("held_item_slot", { slot: 1 })),
+      );
+      await expect(f.run("iron_pickaxe")).rejects.toThrow(ORE_TOOL_REQUIRED);
+      expect(f.adapter.currentMainHand()).toBe("cooked_beef");
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:1"]);
+      expect(f.bot.listenerCount("heldItemChanged")).toBe(listeners);
+      expect(f.bot.end).not.toHaveBeenCalled();
+    });
+  });
+
   it("rechecks a block name before digging and stops a running path when aborted", async () => {
     const bot = new FakeBot();
     let finishPath: (() => void) | undefined;
@@ -8138,8 +8351,8 @@ describe("MineflayerAdapter", () => {
     },
   );
 
-  it.each(["stop", "respawn"] as const)(
-    "does not accept actual SDK stopDigging's local cancellation when its packet was rejected at %s",
+  it.each(["stop", "respawn", "known active target", "respawn with target"] as const)(
+    "only acknowledges the real SDK stopDigging packet for the same active dig and world at %s",
     async (boundary) => {
       const bot = new FakeBot();
       inventoryEvidenceResponder(bot);
@@ -8155,6 +8368,8 @@ describe("MineflayerAdapter", () => {
       require("mineflayer/lib/plugins/digging.js")(sdkBot);
       sdkBot.digTime = () => 60000; // external timing only; real stop clears both SDK timers.
       bot.stopDigging.mockImplementation(() => sdkBot.stopDigging());
+      if (boundary === "known active target" || boundary === "respawn with target")
+        Object.defineProperty(bot, "targetDigBlock", { get: () => sdkBot.targetDigBlock });
       createBot.mockReturnValue(bot);
       const adapter = createOwnedAdapter(config());
       const connecting = adapter.connect();
@@ -8185,9 +8400,28 @@ describe("MineflayerAdapter", () => {
             ),
           ).toHaveLength(1),
         );
-        if (boundary === "stop") stopInOwnedCallback();
+        if (boundary === "known active target") executor.stopAll();
+        else if (boundary === "stop") stopInOwnedCallback();
         else bot._client.emit("respawn", { worldName: "minecraft:overworld" });
         expect((await digging).status).toBe("cancelled");
+        if (boundary === "known active target") {
+          expect(
+            rawWrite.mock.calls.filter(
+              ([name, packet]) =>
+                name === "block_dig" &&
+                packet.status === 1 &&
+                packet.location.equals(block.position),
+            ),
+          ).toHaveLength(1);
+          expect(bot.end).not.toHaveBeenCalled();
+          expect(
+            await executor.execute(
+              { kind: "wait", milliseconds: 5 },
+              { owner: { x: 0, y: 64, z: 0 } },
+            ),
+          ).toEqual({ status: "completed" });
+          return;
+        }
         expect(
           rawWrite.mock.calls.filter(
             ([name, packet]) => name === "block_dig" && packet.status === 1,
