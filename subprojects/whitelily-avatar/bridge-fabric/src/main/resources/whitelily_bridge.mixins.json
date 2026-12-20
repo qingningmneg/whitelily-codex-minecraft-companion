@@ -15,6 +15,16 @@
     "ServerGamePacketListenerImplMixin",
     "ServerPlayerMixin",
     "MinecraftServerMixin",
+    "OreFreezeTickRateMixin",
+    "OreFreezeEntityMixin",
+    "OreFreezePlayerMixin",
+    "OreFreezeListenerMixin",
+    "OreFreezeGameModeMixin",
+    "OreFocusGuiMixin",
+    "OreFocusKeyboardMixin",
+    "OreFocusMouseMixin",
+    "OreFocusMinecraftMixin",
+    "OreFocusLocalPlayerMixin",
     "PlayerListMixin"
   ],
   "injectors": {

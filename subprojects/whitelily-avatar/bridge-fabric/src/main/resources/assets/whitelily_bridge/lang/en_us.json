@@ -1,0 +1,19 @@
+{
+  "key.whitelily.compare": "Ore review · Hold to compare",
+  "key.whitelily.previous": "Ore review · Previous block",
+  "key.whitelily.next": "Ore review · Next block",
+  "whitelily.review.checking": "Checking",
+  "whitelily.review.paused": "World paused",
+  "whitelily.review.running": "World running",
+  "whitelily.review.mixed": "Mixed ores",
+  "whitelily.review.title": "Review   %s × %s",
+  "whitelily.review.compare": "Hold %s for terrain",
+  "whitelily.review.focus": "Hold %s for ores",
+  "whitelily.review.releaseFocus": "Release %s for ores",
+  "whitelily.review.releaseTerrain": "Release %s for terrain",
+  "whitelily.review.turn": "Turn around to see the ore",
+  "whitelily.review.behind": "behind",
+  "whitelily.review.cycle": "%s / %s Cycle",
+  "whitelily.review.choice": "[%s] Type \"dig this batch\"    [Esc] Cancel",
+  "whitelily.review.cancel": "Esc Cancel"
+}

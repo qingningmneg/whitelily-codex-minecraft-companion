@@ -28,7 +28,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BridgeJarContractTest {
   private static final String EXPECTED_JAR =
-      "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
+      "whitelily-bridge-fabric-1.21.5-0.3.0.jar";
 
   @TempDir Path temporaryDirectory;
 
@@ -160,6 +160,12 @@ class BridgeJarContractTest {
     Path source = Path.of(System.getProperty("whitelily.bridge.jar"));
     Path license = Path.of(System.getProperty("whitelily.license"));
     String[][] hooks = {
+        {"OreFreezeTickRateMixin", "setFrozen(Z)V", "OreFreezeTickRateMixin refmap"},
+        {"OreFreezeEntityMixin", "isEntityFrozen(Lnet/minecraft/world/entity/Entity;)Z", "OreFreezeEntityMixin refmap"},
+        {"OreFreezeListenerMixin", "shouldHandleMessage(Lnet/minecraft/network/protocol/Packet;)Z", "OreFreezeListenerMixin refmap"},
+        {"OreFreezePlayerMixin", "doTick()V", "OreFreezePlayerMixin refmap"},
+        {"OreFocusLocalPlayerMixin", "tick", "OreFocusLocalPlayerMixin refmap"},
+        {"OreFocusMinecraftMixin", "handleKeybinds", "OreFocusMinecraftMixin refmap"},
         {"ServerGamePacketListenerImplMixin", "handleCustomPayload(Lnet/minecraft/network/protocol/common/ServerboundCustomPayloadPacket;)V", "resource evidence payload refmap"},
         {"ServerPlayerMixin", "setServerLevel(Lnet/minecraft/server/level/ServerLevel;)V", "server player dimension refmap"},
         {"PlayerListMixin", "respawn(Lnet/minecraft/server/level/ServerPlayer;ZLnet/minecraft/world/entity/Entity$RemovalReason;)Lnet/minecraft/server/level/ServerPlayer;", "respawn refmap"}

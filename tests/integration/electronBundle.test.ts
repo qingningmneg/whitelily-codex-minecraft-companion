@@ -227,8 +227,8 @@ const minecraftComponentFiles = [
   {
     source: "build/minecraft-components/minecraft-components-manifest.json",
     target: "minecraft-components/minecraft-components-manifest.json",
-    bytes: 2_830,
-    sha256: "03bbb277a0e0f049faee540f6aa8027087b7a8d50060421bf69c40ca56ff6ec3",
+    bytes: 3_031,
+    sha256: "131f99238643b3f60ca536bcade347dfabe5f6efd4a6f9c1f1885753615c740b",
   },
   {
     source: "build/minecraft-components/whitelily-avatar-fabric-1.21.5-0.1.1.jar",
@@ -237,10 +237,10 @@ const minecraftComponentFiles = [
     sha256: "11a4375fada69928a4d1e0d8f6d330bc35ba23ab99c8b8e4c444eaa69f3a9271",
   },
   {
-    source: "build/minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.4.jar",
-    target: "minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.4.jar",
-    bytes: 167_676,
-    sha256: "d3d3024702fd151d26d0606da969bc510fd6fce1736d7ec4507120ab49301542",
+    source: "build/minecraft-components/whitelily-bridge-fabric-1.21.5-0.3.0.jar",
+    target: "minecraft-components/whitelily-bridge-fabric-1.21.5-0.3.0.jar",
+    bytes: 235_432,
+    sha256: "4258315a9f5281a693878ed868369db7e34396929d4a344555f99157e5a9464e",
   },
   {
     source: "build/minecraft-components/WhiteLily-LICENSE.txt",
@@ -1008,7 +1008,7 @@ describe("deterministic Electron resources", () => {
       label: "tampered bytes",
       mutate: async (fixture: Awaited<ReturnType<typeof createComponentPackVerifierFixture>>) => {
         await writeFile(
-          join(fixture.componentRoot, "whitelily-bridge-fabric-1.21.5-0.2.4.jar"),
+          join(fixture.componentRoot, "whitelily-bridge-fabric-1.21.5-0.3.0.jar"),
           "tampered",
         );
       },
@@ -1064,7 +1064,7 @@ describe("deterministic Electron resources", () => {
     const fixture = await createComponentPackVerifierFixture();
     try {
       await runComponentPackVerifier(fixture.repository, fixture.manifestPath);
-      const target = "minecraft-components/whitelily-bridge-fabric-1.21.5-0.2.4.jar";
+      const target = "minecraft-components/whitelily-bridge-fabric-1.21.5-0.3.0.jar";
       const payload = Buffer.from("coordinated replacement", "utf8");
       await writeFile(join(fixture.repository, "build", target), payload);
       const manifest = JSON.parse(await readFile(fixture.manifestPath, "utf8")) as {

@@ -29,6 +29,7 @@ const execFile = promisify(nodeExecFile);
 
 interface FixedProbeProcessFixture {
   readonly commandLine: string;
+  readonly processName?: "java.exe" | "javaw.exe";
   readonly listenerCreatedAt?: number;
   readonly pid: number;
   readonly port: number;
@@ -44,9 +45,9 @@ async function runRealFixedJavaListenerProbeScript(
 ): Promise<readonly JavaListenerProbeRecord[]> {
   const processRecords = processes
     .map(
-      ({ commandLine, pid }) => String.raw`[pscustomobject]@{
+      ({ commandLine, pid, processName = "javaw.exe" }) => String.raw`[pscustomobject]@{
   ProcessId = ${pid}
-  Name = 'javaw.exe'
+  Name = '${processName}'
   CreationDate = [datetimeoffset]::FromUnixTimeMilliseconds(${1785196800000 + pid})
   CommandLine = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(${powershellSingleQuoted(Buffer.from(commandLine, "utf8").toString("base64"))}))
 }`,
@@ -177,6 +178,65 @@ function minecraftCommandLine(instanceId: string, versionJarPath: string): strin
 }
 
 describe("fixed Java listener probe", () => {
+  it("excludes Gradle daemon listeners only when the daemon is the Java main class", async () => {
+    const root = await mkdtemp(join(tmpdir(), "whitelily-gradle-probe-"));
+    try {
+      const game = minecraftCommandLine(
+        "1.21.5",
+        await writeVersionFixture(root, "1.21.5", {
+          id: "1.21.5",
+        }),
+      );
+      const java = String.raw`"C:\Program Files\Java\java.exe"`;
+      const main = "org.gradle.launcher.daemon.bootstrap.GradleDaemon";
+      const jar = String.raw`"C:\Build Tools\lib\gradle-daemon-main-8.12.jar"`;
+      const agent = String.raw`"-javaagent:C:\Build Tools\lib\agents\gradle-instrumentation-agent-8.12.jar"`;
+      const commands = [
+        `${java} --add-opens=java.base/java.lang=ALL-UNNAMED -Xmx1g -Dfile.encoding=UTF-8 -cp ${jar} ${agent} ${main} 8.12`,
+        `${java} -classpath C:\\Gradle\\lib\\gradle-launcher-7.6.4.jar ${main} 7.6.4`,
+        game,
+        `${game} --profile ${main} 8.12`,
+        `${java} -cp ${jar} net.minecraft.client.main.Main ${main} 8.12`,
+        `${java} -Dlabel=${main} -cp ${jar} example.Server`,
+        `${java} -cp ${jar} ${main}Shadow 8.12`,
+        `${java} -cp ${jar} ${main} 8.12 extra`,
+        `${java} -cp ${jar} ${main} 8.11`,
+        `${java} -cp ${jar} -jar server.jar ${main} 8.12`,
+        `${java} @game.args -cp ${jar} ${main} 8.12`,
+        `${java} -cp game.jar ${main} 8.12`,
+        "",
+      ];
+      const records = await runRealFixedJavaListenerProbeScript(
+        root,
+        commands.map((commandLine, index) => ({
+          commandLine,
+          processName: "java.exe",
+          pid: 4500 + index,
+          port: 51700 + index,
+        })),
+      );
+      expect(records.map((r) => r.localPort)).toEqual([
+        51702, 51703, 51704, 51705, 51706, 51707, 51708, 51709, 51710, 51711, 51712,
+      ]);
+      expect(records.map((r) => r.version)).toEqual([
+        "1.21.5",
+        "1.21.5",
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+        null,
+      ]);
+      expect(JSON.stringify(records)).not.toMatch(/GradleDaemon|Build Tools|Game Dir/iu);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("holds the version JAR handle until stable metadata reading completes", async () => {
     const root = await mkdtemp(join(tmpdir(), "whitelily-version-evidence-handle-"));
     try {

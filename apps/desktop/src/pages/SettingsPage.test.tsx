@@ -121,6 +121,34 @@ function deferred<T>() {
 describe("SettingsPage", () => {
   afterEach(cleanup);
 
+  it("saves review switches independently and keeps the last confirmed state on failure", async () => {
+    const save = vi.fn(async (v: { focus: boolean; freeze: boolean }) => v);
+    renderSettings(
+      api({
+        readOrePreviewDuration: async () => 13,
+        setOrePreviewDuration: async (n) => n,
+        readOreReview: async () => ({ focus: false, freeze: false }),
+        setOreReview: save,
+      }),
+      { locale: "zh-CN" },
+    );
+    const focus = await screen.findByRole<HTMLInputElement>("switch", { name: "只显示本批矿石" });
+    const freeze = screen.getByRole<HTMLInputElement>("switch", { name: "确认时暂停世界" });
+    await waitFor(() => expect(focus.disabled).toBe(false));
+    expect(focus.checked || freeze.checked).toBe(false);
+    await userEvent.click(focus);
+    await waitFor(() => expect(focus.checked).toBe(true));
+    expect(freeze.checked).toBe(false);
+    await userEvent.click(freeze);
+    await waitFor(() => expect(freeze.checked).toBe(true));
+    expect(save).toHaveBeenLastCalledWith({ focus: true, freeze: true });
+    save.mockRejectedValueOnce(Error("private"));
+    await userEvent.click(focus);
+    await screen.findByText(/无法同步矿石/);
+    expect(focus.checked && freeze.checked).toBe(true);
+    expect(screen.queryByText(/private/)).toBeNull();
+  });
+
   it("shows the duration of the whole ore reveal even without a LAN world", async () => {
     const save = vi.fn(async (value: number) => value);
     renderSettings(api({ readOrePreviewDuration: async () => 24, setOrePreviewDuration: save }), {

@@ -509,6 +509,7 @@ export interface CompanionHarnessOptions {
   requestedTaskLimits?: Partial<TaskLimits>;
   readTaskLimitPreferences?: CompanionServiceDependencies["readTaskLimitPreferences"];
   readOreRevealTenths?: CompanionServiceDependencies["readOreRevealTenths"];
+  readOreReview?: CompanionServiceDependencies["readOreReview"];
   runtimeReasoningEffort?: string;
   manualConfirmationTimers?: boolean;
   confirmationTimerSetThrows?: boolean;
@@ -841,6 +842,7 @@ export async function createCompanionHarness(options: CompanionHarnessOptions = 
           },
     requestedTaskLimits: options.requestedTaskLimits,
     ...(options.readOreRevealTenths ? { readOreRevealTenths: options.readOreRevealTenths } : {}),
+    ...(options.readOreReview ? { readOreReview: options.readOreReview } : {}),
     ...(options.readTaskLimitPreferences
       ? { readTaskLimitPreferences: options.readTaskLimitPreferences }
       : {}),

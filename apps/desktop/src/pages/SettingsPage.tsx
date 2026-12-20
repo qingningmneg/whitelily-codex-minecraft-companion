@@ -40,6 +40,8 @@ interface SettingsPageProps {
     | "setAutoConnectPreference"
     | "readOrePreviewDuration"
     | "setOrePreviewDuration"
+    | "readOreReview"
+    | "setOreReview"
   >;
   locale: Locale;
   ownerIdentity: OwnerIdentitySnapshot | null;
@@ -48,6 +50,7 @@ interface SettingsPageProps {
   onOwnerStateUnknownChange(unknown: boolean): void;
   onOwnerDialogOpenChange(open: boolean): void;
   onLocaleChange(locale: Locale): void;
+  onOpenDiagnostics?(): void;
 }
 
 interface OwnerReview {
@@ -70,6 +73,7 @@ export function SettingsPage({
   onOwnerStateUnknownChange,
   onOwnerDialogOpenChange,
   onLocaleChange,
+  onOpenDiagnostics,
 }: SettingsPageProps) {
   const [startup, setStartup] = useState<{ enabled: boolean; available: boolean } | null>(null);
   const [closeToTray, setCloseToTray] = useState<{ revision: number; enabled: boolean } | null>(
@@ -480,6 +484,14 @@ export function SettingsPage({
           </h1>
           <p>{translate(locale, "settings.subtitle")}</p>
         </header>
+        {onOpenDiagnostics ? (
+          <section className="settings-card diagnostics-entry">
+            <p>{translate(locale, "diagnostics.settingsHint")}</p>
+            <button type="button" className="secondary-button" onClick={onOpenDiagnostics}>
+              {translate(locale, "nav.diagnostics")}
+            </button>
+          </section>
+        ) : null}
         {message ? (
           <p className="page-message" role="alert">
             {message}

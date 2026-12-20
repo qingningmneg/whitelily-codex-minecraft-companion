@@ -4,13 +4,21 @@
 
 ## 中文
 
-### 当前源码预览
+### 当前源码预览 · R30.1
 
-本分支包含最近对话、物品交付、容器操作、实时背包和任务限额。白百合等待砍树确认时，Bridge 0.2.4 会用紫色光效标记选中的原木。看清目标后回复“砍吧”或“不是这棵”。如果还需要清开树叶，白百合会另行询问。可选的 [Bloom 1.1.1 外观](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) 需单独安装。
+本分支包含最近对话、物品交付、容器操作、实时背包和任务限额。白百合等待砍树确认时，Bridge 0.3.0 会用紫色光效标记选中的原木。看清目标后回复“砍吧”或“不是这棵”。如果还需要清开树叶，白百合会另行询问。可选的 [Bloom 1.1.1 外观](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) 需单独安装。
 
-装好 Bridge 0.2.4 并重启游戏后，可以说“只挖铁矿”。白百合会跟着你寻找可见、安全且能到达的目标。每批最多 30 块，先显示紫色轮廓和依次点亮的晶面反光。回复“挖吧”只批准当前一批，下一批会再次询问。没有合适的铁矿时，她会继续跟随，不会改挖其他矿。说“停止挖矿”可以结束任务。
+装好 Bridge 0.3.0 并重启游戏后，可以说“只挖铁矿”。白百合会跟着你寻找可见、安全且能到达的目标。每批最多 30 块，先显示紫色轮廓和依次点亮的晶面反光。回复“挖吧”只批准当前一批，下一批会再次询问。没有合适的铁矿时，她会继续跟随，不会改挖其他矿。说“停止挖矿”可以结束任务。
 
 在 **设置 → 游戏相关 → 矿石依次点亮时长** 中调整整批点亮时间。范围为 0.3 至 5.0 秒，每次调整 0.1 秒，默认 2.4 秒。设置会自动保存，下次锁定时生效。矿物掉落优先进入白百合的背包，放不下的部分留在地上。
+
+**矿石聚焦和确认时停**　使用 Minecraft Java 1.21.5 和 Bridge 0.3.0 时，可以在 **设置 → 游戏相关** 分别打开“只显示本批矿石”和“确认时暂停世界”。两项默认关闭。时停只适用于你在本机开放的局域网世界，且世界里只有你和已验证的白百合，双方在同一维度。
+
+- 以下为默认键位。两项都开时，看到“世界已暂停”后可原地转头，按住 `V` 对照地形，松开回到聚焦。只开聚焦时按住 `V` 查看矿石，世界仍在运行。
+- 启用聚焦时，按 `←` 或 `→` 查看单块和距离。按 `T` 打开聊天，回复“挖吧”会同意**整批**。回复“继续”不会授权。在确认界面按 `Esc`、说“取消”或等待 45 秒即可撤销。
+- 白百合等游戏恢复后才会检查目标和工具。暂停期间发现怪物会停止这批采矿。恢复后怪物能立即攻击。普通紫色标记不代表世界已暂停。
+
+**反馈问题**　在“日志与诊断”中选择现象，预览脱敏内容后把诊断包保存在本机。分享前请检查压缩包，不要附上原始日志、游戏聊天或密钥。
 
 这些功能随源码提供，GitHub Releases 中的旧安装包不含本次更新。请使用自己的模型账号或本机模型。不要提交密钥、运行日志、游戏存档或聊天记录。
 
@@ -250,13 +258,21 @@ npm run build
 
 ## English
 
-### Source preview
+### Source preview · R30.1
 
-This branch includes recent dialogue, item handoffs, container interactions, a live inventory and adjustable task limits. Bridge 0.2.4 highlights selected logs in purple while confirmation is pending. Confirm the highlighted tree or cancel. Clearing leaves requires separate confirmation. [Bloom 1.1.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) is optional.
+This branch includes recent dialogue, item handoffs, container interactions, a live inventory and adjustable task limits. Bridge 0.3.0 highlights selected logs in purple while confirmation is pending. Confirm the highlighted tree or cancel. Clearing leaves requires separate confirmation. [Bloom 1.1.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/codex/companion-bridge-preview/subprojects/whitelily-avatar/bloom-fabric/README.md) is optional.
 
-With Bridge 0.2.4 installed, restart Minecraft and try `只挖铁矿` (mine iron only). WhiteLily follows you and highlights up to 30 visible, reachable targets at a time. Reply `挖吧` to approve that batch. Each new batch needs fresh confirmation. If there is no suitable iron nearby, she keeps following you without switching ores. Say `停止挖矿` to stop. Ore drops go into her inventory when there is space. Any overflow stays on the ground.
+With Bridge 0.3.0 installed, restart Minecraft and try `只挖铁矿` (mine iron only). WhiteLily follows you and highlights up to 30 visible, reachable targets at a time. Reply `挖吧` to approve that batch. Each new batch needs fresh confirmation. If there is no suitable iron nearby, she keeps following you without switching ores. Say `停止挖矿` to stop. Ore drops go into her inventory when there is space. Any overflow stays on the ground.
 
 Under **Settings → Game settings → Ore highlight duration**, set the time for the entire batch to light up. The slider runs from 0.3 to 5.0 seconds in 0.1-second steps and defaults to 2.4 seconds. Changes save automatically and apply to the next preview.
+
+**Ore focus and pause**　With Minecraft Java 1.21.5 and Bridge 0.3.0, open **Settings → Game settings** and turn on **Show only selected ores** and **Pause during mining confirmation**. Both default to off. Pausing requires a local LAN world that you host, with only you and the verified companion present in the same dimension.
+
+- These instructions use the default key bindings. With both options on, wait for the pause indicator. Look around in place and hold `V` to compare the terrain. With focus alone, hold `V` to see the ores while the world keeps running.
+- With focus enabled, use `←` and `→` to inspect a block and its distance. Press `T` and send `dig this batch` to approve the **whole batch**. Press `Esc` during the review, send `cancel`, or wait 45 seconds to cancel.
+- WhiteLily waits for normal simulation to resume before checking the targets and tools. If a hostile mob was detected during the pause, she stops mining. Mobs can attack immediately on resume. An ordinary purple highlight alone does not indicate a pause.
+
+**Reporting a problem**　Preview the redacted diagnostics and save the archive locally. Review the archive before sharing it. Keep raw logs, game chat and credentials private.
 
 Earlier installers on GitHub Releases do not include this update. Use JDK 21 and run the component build commands in the [Chinese quick start](#首次构建游戏组件) after installing dependencies. Keep credentials and local records out of Git.
 

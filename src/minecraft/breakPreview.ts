@@ -5,13 +5,13 @@ import { isOreRevealTenths } from "./orePreviewTiming.js";
 
 const channel = "whitelily:break_preview_v1";
 const ignored = new Set(["minecraft:air", "minecraft:void_air", "minecraft:cave_air"]);
-function namespaced(name: unknown) {
+export function namespaced(name: unknown) {
   if (typeof name !== "string" || !name) return;
   const id = name.includes(":") ? name : "minecraft:" + name;
   if (id.length <= 128 && /^[a-z0-9_.-]+:[a-z0-9_./-]+$/u.test(id)) return id;
 }
 
-function pack(dimension: string, targets: readonly BreakTarget[], oreRevealTenths?: number) {
+export function pack(dimension: string, targets: readonly BreakTarget[], oreRevealTenths?: number) {
   if (!targets.length || targets.length > 32) return;
   const seen = new Map<string, string>();
   const blocks = [];

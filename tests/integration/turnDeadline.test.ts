@@ -174,8 +174,9 @@ describe("admitted work and terminal phases", () => {
     await h.untilExecutionSettled();
     resume();
     await pending;
-    expect(info).toHaveBeenCalledTimes(1);
+    expect(info.mock.calls.filter(([event]) => event === "turn_timing")).toHaveLength(1);
     expect(info).toHaveBeenCalledWith("turn_timing", {
+      provider: "openai",
       role: "execution",
       phase: "tool",
       queuedMs: 0,
@@ -211,6 +212,7 @@ describe("admitted work and terminal phases", () => {
       await vi.advanceTimersByTimeAsync(45000);
       expect(h.taskTerminalReasons).toEqual(["timeout"]);
       expect(info).toHaveBeenCalledWith("turn_timing", {
+        provider: "openai",
         role: "execution",
         phase: "model",
         queuedMs: 0,
@@ -223,6 +225,7 @@ describe("admitted work and terminal phases", () => {
     const { h, info } = await scope(["get_state"], true);
     await vi.advanceTimersByTimeAsync(45000);
     expect(info).toHaveBeenCalledWith("turn_timing", {
+      provider: "openai",
       role: "execution",
       phase: "queue",
       queuedMs: 45000,
@@ -238,6 +241,7 @@ describe("admitted work and terminal phases", () => {
     h.codex.releaseTurnResult(0, "PRIVATE invalid answer");
     await h.untilExecutionSettled();
     expect(info).toHaveBeenCalledWith("turn_timing", {
+      provider: "openai",
       role: "execution",
       phase: "validation",
       queuedMs: 0,

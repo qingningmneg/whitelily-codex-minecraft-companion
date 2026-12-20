@@ -2,8 +2,14 @@ package io.github.whitelily.bridge;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import com.mojang.blaze3d.pipeline.BlendFunction;
+import com.mojang.blaze3d.platform.DepthTestFunction;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexConsumer;
+import com.mojang.blaze3d.vertex.VertexFormat;
 import io.github.whitelily.bridge.BreakPreviewRenderer.Target;
+import net.minecraft.client.renderer.RenderPipelines;
+import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import org.joml.Matrix4f;
@@ -141,6 +147,19 @@ final class BreakPreviewRendererTest {
         draw(slow, 29, slow.startedNanos() + elapsed, .5).colors);
   }
 
+  @Test
+  void usesAnIrisMappedTranslucentLayerThatCannotRevealHiddenBlocks() {
+    var layer = BreakPreviewRenderer.previewLayer();
+    var pipeline = layer.getRenderPipeline();
+    assertSame(RenderPipelines.ENTITY_TRANSLUCENT_EMISSIVE, pipeline);
+    assertEquals(DepthTestFunction.LEQUAL_DEPTH_TEST, pipeline.getDepthTestFunction());
+    assertFalse(pipeline.isWriteDepth());
+    assertFalse(pipeline.isCull());
+    assertEquals(BlendFunction.TRANSLUCENT, pipeline.getBlendFunction().orElseThrow());
+    assertSame(DefaultVertexFormat.NEW_ENTITY, layer.format());
+    assertEquals(VertexFormat.Mode.QUADS, layer.mode());
+  }
+
   // Capture the real colored quads without a client, GPU or live world.
   private static final class Face implements VertexConsumer {
     final List<Integer> colors = new ArrayList<>();
@@ -158,10 +177,29 @@ final class BreakPreviewRendererTest {
       colors.add(a << 24 | r << 16 | g << 8 | b);
       return this;
     }
-    @Override public VertexConsumer setNormal(float x,float y,float z) { throw new AssertionError(); }
-    @Override public VertexConsumer setUv(float u,float v) { throw new AssertionError(); }
-    @Override public VertexConsumer setUv1(int u,int v) { throw new AssertionError(); }
-    @Override public VertexConsumer setUv2(int u,int v) { throw new AssertionError(); }
+    int uvs, overlays, lights, normals;
+    @Override public VertexConsumer setNormal(float x,float y,float z) {
+      assertEquals(1f, x * x + y * y + z * z);
+      normals++;
+      return this;
+    }
+    @Override public VertexConsumer setUv(float u,float v) {
+      assertEquals(.5f, u);
+      assertEquals(.5f, v);
+      uvs++;
+      return this;
+    }
+    @Override public VertexConsumer setUv1(int u,int v) {
+      assertEquals(OverlayTexture.NO_OVERLAY, u | v << 16);
+      overlays++;
+      return this;
+    }
+    @Override public VertexConsumer setUv2(int u,int v) {
+      assertEquals(240, u);
+      assertEquals(240, v);
+      lights++;
+      return this;
+    }
     double meanEdgeAlpha() {
       return java.util.stream.IntStream.range(0, colors.size())
           .filter(i -> edge.get(i) < .05).map(i -> colors.get(i) >>> 24).average().orElseThrow();
@@ -173,6 +211,11 @@ final class BreakPreviewRendererTest {
     var mesh = new Face(camera);
     BreakPreviewRenderer.paint(mesh, new Matrix4f(), new AABB(0, 0, 0, 1, 1, 1), camera,
         frame, index, now, 8);
+    int vertices = mesh.planes.size();
+    assertEquals(vertices, mesh.uvs);
+    assertEquals(vertices, mesh.overlays);
+    assertEquals(vertices, mesh.lights);
+    assertEquals(vertices, mesh.normals);
     return mesh;
   }
 

@@ -201,6 +201,67 @@ describe("Task 5 application routing", () => {
     window.localStorage.clear();
   });
 
+  it("allows a signed-out owner to export diagnostics while setup is offline and return without login", async () => {
+    persistOnboardingLocale("en");
+    const { api } = createAppApi();
+    api.status = vi.fn().mockResolvedValue({
+      ...runningSnapshot,
+      lifecycle: "stopped",
+      minecraft: { state: "disconnected", sessionId: null },
+      actions: null,
+    });
+    api.previewDiagnostics = vi.fn().mockResolvedValue({
+      exportId: "diagnostic_1234567890",
+      actionCapability: { ...readyActions, errorCode: null },
+      files: [{ logicalName: "issue-summary.json", size: 256, redactions: 0 }],
+      omitted: ["raw-chat"],
+    });
+    api.exportDiagnostics = vi.fn().mockResolvedValue({ status: "saved" });
+    const user = userEvent.setup();
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: "Sign in to ChatGPT" });
+    await user.click(screen.getByRole("button", { name: "Logs & diagnostics" }));
+    await user.click(await screen.findByRole("button", { name: "Export diagnostics" }));
+    await screen.findByText("Diagnostic archive saved");
+    expect(api.exportDiagnostics).toHaveBeenCalledWith("diagnostic_1234567890");
+    expect(api.start).not.toHaveBeenCalled();
+    expect(api.startChatGptLogin).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Back to setup" }));
+    await screen.findByRole("heading", { name: "Sign in to ChatGPT" });
+  });
+
+  it("opens diagnostics from Settings even when diagnostic data cannot be loaded", async () => {
+    persistOnboardingLocale("en");
+    const { api } = createAppApi();
+    api.previewDiagnostics = vi.fn().mockRejectedValue(new Error("private-detail"));
+    render(<App api={api} />);
+    await screen.findByRole("heading", { name: "Runtime overview" });
+    await userEvent.click(screen.getByRole("link", { name: "Settings" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Logs & diagnostics" }));
+    expect(await screen.findByRole("heading", { name: "Logs & diagnostics" })).toBeTruthy();
+    expect(await screen.findByRole("button", { name: "Refresh preview" })).toBeTruthy();
+    expect(screen.queryByText(/private-detail/)).toBeNull();
+  });
+
+  it("allows diagnostic preview while startup status is unavailable without triggering sign-in", async () => {
+    persistOnboardingLocale("en");
+    const { api } = createAppApi();
+    api.status = vi.fn(() => new Promise<never>(() => undefined));
+    api.previewDiagnostics = vi.fn().mockResolvedValue({
+      exportId: "diagnostic_1234567890",
+      release: "R29.3",
+      actionCapability: { ...readyActions, errorCode: null },
+      files: [{ logicalName: "issue-summary.json", size: 256, redactions: 0 }],
+      omitted: ["raw-chat"],
+    });
+    render(<App api={api} />);
+    await userEvent.click(await screen.findByRole("link", { name: "Logs & diagnostics" }));
+    await screen.findByText("R29.3");
+    expect(screen.getByRole("button", { name: "Export diagnostics" })).toBeTruthy();
+    expect(api.start).not.toHaveBeenCalled();
+    expect(api.startChatGptLogin).not.toHaveBeenCalled();
+  });
+
   it("keeps one accessible application exit control while runtime status is checking", () => {
     persistOnboardingLocale("en");
     const harness = createAppApi();

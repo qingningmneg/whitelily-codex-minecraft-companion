@@ -23,7 +23,7 @@ export interface MinecraftComponentResourceManifest {
 
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
 const MAX_ARTIFACTS = 8;
-const MAX_PRIOR_VERSIONS = 7;
+const MAX_PRIOR_VERSIONS = 8;
 const MAX_ZIP_ENTRIES = 4_096;
 const MAX_FABRIC_METADATA_BYTES = 64 * 1024;
 const HASH_PATTERN = /^[a-f0-9]{64}$/u;
@@ -89,29 +89,32 @@ export function validateMinecraftComponentManifest(
   if (
     bridgeArtifacts.length !== 1 ||
     bridge?.component !== "bridge" ||
-    bridge.version !== "0.2.4" ||
-    bridge.prior.length !== 7 ||
-    bridge.prior[0]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.3.jar" ||
+    bridge.version !== "0.3.0" ||
+    bridge.prior.length !== 8 ||
+    bridge.prior[0]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.4.jar" ||
     bridge.prior[0]?.modId !== "whitelily_bridge" ||
-    bridge.prior[0]?.version !== "0.2.3" ||
-    bridge.prior[1]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.2.jar" ||
+    bridge.prior[0]?.version !== "0.2.4" ||
+    bridge.prior[1]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.3.jar" ||
     bridge.prior[1]?.modId !== "whitelily_bridge" ||
-    bridge.prior[1]?.version !== "0.2.2" ||
-    bridge.prior[2]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.1.jar" ||
+    bridge.prior[1]?.version !== "0.2.3" ||
+    bridge.prior[2]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.2.jar" ||
     bridge.prior[2]?.modId !== "whitelily_bridge" ||
-    bridge.prior[2]?.version !== "0.2.1" ||
-    bridge.prior[3]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.0.jar" ||
+    bridge.prior[2]?.version !== "0.2.2" ||
+    bridge.prior[3]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.1.jar" ||
     bridge.prior[3]?.modId !== "whitelily_bridge" ||
-    bridge.prior[3]?.version !== "0.2.0" ||
-    bridge.prior[4]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.2.jar" ||
+    bridge.prior[3]?.version !== "0.2.1" ||
+    bridge.prior[4]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.2.0.jar" ||
     bridge.prior[4]?.modId !== "whitelily_bridge" ||
-    bridge.prior[4]?.version !== "0.1.2" ||
-    bridge.prior[5]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.1.jar" ||
+    bridge.prior[4]?.version !== "0.2.0" ||
+    bridge.prior[5]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.2.jar" ||
     bridge.prior[5]?.modId !== "whitelily_bridge" ||
-    bridge.prior[5]?.version !== "0.1.1" ||
-    bridge.prior[6]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.0.jar" ||
+    bridge.prior[5]?.version !== "0.1.2" ||
+    bridge.prior[6]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.1.jar" ||
     bridge.prior[6]?.modId !== "whitelily_bridge" ||
-    bridge.prior[6]?.version !== "0.1.0" ||
+    bridge.prior[6]?.version !== "0.1.1" ||
+    bridge.prior[7]?.fileName !== "whitelily-bridge-fabric-1.21.5-0.1.0.jar" ||
+    bridge.prior[7]?.modId !== "whitelily_bridge" ||
+    bridge.prior[7]?.version !== "0.1.0" ||
     !/^whitelily-bridge-fabric-1\.21\.5-[A-Za-z0-9.+_-]+\.jar$/u.test(bridge.fileName) ||
     avatarArtifacts.length !== 2 ||
     avatar?.component !== "avatar" ||

@@ -1,5 +1,5 @@
 import { PassThrough } from "node:stream";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -40,6 +40,92 @@ describe("desktop child diagnostic version composition", () => {
     const dataRoot = await mkdtemp(join(tmpdir(), "whitelily-version-diagnostic-"));
     temporaryRoots.push(dataRoot);
     await writeFile(join(dataRoot, "config.toml"), validConfig, "utf8");
+    const logs = join(dataRoot, "logs");
+    await mkdir(logs);
+    const stale = JSON.stringify({ event: "ore_scan", ready: 998877 }) + "\n" + "私".repeat(360000);
+    const privateValue = "SyntheticPrivatePlayer";
+    const at = "2026-12-20T11:08:37.000Z";
+    await writeFile(join(logs, "companion.log.1"), stale + '\n{"event":"ore_scan","ready":7}\n');
+    const rows = [
+      {
+        event: "connection_invalidated",
+        at,
+        reason: "lan_changed",
+        port: 58999,
+        address: privateValue,
+      },
+      {
+        event: "autonomous_outcome_rejected",
+        at,
+        reason: "schema",
+        attempt: 2,
+        summary: privateValue,
+      },
+      {
+        event: "turn_timing",
+        at,
+        provider: "deepseek",
+        role: "intent",
+        modelWaitMs: 6088,
+        toolMs: 1,
+        queuedMs: 10,
+      },
+      {
+        event: "model_failure",
+        at,
+        provider: "deepseek",
+        reason: "timeout",
+        token: "sk-test-synthetic-private-key",
+      },
+      {
+        event: "ore_scan",
+        at,
+        ready: 2,
+        path: 3,
+        waterAdjacent: 1,
+        deferred: 1,
+        hidden: 4,
+        ownerUsername: privateValue,
+      },
+      { event: "ore_preview", at, status: "waiting", targets: 2, reply: privateValue },
+      {
+        event: "ore_recall",
+        at,
+        status: "denied",
+        reason: privateValue,
+        code: privateValue,
+        path: privateValue,
+      },
+      {
+        event: privateValue,
+        action: privateValue,
+        modelWaitMs: privateValue,
+        status: privateValue,
+        at: privateValue,
+      },
+    ];
+    await writeFile(
+      join(logs, "companion.log"),
+      rows.map((r) => JSON.stringify(r)).join("\n") + "\n",
+    );
+    await writeFile(
+      join(logs, "audit.jsonl"),
+      stale +
+        "\n" +
+        JSON.stringify({
+          kind: "task_stopped",
+          timestamp: at,
+          taskId: privateValue,
+          worldIdHash: privateValue,
+          detail: {
+            reason: "failed",
+            ownerUsername: privateValue,
+            action: privateValue,
+            code: privateValue,
+          },
+        }) +
+        "\n",
+    );
     process.env.WHITELILY_APP_VERSION = rootPackage.version;
 
     const input = new PassThrough();
@@ -50,15 +136,42 @@ describe("desktop child diagnostic version composition", () => {
       rawOutput += chunk;
     });
     const running = runDesktopChild([], { input, output, cwd: dataRoot });
-    input.write(`${request("preview", { kind: "preview_diagnostics" })}\n`);
+    const issue = { area: "mining", symptom: "missing_preview", frequency: "sometimes" };
+    input.write(`${request("preview", { kind: "preview_diagnostics", issue })}\n`);
     await vi.waitFor(() => expect(rawOutput).toContain('"id":"preview"'));
     const preview = response(rawOutput, "preview");
     expect(preview.ok).toBe(true);
+    expect(preview.result).toMatchObject({ release: "R30.1" });
     const exportId = (preview.result as { exportId: string }).exportId;
 
     input.write(`${request("archive", { kind: "prepare_diagnostic_archive", exportId })}\n`);
     await vi.waitFor(() => expect(rawOutput).toContain('"id":"archive"'));
     const archive = await unzipper.Open.file(join(dataRoot, "diagnostics", `${exportId}.zip`));
+    const entries = new Map(
+      await Promise.all(
+        archive.files.map(async (f) => [f.path, (await f.buffer()).toString("utf8")] as const),
+      ),
+    );
+    const everything = [...entries.values()].join("\n");
+    expect(everything).not.toMatch(
+      /SyntheticPrivatePlayer|sk-test-synthetic-private-key|998877|�|私/u,
+    );
+    expect(entries.get("app-log.jsonl")).toContain('"ready":7');
+    expect(entries.get("app-log.jsonl")).toContain('"path":3');
+    expect(entries.get("app-log.jsonl")).toContain('"reason":"lan_changed"');
+    expect(entries.get("app-log.jsonl")).toContain('"reason":"schema"');
+    expect(entries.get("app-log.jsonl")).not.toContain("58999");
+    expect(entries.get("audit-log.jsonl")).toContain('"reason":"failed"');
+    expect(JSON.parse(entries.get("issue-summary.json")!)).toMatchObject({
+      release: "R30.1",
+      issue,
+      app: { truncated: true, events: { ore_scan: 2, ore_preview: 1, model_failure: 1 } },
+      audit: { truncated: true, events: { task_stopped: 1 } },
+      timing: { deepseek: { turns: 1, maxModelWaitMs: 6088 } },
+      recentFailures: expect.arrayContaining([
+        expect.objectContaining({ event: "ore_recall", status: "denied" }),
+      ]),
+    });
     const versionEntry = archive.files.find((entry) => entry.path === "app-version.json");
     expect(versionEntry).toBeDefined();
     expect(JSON.parse((await versionEntry!.buffer()).toString("utf8"))).toEqual({

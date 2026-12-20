@@ -25,7 +25,11 @@ import {
   worldProfileSchema,
   type WorldProfile,
 } from "../world/worldProfileSchema.js";
-import { DIAGNOSTIC_ACTION_ERROR_CODES } from "../diagnostics/diagnosticManifest.js";
+import {
+  DIAGNOSTIC_ACTION_ERROR_CODES,
+  DIAGNOSTIC_ENTRY_NAMES,
+  diagnosticIssueSchema,
+} from "../diagnostics/diagnosticManifest.js";
 import {
   legacyMaintenancePreviewInputSchema,
   legacyMaintenancePreviewResultSchema,
@@ -472,15 +476,7 @@ const memoryMigrationMutationResultSchema = z
     status: z.enum(["committed", "rolled_back"]),
   })
   .strict();
-const diagnosticLogicalNames = [
-  "app-version.json",
-  "os-summary.json",
-  "dependency-versions.json",
-  "minecraft-compatibility.json",
-  "app-log.jsonl",
-  "audit-log.jsonl",
-  "config-schema-summary.json",
-] as const;
+const diagnosticLogicalNames = DIAGNOSTIC_ENTRY_NAMES;
 const diagnosticLogicalNameSchema = z.enum(diagnosticLogicalNames);
 const diagnosticOmissions = [
   "minecraft-saves",
@@ -502,6 +498,10 @@ const diagnosticActionCapabilitySchema = z
   .strict();
 export const diagnosticPreviewSchema = z
   .object({
+    release: z
+      .string()
+      .regex(/^R\d{1,4}\.\d{1,4}$/u)
+      .optional(),
     exportId: z.string().regex(/^[A-Za-z0-9_-]{16,64}$/u),
     actionCapability: diagnosticActionCapabilitySchema,
     files: z
@@ -583,7 +583,9 @@ const desktopCommandSchema = z.discriminatedUnion("kind", [
     .strict(),
   z.object({ kind: z.literal("export_memories") }).strict(),
   z.object({ kind: z.literal("export_redacted_memories") }).strict(),
-  z.object({ kind: z.literal("preview_diagnostics") }).strict(),
+  z
+    .object({ kind: z.literal("preview_diagnostics"), issue: diagnosticIssueSchema.optional() })
+    .strict(),
   z
     .object({
       kind: z.literal("prepare_diagnostic_archive"),

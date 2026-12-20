@@ -5,8 +5,16 @@ import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
 import { isReplaceableTarget } from "../actions/blockPlanValidator.js";
 import { OwnerSighting } from "./ownerSighting.js";
 import { BreakPreviewChannel } from "./breakPreview.js";
+import { beginOreReview, type ReviewResult } from "./oreReview.js";
+import type { OreReviewOptions } from "./orePreviewTiming.js";
 import { isOreBlock, ORE_CONFIRM_REQUIRED, ORE_TOOL_REQUIRED } from "./oreGuard.js";
-import { corridorGoal, dryFeetCell, probePath, visibleTarget } from "./explorationNavigation.js";
+import {
+  corridorGoal,
+  dryFeetCell,
+  probePath,
+  visibleTarget,
+  visibleTargetAim,
+} from "./explorationNavigation.js";
 import { floorCell, sameCell } from "../resources/explorationRoute.js";
 import {
   MINECRAFT_JAVA_USERNAME_PATTERN,
@@ -26,6 +34,7 @@ import {
 } from "./mineflayerObservation.js";
 import {
   FOOD_FISH_ATTACK_REACH,
+  ORE_SURVEY_RADIUS,
   type BlockSearchQuery,
   type BlockSearchResult,
   type BreakTarget,
@@ -1150,6 +1159,15 @@ export class MineflayerAdapter implements MinecraftPort {
     return { x, y, z };
   }
 
+  currentBotEntityId(): number | undefined {
+    const { entity, entities } = this.requireBot();
+    return entity.type === "player" &&
+      Number.isSafeInteger(entity.id) &&
+      entities[entity.id] === entity
+      ? entity.id
+      : undefined;
+  }
+
   dryFeetCell(position: Vec3): Vec3 {
     return dryFeetCell(this.requireBot(), position);
   }
@@ -1219,6 +1237,32 @@ export class MineflayerAdapter implements MinecraftPort {
   async inspectBlock(position: Vec3): Promise<InspectedBlock | null> {
     const block = this.requireBot().blockAt(minecraftVec3(position));
     return block ? createInspectedBlock(block) : null;
+  }
+
+  async beginOreReview(
+    blocks: readonly BreakTarget[],
+    timing: number | undefined,
+    options: OreReviewOptions,
+    signal: AbortSignal,
+  ): Promise<ReviewResult> {
+    const session = this.connection.currentSession();
+    if (!session || this.reconnectGate) return { status: "lost" };
+    const { bot } = session;
+    const identity = this.connection.currentWorldIdentity();
+    const epoch = this.evidenceClients.get(bot);
+    if (!identity || !epoch) return { status: "lost" };
+    return beginOreReview(
+      bot,
+      blocks,
+      timing,
+      options,
+      signal,
+      () =>
+        !this.reconnectGate &&
+        this.connection.isCurrentSession(session) &&
+        this.connection.currentWorldIdentity() === identity &&
+        this.evidenceClients.get(bot) === epoch,
+    );
   }
 
   beginBreakPreview(blocks: readonly BreakTarget[], oreRevealTenths?: number) {
@@ -1305,6 +1349,27 @@ export class MineflayerAdapter implements MinecraftPort {
     }
 
     return findBlocksWithinDistance(bot, matching, query.maxDistance, query.maxResults);
+  }
+
+  // A saturated SDK page can contain only buried ore, including across a
+  // section boundary. Check the small eye sphere in loaded chunks directly.
+  nearbyOreBlocks(): readonly InspectedBlock[] {
+    const bot = this.requireBot();
+    const eye = bot.entity.position.offset(0, 1.62, 0);
+    const base = eye.floored();
+    const result: InspectedBlock[] = [];
+    if (![base.x, base.y, base.z].every(Number.isSafeInteger)) return result;
+    const radius = ORE_SURVEY_RADIUS;
+    for (let x = -radius; x <= radius; x++)
+      for (let y = -radius; y <= radius; y++)
+        for (let z = -radius; z <= radius; z++) {
+          const p = base.offset(x, y, z);
+          if (distanceSquared(eye, p.offset(0.5, 0.5, 0.5)) > radius * radius) continue;
+          const block = bot.blockAt(p, false);
+          if (block && sameCell(block.position, p) && isOreBlock(block.name))
+            result.push(createInspectedBlock(block));
+        }
+    return result;
   }
 
   async furnaceSnapshot(position: Vec3, isCurrent = () => true): Promise<FurnaceSnapshot> {
@@ -2009,7 +2074,7 @@ export class MineflayerAdapter implements MinecraftPort {
         block.canHarvest(held.type)
       );
     };
-    const verify = () => {
+    const verify = (locked?: PrismarineVec3) => {
       this.assertActive(session, signal);
       if (bot._client !== client || bot.world !== world || bot.game.dimension !== dimension)
         throw abortError();
@@ -2020,17 +2085,18 @@ export class MineflayerAdapter implements MinecraftPort {
         current.name !== name ||
         current.stateId !== stateId ||
         !sameCell(current.position, pos) ||
-        !bot.canDigBlock(current) ||
-        !visibleTarget(bot, pos)
+        !bot.canDigBlock(current)
       )
         throw new Error("ore target changed or is out of reach");
+      const aim = visibleTargetAim(bot, pos, locked);
+      if (!aim) throw new Error("ore target changed or is out of reach");
       if (!toolReady()) throw new Error(ORE_TOOL_REQUIRED);
-      return current;
+      return { current, aim };
     };
     await this.abortable(signal, session, "dig", async () => {
-      verify();
-      await bot.lookAt(pos.offset(0.5, 0.5, 0.5));
-      verify();
+      const { aim } = verify();
+      await bot.lookAt(aim);
+      verify(aim);
       // Mineflayer's equip skips same-slot selections. Reassert the validated slot
       // on the same ordered connection before START_DESTROY_BLOCK.
       const writers = this.operationWriters.get(bot);
@@ -2039,7 +2105,7 @@ export class MineflayerAdapter implements MinecraftPort {
       client.write("held_item_slot", { slotId: slot });
       if (writers.rejectionRevision() !== rejected) throw new Error(ORE_TOOL_REQUIRED);
       const changed = Promise.withResolvers<boolean>();
-      let target: ReturnType<typeof verify> | undefined;
+      let target: MinecraftBlock | undefined;
       const onHand = () => {
         if (target && bot.targetDigBlock === target && !toolReady()) changed.resolve(true);
       };
@@ -2047,7 +2113,7 @@ export class MineflayerAdapter implements MinecraftPort {
       try {
         // "ignore" suppresses the SDK's second asynchronous look. The final
         // validation and the SDK start packet now run on one synchronous turn.
-        target = verify();
+        target = verify(aim).current;
         // Some 1.21.5 registry entries expose a tool exclusion tag as the
         // material. Restore pickaxe speed only for this verified harvest. The
         // SDK still calculates hardness, enchantments, effects and penalties.

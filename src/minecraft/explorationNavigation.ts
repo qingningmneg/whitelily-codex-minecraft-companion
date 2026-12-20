@@ -3,6 +3,7 @@ import pathfinderPackage, { type Move, type Movements } from "mineflayer-pathfin
 import { Vec3 as Pos } from "vec3";
 import type { Vec3 } from "../domain/types.js";
 import { floorCell, horizontal, sameCell, splitPath } from "../resources/explorationRoute.js";
+import { isOreBlock } from "./oreGuard.js";
 
 const { goals } = pathfinderPackage;
 const air = new Set(["air", "cave_air", "void_air"]);
@@ -201,22 +202,91 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
   return goal;
 }
 
-export function visibleTarget(bot: Bot, target: Vec3): boolean {
+// WorldSync skips missing chunks. Check every crossed cell for a successful
+// hit, including narrow crossings that fixed 0.2-block samples could miss.
+function loadedRay(bot: Bot, eyes: Pos, direction: Pos, target: Vec3): boolean {
+  const cell = eyes.floored();
+  const step = (v: number) => (v === 0 ? Infinity : Math.abs(1 / v));
+  const first = (v: number, d: number) =>
+    d === 0 ? Infinity : (Math.floor(v) + (d > 0 ? 1 : 0) - v) / d;
+  let x = first(eyes.x, direction.x);
+  let y = first(eyes.y, direction.y);
+  let z = first(eyes.z, direction.z);
+  // At most ceil(5 * sqrt(3)) + 3 cells. Match Prismarine's tie order.
+  for (let i = 0; i < 12; ++i) {
+    if (sameCell(cell, target)) return true; // already read by the caller
+    if (!bot.blockAt(cell, false)) return false;
+    if (x < y && x < z) {
+      cell.x += Math.sign(direction.x);
+      x += step(direction.x);
+    } else if (y < z) {
+      cell.y += Math.sign(direction.y);
+      y += step(direction.y);
+    } else {
+      cell.z += Math.sign(direction.z);
+      z += step(direction.z);
+    }
+  }
+  return false;
+}
+
+const faceAxes = [
+  ["x", "y", "z"],
+  ["y", "x", "z"],
+  ["z", "x", "y"],
+] as const;
+const samples = [0, -0.4, 0.4] as const;
+
+export function visibleTargetAim(bot: Bot, target: Vec3, locked?: Pos): Pos | undefined {
   const block = bot.blockAt(pos(target), false);
-  if (!block || air.has(block.name)) return false;
+  if (!block || air.has(block.name)) return;
   const eyes = pos(bot.entity.position).offset(
     0,
     bot.entity.height ? bot.entity.height * 0.9 : 1.62,
     0,
   );
-  const delta = pos(target).offset(0.5, 0.5, 0.5).minus(eyes);
-  const range = delta.norm();
-  if (!range || range > 5) return false;
-  const direction = delta.scaled(1 / range);
-  for (let t = 0; t < range; t += 0.2)
-    if (!bot.blockAt(eyes.plus(direction.scaled(t)).floored(), false)) return false;
-  const hit = bot.world.raycast(eyes, direction, range);
-  // WorldSync currently returns a Block, while its declarations model a voxel.
-  if (!hit) return block.name === "wheat";
-  return sameCell((hit as { position?: Vec3 }).position ?? hit, target);
+  const center = pos(target).offset(0.5, 0.5, 0.5);
+  const distance = center.distanceTo(eyes);
+  if (!distance || distance > 5) return;
+  const reaches = (point: Pos) => {
+    const delta = point.minus(eyes);
+    const range = delta.norm();
+    if (!range || range > 5) return false;
+    const direction = delta.scaled(1 / range);
+    const hit = bot.world.raycast(eyes, direction, range);
+    // WorldSync currently returns a Block, while its declarations model a voxel.
+    if (
+      hit ? !sameCell((hit as { position?: Vec3 }).position ?? hit, target) : block.name !== "wheat"
+    )
+      return false;
+    return loadedRay(bot, eyes, direction, target);
+  };
+  if (locked) return sameCell(locked.floored(), target) && reaches(locked) ? locked : undefined;
+  if (reaches(center)) return center;
+  if (!isOreBlock(block.name)) return;
+  // Center first, then the facing surfaces. Try their edges and corners
+  // only if every midpoint missed. At most 1 + 3 * 9 rays for a hidden ore.
+  const faces: { point: Pos; u: keyof Vec3; v: keyof Vec3 }[] = [];
+  for (const [axis, u, v] of faceAxes) {
+    const offset = eyes[axis] - center[axis];
+    if (Math.abs(offset) <= 0.5) continue;
+    const face = center.clone();
+    face[axis] += Math.sign(offset) * 0.48;
+    if (reaches(face)) return face;
+    faces.push({ point: face, u, v });
+  }
+  for (const { point, u, v } of faces) {
+    for (const du of samples)
+      for (const dv of samples) {
+        if (!du && !dv) continue;
+        const aim = point.clone();
+        aim[u] += du;
+        aim[v] += dv;
+        if (reaches(aim)) return aim;
+      }
+  }
+}
+
+export function visibleTarget(bot: Bot, target: Vec3): boolean {
+  return !!visibleTargetAim(bot, target);
 }

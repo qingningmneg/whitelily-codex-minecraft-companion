@@ -7251,6 +7251,147 @@ describe("MineflayerAdapter", () => {
       return { bot, sdk, adapter, ore, run, packets, transport, owner };
     }
 
+    // Translate the cave into two loaded 1.21.5 chunks. The right ore hides
+    // the left one's center but leaves its front face exposed.
+    async function obliqueVein() {
+      const f = await fixture();
+      const require = createRequire(import.meta.url);
+      const World = require("prismarine-world")(f.sdk.registry);
+      const Chunk = require("prismarine-chunk")(f.sdk.registry);
+      const world = new World().sync;
+      for (const z of [-1, 0])
+        world.setColumn(0, z, new Chunk({ minY: -64, worldHeight: 384 }), false);
+      const left = f.ore.position;
+      const right = left.offset(1, 0, 0);
+      for (const p of [left, right]) world.setBlockStateId(p, f.ore.stateId);
+      const feet: Vec3 = left.offset(2.403, 0, -1.029);
+      f.bot.entity.position = feet;
+      f.bot.blockAt.mockImplementation((p) => world.getBlock(p));
+      f.bot.world.raycast.mockImplementation(world.raycast.bind(world));
+      const eyes = feet.offset(0, 1.62, 0);
+      const firstHit = (point: Vec3) => {
+        const delta = point.minus(eyes);
+        return world.raycast(eyes, delta.scaled(1 / delta.norm()), delta.norm())?.position;
+      };
+      return { ...f, left, right, world, firstHit };
+    }
+
+    it("collects nearby loaded ore independently of the broad search page", async () => {
+      const f = await obliqueVein();
+      const calls = f.bot.blockAt.mock.calls.length;
+      const ores = f.adapter.nearbyOreBlocks();
+      expect(ores.map((b) => b.position)).toEqual([f.left, f.right]);
+      expect(f.bot.blockAt.mock.calls.length - calls).toBeLessThan(1000);
+      expect(f.packets()).toEqual([]);
+    });
+
+    it("only identifies the bot when the live SDK registry contains that exact player object", async () => {
+      const { bot, adapter } = await fixture();
+      const own = Object.assign(bot.entity, { id: 18, name: "player", type: "player" });
+      expect(adapter.currentBotEntityId()).toBeUndefined();
+      bot.entities["18"] = { ...own };
+      expect(adapter.currentBotEntityId()).toBeUndefined();
+      bot.entities["18"] = own;
+      expect(adapter.currentBotEntityId()).toBe(18);
+      expect((await adapter.snapshot("TestOwner")).nearbyEntities).toContainEqual({
+        id: 18,
+        kind: "player",
+        position: own.position,
+      });
+      delete bot.entities["18"];
+      expect(adapter.currentBotEntityId()).toBeUndefined();
+    });
+
+    it("targets an exposed ore face when the neighboring ore hides its center", async () => {
+      const f = await obliqueVein();
+      expect(f.firstHit(f.left.offset(0.5, 0.5, 0.5))).toEqual(f.right);
+      expect(f.adapter.canSeeTarget(f.right)).toBe(true);
+      expect(f.adapter.canSeeTarget(f.left)).toBe(true);
+      await f.run("iron_pickaxe");
+      expect(f.bot.lookAt).toHaveBeenCalledOnce();
+      expect(f.firstHit(f.sdk.lookAt.mock.calls[0][0])).toEqual(f.left);
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:2"]);
+    });
+
+    // Relative offsets of the visible top strip recorded at a natural deep gold vein.
+    // Replay ray hits only. No world coordinates or saved chunks enter the suite.
+    async function exposedGold() {
+      const f = await fixture("iron_pickaxe", "deepslate_gold_ore");
+      const target = f.ore.position as Vec3;
+      f.bot.entity.position = target.offset(1.528, 1, 3.377);
+      const blocker = { position: target.offset(1, 1, 2) };
+      const corner = target.offset(0.1, 0.98, 0.9);
+      const ray = (origin: Vec3, dir: Vec3, range: number) =>
+        origin.plus(dir.scaled(range)).distanceTo(corner) < 1e-6 ? f.ore : blocker;
+      f.sdk.world.raycast.mockImplementation(ray);
+      return { ...f, target, corner, blocker };
+    }
+
+    it("uses a visible gold corner with bounded rays and rechecks the exact aim", async () => {
+      const f = await exposedGold();
+      expect(f.adapter.canSeeTarget(f.target)).toBe(true);
+      expect(f.bot.world.raycast.mock.calls.length).toBeLessThanOrEqual(28);
+      await f.run("iron_pickaxe");
+      expect(f.sdk.lookAt.mock.calls[0][0].distanceTo(f.corner)).toBeLessThan(1e-6);
+      expect(f.packets()).toEqual(["hand:0", "dig:0", "dig:2"]);
+    });
+
+    it("does not switch to another visible point after the approved corner is lost", async () => {
+      const f = await exposedGold();
+      f.bot.lookAt.mockImplementationOnce(async () => {
+        f.sdk.world.raycast.mockImplementation((origin: Vec3, dir: Vec3, range: number) =>
+          origin.plus(dir.scaled(range)).distanceTo(f.corner) < 1e-6 ? f.blocker : f.ore,
+        );
+      });
+      await expect(f.run("iron_pickaxe")).rejects.toThrow("out of reach");
+      expect(f.bot.lookAt).toHaveBeenCalledOnce();
+      expect(f.packets()).toEqual([]);
+    });
+
+    it("rejects a corner hit across a missing cell between two legacy ray samples", async () => {
+      const f = await exposedGold();
+      const missing = f.target.offset(0, 2, 2);
+      f.sdk.blockAt.mockImplementation((point: Vec3) => (point.equals(missing) ? null : f.ore));
+      expect(f.adapter.canSeeTarget(f.target)).toBe(false);
+      await expect(f.run("iron_pickaxe")).rejects.toThrow("out of reach");
+      expect(f.packets()).toEqual([]);
+    });
+
+    it("bounds fully blocked probes and never samples a non-ore corner", async () => {
+      const f = await exposedGold();
+      f.bot.world.raycast.mockReturnValue(f.blocker);
+      expect(f.adapter.canSeeTarget(f.target)).toBe(false);
+      expect(f.bot.world.raycast.mock.calls.length).toBeLessThanOrEqual(28);
+      f.bot.world.raycast.mockClear();
+      f.bot.blockAt.mockReturnValue({ ...f.ore, name: "deepslate" });
+      expect(f.adapter.canSeeTarget(f.target)).toBe(false);
+      expect(f.bot.world.raycast).toHaveBeenCalledOnce();
+    });
+
+    it.each(["wall", "unknown", "range"] as const)(
+      "does not target oblique ore through a %s boundary",
+      async (reason) => {
+        const f = await obliqueVein();
+        if (reason === "wall")
+          for (const offset of [
+            [0, 0, -1],
+            [0, 1, 0],
+          ])
+            f.world.setBlockStateId(
+              f.left.offset(...offset),
+              f.sdk.registry.blocksByName.stone.defaultState,
+            );
+        if (reason === "unknown")
+          f.bot.blockAt.mockImplementation((p) =>
+            (p as Vec3).z === 0 ? null : f.world.getBlock(p),
+          );
+        if (reason === "range") f.bot.entity.position = f.left.offset(0.5, 0, -4.5);
+        expect(f.adapter.canSeeTarget(f.left)).toBe(false);
+        await expect(f.run("iron_pickaxe")).rejects.toThrow("out of reach");
+        expect(f.packets()).toEqual([]);
+      },
+    );
+
     it.each(["start", "swing"])(
       "handles a synchronous owner stop during the first %s callback",
       async (stage) => {
@@ -7573,10 +7714,10 @@ describe("MineflayerAdapter", () => {
           ? { name: "iron_ore", type: 15, boundingBox: "block", position: v }
           : read(v),
       );
-      bot.world.raycast
-        .mockReturnValueOnce({ position: cell(1) })
-        .mockReturnValueOnce({ position: cell(2) });
+      // Keep the wall in place for all rays in the first visibility probe.
+      bot.world.raycast.mockReturnValue({ position: cell(1) });
       expect(adapter.canSeeTarget(cell(2))).toBe(false);
+      bot.world.raycast.mockReturnValue({ position: cell(2) });
       expect(adapter.canSeeTarget(cell(2))).toBe(true);
       bot.blockAt.mockReturnValue(null);
       expect(adapter.canSeeTarget(cell(2))).toBe(false);

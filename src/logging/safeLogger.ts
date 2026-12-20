@@ -1,17 +1,8 @@
-import { appendFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { RotatingLogFile } from "./rotatingLogFile.js";
 import { redactPublicText, redactSecrets } from "../memory/redaction.js";
 
-const writeQueues = new Map<string, Promise<unknown>>();
-
-function serializeByPath<T>(path: string, operation: () => Promise<T>): Promise<T> {
-  const previous = writeQueues.get(path) ?? Promise.resolve();
-  const current = previous.catch(() => undefined).then(operation);
-  writeQueues.set(path, current);
-  return current.finally(() => {
-    if (writeQueues.get(path) === current) writeQueues.delete(path);
-  });
-}
+export const COMPANION_LOG_MAX_BYTES = 5 * 1024 * 1024;
+export const COMPANION_LOG_RETAINED_FILES = 5;
 
 function isFullChatField(key: string): boolean {
   const normalized = key.replace(/[^a-z0-9]/gi, "").toLocaleLowerCase();
@@ -71,7 +62,15 @@ function safeEvent(event: string): string {
 }
 
 export class SafeLogger {
-  constructor(private readonly path: string) {}
+  readonly #file: RotatingLogFile;
+
+  constructor(path: string, options: { maxBytes?: number; retainedFiles?: number } = {}) {
+    this.#file = new RotatingLogFile(path, {
+      maxBytes: options.maxBytes ?? COMPANION_LOG_MAX_BYTES,
+      retainedFiles: options.retainedFiles ?? COMPANION_LOG_RETAINED_FILES,
+      durable: false,
+    });
+  }
 
   info(event: string, fields: Record<string, unknown> = {}): Promise<void> {
     return this.write("info", event, fields);
@@ -86,18 +85,21 @@ export class SafeLogger {
     event: string,
     fields: Record<string, unknown>,
   ): Promise<void> {
-    return serializeByPath(this.path, async () => {
-      await mkdir(dirname(this.path), { recursive: true });
-      const safeFields = JSON.parse(
-        redactSecrets(JSON.stringify(sanitizeLogValue(fields))),
-      ) as Record<string, unknown>;
-      const line = JSON.stringify({
-        ...safeFields,
-        at: new Date().toISOString(),
-        level,
-        event: safeEvent(event),
+    return this.#file
+      .append(() => {
+        const safeFields = JSON.parse(
+          redactSecrets(JSON.stringify(sanitizeLogValue(fields))),
+        ) as Record<string, unknown>;
+        const line = JSON.stringify({
+          ...safeFields,
+          at: new Date().toISOString(),
+          level,
+          event: safeEvent(event),
+        });
+        return line + "\n";
+      })
+      .catch(() => {
+        throw new Error("log append failed");
       });
-      await appendFile(this.path, `${line}\n`, "utf8");
-    });
   }
 }

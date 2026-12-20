@@ -20,12 +20,17 @@ import java.util.jar.JarFile;
 import java.util.stream.Collectors;
 
 final class BridgeJarContractAssertions {
-  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
+  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.3.0.jar";
   private static final List<String> ORDERED_ENTRIES =
       List.of(
           "META-INF/MANIFEST.MF",
           "LICENSE",
           "META-INF/",
+          "assets/",
+          "assets/whitelily_bridge/",
+          "assets/whitelily_bridge/lang/",
+          "assets/whitelily_bridge/lang/en_us.json",
+          "assets/whitelily_bridge/lang/zh_cn.json",
           "fabric.mod.json",
           "io/",
           "io/github/",
@@ -66,7 +71,33 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/CraftTransferLedger.class",
           "io/github/whitelily/bridge/HandshakeProof.class",
           "io/github/whitelily/bridge/HandshakeProofSlot.class",
+          "io/github/whitelily/bridge/OreFocusClient$Camera.class",
+          "io/github/whitelily/bridge/OreFocusClient$Status.class",
+          "io/github/whitelily/bridge/OreFocusClient.class",
+          "io/github/whitelily/bridge/OreFocusCrystalBuffer.class",
+          "io/github/whitelily/bridge/OreFocusLayout$Anchor.class",
+          "io/github/whitelily/bridge/OreFocusLayout$Badge.class",
+          "io/github/whitelily/bridge/OreFocusLayout.class",
+          "io/github/whitelily/bridge/OreFocusRenderer$1.class",
+          "io/github/whitelily/bridge/OreFocusRenderer.class",
+          "io/github/whitelily/bridge/OreFreeze$Anchor.class",
+          "io/github/whitelily/bridge/OreFreeze$BreakState.class",
+          "io/github/whitelily/bridge/OreFreeze$Claim$State.class",
+          "io/github/whitelily/bridge/OreFreeze$Claim.class",
+          "io/github/whitelily/bridge/OreFreeze$Hold.class",
+          "io/github/whitelily/bridge/OreFreeze$ListenerState.class",
+          "io/github/whitelily/bridge/OreFreeze$Recovery.class",
+          "io/github/whitelily/bridge/OreFreeze.class",
           "io/github/whitelily/bridge/OreLoot.class",
+          "io/github/whitelily/bridge/OreReview$Display.class",
+          "io/github/whitelily/bridge/OreReview$Frame.class",
+          "io/github/whitelily/bridge/OreReview$Lease.class",
+          "io/github/whitelily/bridge/OreReview.class",
+          "io/github/whitelily/bridge/OreReviewNetworking$Offer.class",
+          "io/github/whitelily/bridge/OreReviewNetworking$Session.class",
+          "io/github/whitelily/bridge/OreReviewNetworking.class",
+          "io/github/whitelily/bridge/OreReviewPayload$Request.class",
+          "io/github/whitelily/bridge/OreReviewPayload.class",
           "io/github/whitelily/bridge/PendingProfileApprovalSlot$Candidate.class",
           "io/github/whitelily/bridge/PendingProfileApprovalSlot.class",
           "io/github/whitelily/bridge/ResourceEvidenceAdmission$Bucket.class",
@@ -109,6 +140,16 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/mixin/BlockOreLootMixin.class",
           "io/github/whitelily/bridge/mixin/ConnectionMixin.class",
           "io/github/whitelily/bridge/mixin/MinecraftServerMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFocusGuiMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFocusKeyboardMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFocusLocalPlayerMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFocusMinecraftMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFocusMouseMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFreezeEntityMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFreezeGameModeMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFreezeListenerMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFreezePlayerMixin.class",
+          "io/github/whitelily/bridge/mixin/OreFreezeTickRateMixin.class",
           "io/github/whitelily/bridge/mixin/PlayerListMixin.class",
           "io/github/whitelily/bridge/mixin/RegistrySyncManagerMixin.class",
           "io/github/whitelily/bridge/mixin/ResultSlotMixin.class",
@@ -152,6 +193,7 @@ final class BridgeJarContractAssertions {
       assertExactDosTimestamps(jarPath);
       assertArrayEquals(EXACT_MANIFEST, readBytes(jar, "META-INF/MANIFEST.MF"), "manifest bytes");
 
+      assertReviewLanguages(jar);
       JsonObject metadata = json(jar, "fabric.mod.json");
       assertEquals(
           Set.of(
@@ -166,7 +208,7 @@ final class BridgeJarContractAssertions {
           metadata.keySet());
       assertEquals(1, metadata.get("schemaVersion").getAsInt());
       assertEquals("whitelily_bridge", metadata.get("id").getAsString());
-      assertEquals("0.2.4", metadata.get("version").getAsString());
+      assertEquals("0.3.0", metadata.get("version").getAsString());
       assertEquals(
           metadata.get("version").getAsString(),
           BridgePresencePublisher.BRIDGE_VERSION,
@@ -203,6 +245,16 @@ final class BridgeJarContractAssertions {
               "ConnectionMixin",
               "AbstractContainerMenuMixin",
               "BlockOreLootMixin",
+              "OreFocusGuiMixin",
+              "OreFocusKeyboardMixin",
+              "OreFocusLocalPlayerMixin",
+              "OreFocusMinecraftMixin",
+              "OreFocusMouseMixin",
+              "OreFreezeEntityMixin",
+              "OreFreezeGameModeMixin",
+              "OreFreezeListenerMixin",
+              "OreFreezePlayerMixin",
+              "OreFreezeTickRateMixin",
               "ResultSlotMixin",
               "RegistrySyncManagerMixin",
               "ServerHandshakePacketListenerImplMixin",
@@ -227,6 +279,15 @@ final class BridgeJarContractAssertions {
               "io/github/whitelily/bridge/mixin/BlockOreLootMixin",
               "io/github/whitelily/bridge/mixin/ResultSlotMixin",
               "io/github/whitelily/bridge/mixin/ConnectionMixin",
+              "io/github/whitelily/bridge/mixin/OreFocusGuiMixin",
+              "io/github/whitelily/bridge/mixin/OreFocusKeyboardMixin",
+              "io/github/whitelily/bridge/mixin/OreFocusLocalPlayerMixin",
+              "io/github/whitelily/bridge/mixin/OreFocusMinecraftMixin",
+              "io/github/whitelily/bridge/mixin/OreFocusMouseMixin",
+              "io/github/whitelily/bridge/mixin/OreFreezeEntityMixin",
+              "io/github/whitelily/bridge/mixin/OreFreezeListenerMixin",
+              "io/github/whitelily/bridge/mixin/OreFreezePlayerMixin",
+              "io/github/whitelily/bridge/mixin/OreFreezeTickRateMixin",
               "io/github/whitelily/bridge/mixin/PlayerListMixin",
               "io/github/whitelily/bridge/mixin/ServerCommonPacketListenerImplAccessor",
               "io/github/whitelily/bridge/mixin/ServerGamePacketListenerImplMixin",
@@ -234,6 +295,33 @@ final class BridgeJarContractAssertions {
               "io/github/whitelily/bridge/mixin/ServerHandshakePacketListenerImplMixin",
               "io/github/whitelily/bridge/mixin/ServerLoginPacketListenerImplMixin"),
           mappings.keySet());
+      assertReviewMappings(mappings, "OreFocusGuiMixin", java.util.Map.of(
+          "render", "Lnet/minecraft/class_329;method_1753(Lnet/minecraft/class_332;Lnet/minecraft/class_9779;)V"));
+      assertReviewMappings(mappings, "OreFocusKeyboardMixin", java.util.Map.of(
+          "keyPress", "Lnet/minecraft/class_309;method_1466(JIIII)V"));
+      assertReviewMappings(mappings, "OreFocusLocalPlayerMixin", java.util.Map.of(
+          "tick", "Lnet/minecraft/class_746;method_5773()V"));
+      assertReviewMappings(mappings, "OreFocusMinecraftMixin", java.util.Map.of(
+          "handleKeybinds", "Lnet/minecraft/class_310;method_1508()V",
+          "pauseGame", "Lnet/minecraft/class_310;method_20539(Z)V",
+          "setWindowActive", "Lnet/minecraft/class_310;method_15995(Z)V"));
+      assertReviewMappings(mappings, "OreFocusMouseMixin", java.util.Map.of(
+          "grabMouse", "Lnet/minecraft/class_312;method_1612()V",
+          "onPress", "Lnet/minecraft/class_312;method_1601(JIII)V",
+          "onScroll", "Lnet/minecraft/class_312;method_1598(JDD)V"));
+      assertReviewMappings(mappings, "OreFreezeEntityMixin", java.util.Map.of(
+          "isEntityFrozen(Lnet/minecraft/world/entity/Entity;)Z", "Lnet/minecraft/class_8921;method_54746(Lnet/minecraft/class_1297;)Z"));
+      assertReviewMappings(mappings, "OreFreezeListenerMixin", java.util.Map.of(
+          "shouldHandleMessage(Lnet/minecraft/network/protocol/Packet;)Z", "Lnet/minecraft/class_3244;method_52413(Lnet/minecraft/class_2596;)Z"));
+      assertReviewMappings(mappings, "OreFreezePlayerMixin", java.util.Map.of(
+          "doTick()V", "Lnet/minecraft/class_3222;method_14226()V",
+          "hurtServer(Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/world/damagesource/DamageSource;F)Z", "Lnet/minecraft/class_3222;method_64397(Lnet/minecraft/class_3218;Lnet/minecraft/class_1282;F)Z",
+          "tick()V", "Lnet/minecraft/class_3222;method_5773()V"));
+      assertReviewMappings(mappings, "OreFreezeTickRateMixin", java.util.Map.of(
+          "requestGameToSprint(I)Z", "Lnet/minecraft/class_8915;method_54677(I)Z",
+          "setFrozen(Z)V", "Lnet/minecraft/class_8915;method_54675(Z)V",
+          "setTickRate(F)V", "Lnet/minecraft/class_8915;method_54671(F)V",
+          "stepGameIfPaused(I)Z", "Lnet/minecraft/class_8915;method_54672(I)Z"));
       String ore = "io/github/whitelily/bridge/mixin/BlockOreLootMixin";
       String loot = "Lnet/minecraft/world/level/block/Block;getDrops(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/server/level/ServerLevel;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)Ljava/util/List;";
       String drop = "dropResources(Lnet/minecraft/world/level/block/state/BlockState;Lnet/minecraft/world/level/Level;Lnet/minecraft/core/BlockPos;Lnet/minecraft/world/level/block/entity/BlockEntity;Lnet/minecraft/world/entity/Entity;Lnet/minecraft/world/item/ItemStack;)V";
@@ -369,6 +457,41 @@ final class BridgeJarContractAssertions {
       assertFalse(entry.endsWith(".jar"), "nested dependency JAR: " + entry);
     }
   }
+  private static void assertReviewMappings(JsonObject mappings, String mixin,
+      java.util.Map<String, String> expected) {
+    String owner = "io/github/whitelily/bridge/mixin/" + mixin;
+    assertEquals(expected.keySet(), mappings.getAsJsonObject(owner).keySet(), mixin + " mapping keys");
+    for (var entry : expected.entrySet()) {
+      assertEquals(entry.getValue(), mapping(mappings, owner, entry.getKey()), mixin + " refmap");
+    }
+  }
+
+  private static void assertReviewLanguages(JarFile jar) throws Exception {
+    Set<String> keys = Set.of("key.whitelily.compare", "key.whitelily.previous", "key.whitelily.next",
+        "whitelily.review.checking", "whitelily.review.paused", "whitelily.review.running",
+        "whitelily.review.mixed", "whitelily.review.title", "whitelily.review.compare",
+        "whitelily.review.focus", "whitelily.review.cycle", "whitelily.review.choice",
+        "whitelily.review.releaseFocus", "whitelily.review.releaseTerrain",
+        "whitelily.review.turn", "whitelily.review.behind",
+        "whitelily.review.cancel");
+    for (String lang : List.of("zh_cn", "en_us")) {
+      JsonObject labels = json(jar, "assets/whitelily_bridge/lang/" + lang + ".json");
+      assertEquals(keys, labels.keySet(), lang + " ore review language keys");
+      for (String key : keys) {
+        String text = labels.get(key).getAsString();
+        assertFalse(text.isBlank(), key);
+        int placeholders = switch (key) {
+          case "whitelily.review.title", "whitelily.review.cycle" -> 2;
+          case "whitelily.review.compare", "whitelily.review.focus", "whitelily.review.choice",
+              "whitelily.review.releaseFocus", "whitelily.review.releaseTerrain" -> 1;
+          default -> 0;
+        };
+        assertEquals(placeholders, text.split("%s", -1).length - 1, key + " format");
+      }
+      assertFalse(labels.get("whitelily.review.paused").equals(labels.get("whitelily.review.running")));
+    }
+  }
+
   private static void assertCraftMappings(JsonObject mappings, String mixin, java.util.Map<String, String> expected) {
     String owner = "io/github/whitelily/bridge/mixin/" + mixin;
     assertEquals(expected.keySet(), mappings.getAsJsonObject(owner).keySet(), "craft mapping keys");

@@ -1,12 +1,13 @@
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DiagnosticPreview } from "../../../../src/desktop/desktopProtocol.js";
 import type { WhiteLilyTask5Api } from "../desktopApi.js";
 import type { RuntimeActionQueueProjection } from "../../../../src/runtime/runtimeEvents.js";
 import { DiagnosticsPage } from "./DiagnosticsPage.js";
 
 function api(
-  errorCode = "missing_tools",
+  errorCode: DiagnosticPreview["actionCapability"]["errorCode"] = "missing_tools",
   actionQueue: RuntimeActionQueueProjection = {
     goal: "制作面包",
     items: [
@@ -37,8 +38,9 @@ function api(
       runtimeListeners.add(listener);
       return () => runtimeListeners.delete(listener);
     }),
-    previewDiagnostics: vi.fn(async () => ({
+    previewDiagnostics: vi.fn(async (): Promise<DiagnosticPreview> => ({
       exportId: "diagnostic_1234567890",
+      release: "R29.3",
       actionCapability: {
         workspaceVersion: "workspace-1",
         state: "failed" as const,
@@ -49,6 +51,7 @@ function api(
       files: [
         { logicalName: "app-version.json", size: 24, redactions: 0 },
         { logicalName: "app-log.jsonl", size: 640, redactions: 7 },
+        { logicalName: "issue-summary.json", size: 192, redactions: 0 },
       ],
       omitted: ["authentication-data", "complete-memories", "raw-chat"],
     })),
@@ -71,6 +74,7 @@ describe("DiagnosticsPage", () => {
     render(<DiagnosticsPage api={desktopApi} locale="en" />);
 
     expect(await screen.findByRole("heading", { name: "Logs & diagnostics" })).toBeTruthy();
+    expect(await screen.findByText("R29.3")).toBeTruthy();
     expect(screen.getByText("app-version.json")).toBeTruthy();
     expect(screen.getByText("app-log.jsonl")).toBeTruthy();
     expect(screen.getByText("7 redactions")).toBeTruthy();
@@ -100,6 +104,115 @@ describe("DiagnosticsPage", () => {
     render(<DiagnosticsPage api={api()} locale="zh-CN" />);
     expect(await screen.findByRole("heading", { name: "日志与诊断" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "导出诊断包" })).toBeTruthy();
+  });
+
+  it("keeps only structured issue choices and invalidates the previous preview before saving", async () => {
+    const desktopApi = api();
+    const user = userEvent.setup();
+    const initial = await desktopApi.previewDiagnostics();
+    desktopApi.previewDiagnostics.mockClear();
+    desktopApi.previewDiagnostics.mockResolvedValueOnce(initial).mockResolvedValueOnce({
+      ...initial,
+      exportId: "diagnostic_9876543210",
+    });
+    render(<DiagnosticsPage api={desktopApi} locale="zh-CN" />);
+    await screen.findByText("issue-summary.json");
+    expect(document.body.textContent).toMatch(/1 MiB/);
+    expect(document.body.textContent).toMatch(/模型服务商、任务限额和耗时/);
+    expect(document.body.textContent).toMatch(/预览时间/);
+    expect(document.body.textContent).toMatch(/真实姓名/);
+    expect(document.body.textContent).toMatch(/坐标/);
+    expect(document.body.textContent).toMatch(/密钥/);
+    expect(desktopApi.exportDiagnostics).not.toHaveBeenCalled();
+    await user.selectOptions(screen.getByRole("combobox", { name: "问题类别" }), "mining");
+    expect(screen.queryByText("issue-summary.json")).toBeNull();
+    expect(screen.queryByRole("button", { name: "导出诊断包" })).toBeNull();
+    await user.selectOptions(screen.getByRole("combobox", { name: "具体现象" }), "missing_preview");
+    await user.selectOptions(screen.getByRole("combobox", { name: "出现频率" }), "sometimes");
+    expect(desktopApi.previewDiagnostics).toHaveBeenCalledTimes(1);
+    await user.click(screen.getByRole("button", { name: "刷新预览" }));
+    await screen.findByText("issue-summary.json");
+    expect(desktopApi.previewDiagnostics).toHaveBeenLastCalledWith({
+      area: "mining",
+      symptom: "missing_preview",
+      frequency: "sometimes",
+    });
+    expect(desktopApi.exportDiagnostics).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "导出诊断包" }));
+    await waitFor(() =>
+      expect(desktopApi.exportDiagnostics).toHaveBeenCalledWith("diagnostic_9876543210"),
+    );
+    expect(screen.queryByRole("textbox")).toBeNull();
+  });
+
+  it("never enables an older preview after a draft change or a late response", async () => {
+    const desktopApi = api();
+    const user = userEvent.setup();
+    const initial = await desktopApi.previewDiagnostics();
+    let finish!: (preview: typeof initial) => void;
+    desktopApi.previewDiagnostics.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    render(<DiagnosticsPage api={desktopApi} locale="en" />);
+    await user.selectOptions(screen.getByRole("combobox", { name: "Problem area" }), "performance");
+    await act(async () => finish(initial));
+    expect(screen.queryByRole("button", { name: "Export diagnostics" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Refresh preview" }));
+    expect(desktopApi.previewDiagnostics).toHaveBeenLastCalledWith({
+      area: "performance",
+      frequency: "unknown",
+    });
+    await user.selectOptions(screen.getByRole("combobox", { name: "Problem area" }), "");
+    await user.click(screen.getByRole("button", { name: "Refresh preview" }));
+    expect(desktopApi.previewDiagnostics).toHaveBeenLastCalledWith();
+    expect(desktopApi.exportDiagnostics).not.toHaveBeenCalled();
+  });
+
+  it("keeps the preview after cancellation and suppresses private errors on export failure", async () => {
+    const desktopApi = api();
+    const user = userEvent.setup();
+    desktopApi.exportDiagnostics = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "cancelled" })
+      .mockRejectedValueOnce(new Error("private-file-secret"));
+    render(<DiagnosticsPage api={desktopApi} locale="en" />);
+    await user.click(await screen.findByRole("button", { name: "Export diagnostics" }));
+    expect(await screen.findByText("Diagnostic export cancelled")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Export diagnostics" }));
+    await screen.findByRole("button", { name: "Refresh preview" });
+    expect(screen.queryByText(/private-file-secret/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Export diagnostics" })).toBeNull();
+  });
+
+  it("disables edits and repeat exports while the local save dialog is open", async () => {
+    const desktopApi = api();
+    const user = userEvent.setup();
+    let finish!: () => void;
+    desktopApi.exportDiagnostics.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ status: "saved" });
+        }),
+    );
+    render(<DiagnosticsPage api={desktopApi} locale="en" />);
+    await user.click(await screen.findByRole("button", { name: "Export diagnostics" }));
+    const button = screen.getByRole("button", { name: "Saving diagnostics" });
+    expect(button.hasAttribute("disabled")).toBe(true);
+    expect(screen.getByRole("button", { name: "Refresh preview" }).hasAttribute("disabled")).toBe(
+      true,
+    );
+    for (const field of screen.getAllByRole("combobox"))
+      expect(field.hasAttribute("disabled")).toBe(true);
+    await user.click(button);
+    expect(desktopApi.exportDiagnostics).toHaveBeenCalledOnce();
+    await act(async () => finish());
+    await screen.findByText("Diagnostic archive saved");
+    expect(screen.queryByRole("button", { name: "Export diagnostics" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Refresh preview" }));
+    expect(await screen.findByRole("button", { name: "Export diagnostics" })).toBeTruthy();
   });
 
   it("renders bounded action health and a localized recovery message without private details", async () => {
@@ -197,7 +310,7 @@ describe("DiagnosticsPage", () => {
       "MINECRAFT_BRIDGE_REJECTED",
       "WhiteLily Bridge rejected the connection. Check the component, then restart Minecraft.",
     ],
-  ])("renders bounded recovery for %s", async (errorCode, stableCode, recoveryMessage) => {
+  ] as const)("renders bounded recovery for %s", async (errorCode, stableCode, recoveryMessage) => {
     render(<DiagnosticsPage api={api(errorCode)} locale="en" />);
 
     expect(await screen.findByText(stableCode)).toBeTruthy();

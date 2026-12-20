@@ -10,6 +10,7 @@ import type {
   WhiteLilyDesktopApi,
 } from "./desktopApi";
 import type { Locale, MessageKey } from "./i18n/messageKeys";
+import { translate } from "./i18n/translator";
 import { HomePage } from "./pages/HomePage";
 import { DiagnosticsPage } from "./pages/DiagnosticsPage";
 import { MemoryPage } from "./pages/MemoryPage";
@@ -32,6 +33,7 @@ function App({ api }: AppProps) {
   const [locale, setLocale] = useState<Locale>(() => readOnboardingLocale());
   const [phase, setPhase] = useState<"checking" | "onboarding" | "main">("checking");
   const [setupDeferred, setSetupDeferred] = useState(false);
+  const [setupDiagnostics, setSetupDiagnostics] = useState(false);
   const [automaticConnectionAllowed, setAutomaticConnectionAllowed] = useState(true);
   const [connectionGeneration, setConnectionGeneration] = useState(0);
   const [route, setRoute] = useState<AppRoute>("home");
@@ -193,6 +195,13 @@ function App({ api }: AppProps) {
             </div>
           </div>
           <div className="onboarding-topbar-actions">
+            <button
+              className="secondary-button"
+              type="button"
+              onClick={() => setSetupDiagnostics((shown) => !shown)}
+            >
+              {translate(locale, setupDiagnostics ? "diagnostics.backToSetup" : "nav.diagnostics")}
+            </button>
             <ApplicationExitButton api={desktopApi} locale={locale} />
             <button
               className="locale-button onboarding-locale-button"
@@ -204,33 +213,37 @@ function App({ api }: AppProps) {
             </button>
           </div>
         </header>
-        <OnboardingPage
-          key={connectionGeneration}
-          api={desktopApi}
-          locale={locale}
-          active
-          automaticConnectionAllowed={automaticConnectionAllowed}
-          connectionIsCurrent={connectionIsCurrent}
-          onReady={(snapshot, allowStopped) => {
-            if (!connectionIsCurrent()) return;
-            if (
-              allowStopped &&
-              (!connectionIsCurrent(snapshot.revision) ||
-                !isAuthorityFreeTerminalRuntimeSnapshot(snapshot))
-            )
-              return;
-            startupDecided.current = true;
-            if (allowStopped === true || snapshot.lifecycle === "running") {
-              setSetupDeferred(allowStopped === true);
-              if (allowStopped) setAutomaticConnectionAllowed(false);
-              setRoute("home");
-              setActiveNavigation("nav.home");
-              setPhase("main");
-            } else {
-              enterOnboarding();
-            }
-          }}
-        />
+        {setupDiagnostics ? (
+          <DiagnosticsPage api={task5Api} locale={locale} />
+        ) : (
+          <OnboardingPage
+            key={connectionGeneration}
+            api={desktopApi}
+            locale={locale}
+            active
+            automaticConnectionAllowed={automaticConnectionAllowed}
+            connectionIsCurrent={connectionIsCurrent}
+            onReady={(snapshot, allowStopped) => {
+              if (!connectionIsCurrent()) return;
+              if (
+                allowStopped &&
+                (!connectionIsCurrent(snapshot.revision) ||
+                  !isAuthorityFreeTerminalRuntimeSnapshot(snapshot))
+              )
+                return;
+              startupDecided.current = true;
+              if (allowStopped === true || snapshot.lifecycle === "running") {
+                setSetupDeferred(allowStopped === true);
+                if (allowStopped) setAutomaticConnectionAllowed(false);
+                setRoute("home");
+                setActiveNavigation("nav.home");
+                setPhase("main");
+              } else {
+                enterOnboarding();
+              }
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -251,7 +264,7 @@ function App({ api }: AppProps) {
           if (!ownerDialogOpen) updateLocale(nextLocale);
         }}
       />
-      {route === "home" || phase === "checking" ? (
+      {route === "home" || (phase === "checking" && route !== "diagnostics") ? (
         <HomePage
           api={desktopApi}
           locale={locale}
@@ -274,6 +287,11 @@ function App({ api }: AppProps) {
         <DiagnosticsPage api={task5Api} locale={locale} />
       ) : (
         <SettingsPage
+          onOpenDiagnostics={() => {
+            if (ownerDialogOpen) return;
+            setActiveNavigation("nav.diagnostics");
+            setRoute("diagnostics");
+          }}
           api={task5Api}
           locale={locale}
           ownerIdentity={ownerIdentity}

@@ -2,6 +2,7 @@ import { setTimeout as waitForRecall } from "node:timers/promises";
 import { NavigationFailures, recallFailureMessage, requiresWalking } from "./ownerRecall.js";
 import {
   gameModelNotice,
+  modelIssueSchema,
   modelProvider,
   ModelTransportError,
   networkReason,
@@ -30,6 +31,7 @@ import {
 import { loggingActions, requestsLogging, runOwnerLogging } from "./ownerLogging.js";
 import { LoggingConsent } from "./loggingConsent.js";
 import { miningRequest, mineAssent, runOwnerMining } from "./ownerMining.js";
+import { supportTrace } from "../diagnostics/supportEvents.js";
 import { observeBlockConfirmations } from "./blockConfirmationPreview.js";
 import { followActions, ownerFollowCommand, runOwnerFollow } from "./ownerFollow.js";
 import {
@@ -212,6 +214,8 @@ const recoveryRepairPrompt = [
   repairPrompt,
   "Recovery turns do not authorize Minecraft tools.",
   "Do not call any minecraft_ tool during recovery.",
+  "禁止调用工具、继续任务或写入记忆。只返回下方这一行 JSON，不要添加说明。",
+  '{"reply":"","proactiveKind":null,"task":null,"memoryCandidates":[]}',
 ].join("\n");
 const autonomousRepairPrompt = [
   repairPrompt,
@@ -575,6 +579,7 @@ export interface CompanionServiceDependencies {
   requestedTaskLimits?: Partial<TaskLimits>;
   readTaskLimitPreferences?: () => Promise<Partial<TaskLimits>>;
   readOreRevealTenths?: () => Promise<number>;
+  readOreReview?: () => Promise<import("../minecraft/orePreviewTiming.js").OreReviewOptions>;
   logger?: Pick<SafeLogger, "error"> & Partial<Pick<SafeLogger, "info">>;
   setTimer?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -1037,6 +1042,7 @@ export class CompanionService {
   private selectedReasoningEffort: string | undefined;
   private codexHealthy = true;
   private codexUnhealthyReason: CodexUnhealthyReason | null = null;
+  private nextRecoveryHintAt = 0;
   private consecutiveTransportFailures = 0;
   private lastModelIssue: ModelIssue | undefined;
   private readonly activeIntentTurns = new Set<ActiveTurn>();
@@ -1129,6 +1135,10 @@ export class CompanionService {
 
   constructor(private readonly dependencies: CompanionServiceDependencies) {
     dependencies.executor.onActionResult((event) => {
+      supportTrace(this.logger, event.taskLease?.startedAt)("action_result", {
+        action: event.action.kind,
+        status: event.result.status,
+      });
       this.observeExperienceAction(event);
       this.observeNavigation(event);
     });
@@ -1685,7 +1695,7 @@ export class CompanionService {
           return;
         }
         void this.handleEvent(event).catch((error: unknown) => {
-          void this.logger.error("companion_event_failed", { code: String(error) });
+          void this.logger.error("companion_event_failed", { code: errorName(error) });
         });
       });
       await this.dependencies.memoryMigration?.migrateLegacyOnce();
@@ -1984,7 +1994,7 @@ export class CompanionService {
       : this.dependencies.codex
           .stop()
           .catch((error: unknown) =>
-            this.logger.error("codex_stop_failed", { code: String(error) }),
+            this.logger.error("codex_stop_failed", { code: errorName(error) }),
           );
     const pendingWork =
       this.externallyManagedCodex && recovery && !hasActiveRecoveryTurn
@@ -2033,7 +2043,7 @@ export class CompanionService {
         }
       }
       void this.persist().catch((error: unknown) =>
-        this.logger.error("profile_restriction_state_save_failed", { code: String(error) }),
+        this.logger.error("profile_restriction_state_save_failed", { code: errorName(error) }),
       );
     }
     try {
@@ -2063,6 +2073,19 @@ export class CompanionService {
 
   private async handleEvent(event: MinecraftEvent): Promise<void> {
     if (!this.running) return;
+    if (
+      [
+        "connected",
+        "disconnected",
+        "world_changed",
+        "owner_online",
+        "owner_offline",
+        "death",
+        "hostile_nearby",
+        "hostile_close",
+      ].includes(event.kind)
+    )
+      supportTrace(this.logger)("game_session", { kind: event.kind });
     const previousWorldGeneration = this.worldGeneration;
     if (
       event.kind === "connected" ||
@@ -2111,9 +2134,33 @@ export class CompanionService {
       return;
     }
     if (event.kind === "hostile_nearby" || event.kind === "hostile_close") {
+      // Nearby and close events may arrive for the same mob. Only the first
+      // interruption of a live task should announce a stop.
+      const active = this.scout;
+      const interrupted =
+        active &&
+        !active.controller.signal.aborted &&
+        this.dependencies.taskController.isLeaseLive(active.lease)
+          ? active.routine
+          : undefined;
+      if (
+        interrupted === "mining" &&
+        active &&
+        this.loggingConsent.noteFrozenThreat(active.controller.signal)
+      ) {
+        this.dependencies.autonomy.notifyThreat();
+        return;
+      }
       this.stopGaze();
       this.cancelScout("failed");
       this.dependencies.autonomy.notifyThreat();
+      if ((interrupted === "mining" || interrupted === "follow") && this.canAdmitOwnerMessage()) {
+        const line =
+          interrupted === "mining"
+            ? "附近有怪物，我已停止采矿。等安全后请重新叫我挖矿。"
+            : "附近有怪物，我已停止跟随。等安全后请再叫我跟上。";
+        await this.say(line);
+      }
       return;
     }
     if (event.kind === "world_changed") {
@@ -2880,10 +2927,50 @@ export class CompanionService {
     return true;
   }
 
+  private searchProgressReply(message: string): string | undefined {
+    const line = message.trim();
+    const searchQuestion =
+      /^(?:白百合[，, ]?)?你?(?:怎么)?(?:还没有?|有没有|已经|还在)?找[到着]?(?:(?:(?:深层)?(?:铁|铜|金|煤|钻石|红石|青金石|绿宝石|石英))?矿石?)?了?(?:没有?|吗|嘛|么|呢)[?？。!！]*$/u;
+    const waiting = this.loggingConsent.waiting;
+    if (
+      !searchQuestion.test(line) &&
+      !(
+        waiting &&
+        /^(?:进度如何|进度怎么样了?|现在怎么样了?|到哪一步了|怎么不动了|好了吗)[?？。]?$/u.test(
+          line,
+        )
+      )
+    )
+      return;
+    const { taskController } = this.dependencies;
+    const local = this.scout;
+    if (local && !local.controller.signal.aborted && taskController.isLeaseLive(local.lease)) {
+      if (this.loggingConsent.waitingForOre)
+        return "已经标记了这批矿石，正在等你确认。要挖请说“挖吧”，不挖就说“取消”。";
+      if (waiting) return "已经标记了目标，正在等你确认。";
+      if (local.routine === "mining") return "找矿任务还在进行。每批矿石都要等你确认后才会挖。";
+      if (taskController.current()?.disclosure.expectedActions.includes("search_resources"))
+        return "探索任务还在进行，核实结果后我会告诉你。";
+    }
+    if (this.lookupController && !this.lookupController.signal.aborted)
+      return "我还在查询附近的资源。";
+    if (this.hasActiveTask() || this.mergedMessages.length || this.activeIntentTurns.size)
+      return "我还在处理之前的请求，目前没有可以确认的搜索结果。";
+    return "现在没有正在进行的搜索。要找矿可以说“找附近的铁矿”，要边走边挖可以说“只挖铁矿”。";
+  }
+
   private onOwnerMessage(message: string, source: "desktop" | "game" = "game"): void {
     const previous = this.currentDeliveryOffer();
     this.deliveryOffer = undefined;
     if (this.acceptQuotation(message, source)) return;
+    // A progress question neither answers the preview nor cancels its lease.
+    const progress = this.searchProgressReply(message);
+    if (progress && this.canAdmitOwnerMessage()) {
+      this.transcript.append("owner", message);
+      if (source === "desktop") this.transcript.append("companion", progress);
+      else void this.say(progress).catch(() => undefined);
+      return;
+    }
     // Only direct, complete owner text can resolve a live local preview.
     // This path precedes the generic "logging in progress" acknowledgement.
     if (this.loggingConsent.waiting) {
@@ -2894,12 +2981,16 @@ export class CompanionService {
       if (
         this.loggingConsent.waitingForOre &&
         this.canAdmitOwnerMessage() &&
-        /^(?:那|那就|好[啊呀的]?[，, ]?)?(?:走吧|出发吧?|跟我走吧?|去吧|跟上)[！!。]?$/u.test(
+        /^(?:那|那就|好[啊呀的]?[，, ]?)?(?:走吧|出发吧?|跟我走吧?|去吧|跟上|继续(?:找矿|找|跟着我)?[吧呀]?)[！!。]?$/u.test(
           message.trim(),
         )
       ) {
         this.transcript.append("owner", message);
         const reply = "我还没收到这批矿石的开采确认。要挖标记的矿请说“挖吧”，不挖就说“取消”。";
+        supportTrace(this.logger, this.dependencies.taskController.current()?.lease.startedAt)(
+          "ore_preview",
+          { status: "reminder" },
+        );
         if (source === "desktop") this.transcript.append("companion", reply);
         else void this.say(reply).catch(() => undefined);
         return;
@@ -2988,7 +3079,9 @@ export class CompanionService {
       ((localTask.routine === "follow" && follow === "start") ||
         (localTask.routine === "mining" &&
           (mineAssent.test(message.trim()) ||
-            /^(?:那|那就)?(?:走吧|出发吧?)[！!。]?$/u.test(message.trim()))) ||
+            /^(?:那|那就)?(?:走吧|出发吧?|继续(?:找矿|找|跟着我)?[吧呀]?)[！!。]?$/u.test(
+              message.trim(),
+            ))) ||
         (localTask.routine === "logging" &&
           /^(?:砍完了吗|砍好了吗|砍到了吗|还在砍吗|继续|继续砍|继续砍树|可以呀?|好的?|好呀|行)[?？!！。]?$/u.test(
             message.trim(),
@@ -3000,7 +3093,9 @@ export class CompanionService {
       this.transcript.append("owner", message);
       const reply =
         localTask.routine === "mining"
-          ? "我在核对这次的矿石，稍等一下。"
+          ? message.trim().startsWith("继续")
+            ? "好，我会继续跟着你找矿，标记后等你确认。"
+            : "我在核对这次的矿石，稍等一下。"
           : localTask.routine === "logging"
             ? "还在处理刚才那棵树，等核对完背包再告诉你拿到了多少原木。"
             : localTask.routine === "follow"
@@ -3127,6 +3222,22 @@ export class CompanionService {
       (!this.modelPauseAllowsLocal() || (!local && !this.mergedMessages.length))
     ) {
       this.transcript.append("owner", message);
+      if (source === "game" && !this.ownerPaused && this.dependencies.mode.snapshot().paused) {
+        const recovery = this.desktopRecoveryState();
+        const now = Date.now();
+        if ((recovery === "required" || recovery === "failed") && now >= this.nextRecoveryHintAt) {
+          this.nextRecoveryHintAt = now + 20_000;
+          const reason =
+            recovery === "required"
+              ? "上次有未完成的任务，我已暂停。"
+              : this.codexUnhealthyReason === "model_unavailable"
+                ? "模型暂时不可用，我已暂停。"
+                : "对话恢复失败，我仍在暂停中。";
+          void this.say(reason + "请发 !resume 或在白百合首页点“恢复对话”，恢复后再说一次。").catch(
+            () => undefined,
+          );
+        }
+      }
       return;
     }
     const question = this.questions.snapshot();
@@ -3291,7 +3402,7 @@ export class CompanionService {
       .catch(() => undefined)
       .then(() => this.performTurn(text, generation, capturedStamp))
       .catch((error: unknown) =>
-        this.logger.error("companion_turn_failed", { code: String(error) }),
+        this.logger.error("companion_turn_failed", { code: errorName(error) }),
       )
       .finally(() => {
         intent.pending = false;
@@ -4758,7 +4869,7 @@ export class CompanionService {
         this.startValidatedTask(decision, ownerText, stamp, executionFeedback, completedHandoff),
       )
       .catch((error: unknown) =>
-        this.logger.error("companion_task_turn_failed", { code: String(error) }),
+        this.logger.error("companion_task_turn_failed", { code: errorName(error) }),
       );
     this.executionTurnTail = queued;
     return queued;
@@ -5122,6 +5233,7 @@ export class CompanionService {
           (await minecraft.isOwnerOnline(ownerUsername));
         if (!current()) return;
         const ctx = {
+          trace: supportTrace(this.logger, lease.startedAt),
           minecraft,
           executor,
           budget,
@@ -5201,6 +5313,8 @@ export class CompanionService {
                       (line) => this.sendOwnerReply(line, stamp),
                       label,
                       this.dependencies.readOreRevealTenths,
+                      ctx.trace,
+                      this.dependencies.readOreReview,
                     );
                     if (answer === "denied") miningStop = "owner_stop";
                     if (answer === "timeout") miningStop = "timeout";
@@ -5546,17 +5660,18 @@ export class CompanionService {
           this.rememberPracticalFailure(practicalReply);
         await this.sendOwnerReply(practicalReply, stamp);
       } else if (outcome.status === "stopped" && verification === undefined) {
-        try {
-          await this.logger.error("companion_outcome_stopped", {
-            reply: outcome.reply.slice(0, 200),
-          });
-        } catch {
-          // Diagnostics cannot change the task outcome.
-        }
+        supportTrace(this.logger, task.lease.startedAt)("companion_outcome_stopped", {
+          reason: walkUnconfirmed ? "unconfirmed" : "failed",
+          provider: modelProvider(this.selectedModel),
+        });
         if (walkUnconfirmed && !outcomeCurrent()) return;
+        const miningFallback =
+          /矿/u.test(ownerText) && /挖|开采|采集/u.test(ownerText)
+            ? "这次没能按你的要求完成采矿。可以直接说“挖金矿石”或“挖铁矿石”，等我标记后再确认。"
+            : taskFailureMessage;
         const reply = walkUnconfirmed
           ? walkUnconfirmedMessage
-          : (this.queueBlockerReply(task.lease) ?? taskFailureMessage);
+          : (this.queueBlockerReply(task.lease) ?? miningFallback);
         if (!walkUnconfirmed && reply !== taskFailureMessage) this.rememberPracticalFailure(reply);
         await this.sendOutcomeReply(reply, stamp.generation, false);
       }
@@ -5646,7 +5761,7 @@ export class CompanionService {
       .catch(() => undefined)
       .then(() => this.performAutonomousTurn(reason, generation, threadPair, localOnly))
       .catch((error: unknown) =>
-        this.logger.error("companion_autonomous_turn_failed", { code: String(error) }),
+        this.logger.error("companion_autonomous_turn_failed", { code: errorName(error) }),
       );
     this.executionTurnTail = queued;
     try {
@@ -5730,6 +5845,10 @@ export class CompanionService {
     this.lastModelIssue = known
       ? { provider: modelProvider(this.selectedModel), reason: known }
       : undefined;
+    supportTrace(this.logger)("model_failure", {
+      provider: modelProvider(this.selectedModel),
+      reason: known ?? "unknown",
+    });
   }
 
   private failureNotice(paused: boolean): string {
@@ -6756,7 +6875,13 @@ export class CompanionService {
         if (role === "intent") this.activeIntentTurns.delete(active);
         this.interruptTurn(active);
         const ownerTimeout = role === "intent" ? onIntentTimeout?.() : undefined;
-        void this.logger.error("model_wait_timeout", { role, ...info }).catch(() => undefined);
+        void this.logger
+          .error("model_wait_timeout", {
+            role,
+            provider: modelProvider(this.selectedModel),
+            ...info,
+          })
+          .catch(() => undefined);
         if (ownerTimeout === "stale") return;
         if (!publication) {
           this.lastModelIssue = {
@@ -6843,7 +6968,7 @@ export class CompanionService {
             void this.dependencies.codex
               .interrupt(attemptThreadId, turnId)
               .catch((error: unknown) =>
-                this.logger.error("codex_interrupt_failed", { code: String(error) }),
+                this.logger.error("codex_interrupt_failed", { code: errorName(error) }),
               );
             return;
           }
@@ -6929,7 +7054,11 @@ export class CompanionService {
         exitActions?.();
         try {
           void this.logger
-            .info?.("turn_timing", { role, ...deadline.metrics() })
+            .info?.("turn_timing", {
+              role,
+              provider: modelProvider(this.selectedModel),
+              ...deadline.metrics(),
+            })
             .catch(() => undefined);
         } catch {
           // A local diagnostic failure cannot retain the lease or delay cancellation.
@@ -7008,7 +7137,7 @@ export class CompanionService {
       try {
         this.dependencies.autonomy.notifyGoalCompleted();
       } catch (error) {
-        await this.logger.error("autonomy_goal_notification_failed", { code: String(error) });
+        await this.logger.error("autonomy_goal_notification_failed", { code: errorName(error) });
       }
     }
   }
@@ -7035,7 +7164,7 @@ export class CompanionService {
       try {
         this.dependencies.autonomy.notifyGoalCompleted();
       } catch (error) {
-        await this.logger.error("autonomy_goal_notification_failed", { code: String(error) });
+        await this.logger.error("autonomy_goal_notification_failed", { code: errorName(error) });
       }
     }
   }
@@ -7089,8 +7218,8 @@ export class CompanionService {
               await this.recoverSingleFlight(recovery.generation, recovery.probe);
           }
         })
-        .catch((error: unknown) =>
-          this.logger.error("quota_recovery_failed", { code: errorName(error) }),
+        .catch(() =>
+          this.logger.error("quota_recovery_failed", { stage: "quota", code: "unknown" }),
         )
         .finally(() => {
           if (this.quotaRecovery !== recovery) return;
@@ -7153,8 +7282,8 @@ export class CompanionService {
       () => undefined,
       () => undefined,
     );
-    const observed = tracked.catch((error: unknown) =>
-      this.logger.error("companion_recovery_failed", { code: String(error) }),
+    const observed = tracked.catch(() =>
+      this.logger.error("companion_recovery_failed", { stage: "queue", code: "unknown" }),
     );
     this.intentTurnTail = observed;
     this.executionTurnTail = observed;
@@ -7171,6 +7300,7 @@ export class CompanionService {
     if (this.codexUnhealthyReason === "action_unavailable" || (probe && this.ownerPaused)) return;
     const recoverySourceReason = this.codexUnhealthyReason;
     const retainedSummary = this.unfinishedTaskSummary;
+    let stage = "persist";
     let stagedPair: CodexThreadPair | undefined;
     this.codexHealthy = false;
     this.codexUnhealthyReason = "recovery_required";
@@ -7180,6 +7310,7 @@ export class CompanionService {
       if (!isCurrent()) return;
       this.intentThreadId = undefined;
       this.executionThreadId = undefined;
+      stage = "restart";
       await this.dependencies.codex.stop().catch(() => undefined);
       if (!this.isCurrent(generation)) return;
       await this.dependencies.codex.start();
@@ -7188,6 +7319,7 @@ export class CompanionService {
         return;
       }
       if (probe) {
+        stage = "quota";
         try {
           if (!(await probe.readAvailable())) throw new Error("Quota remains unavailable");
         } catch {
@@ -7197,6 +7329,7 @@ export class CompanionService {
         }
       }
       if (!isCurrent()) return;
+      stage = "selection";
       if (this.externallyManagedCodex) {
         const selectedModel = this.selectedModel;
         const selectedReasoningEffort = this.selectedReasoningEffort;
@@ -7226,6 +7359,7 @@ export class CompanionService {
         modelId: selectedModel,
         reasoningEffort: selectedReasoningEffort,
       });
+      stage = "threads";
       const pair = await this.startThreadPair(selection);
       stagedPair = pair;
       if (!isCurrent()) {
@@ -7233,6 +7367,7 @@ export class CompanionService {
         return;
       }
       this.publishThreadPair(pair, selection);
+      stage = "context";
       const summary = this.unfinishedTaskSummary ?? "Codex session recovery handshake";
       const prompt = buildCompanionRecoveryTurn({
         mode: this.dependencies.mode.getMode(),
@@ -7247,6 +7382,7 @@ export class CompanionService {
       }
       let recovered: CompanionTurnOutcome | undefined;
       for (let attempt = 0; attempt < 2; attempt += 1) {
+        stage = attempt === 0 ? "handshake" : "repair";
         const result = await this.sendAttempt(
           "execution",
           attempt === 0 ? prompt : recoveryRepairPrompt,
@@ -7267,7 +7403,11 @@ export class CompanionService {
         recovered = parsed.data;
         break;
       }
-      if (!recovered) throw new Error("invalid structured Codex recovery output");
+      if (!recovered) {
+        this.noteModelFailure(undefined, "invalid");
+        throw new Error("invalid structured Codex recovery output");
+      }
+      stage = "apply";
       const candidates = recovered.memoryCandidates.filter(shouldSaveAutomaticMemory);
       if (candidates.length > 0) {
         await this.dependencies.memories.addBatch(
@@ -7324,7 +7464,11 @@ export class CompanionService {
       await this.persist();
       if (isCurrent()) await this.say(this.failureNotice(true));
       await this.logger.error("codex_recovery_failed", {
-        code: error instanceof Error ? error.name : "unknown",
+        stage,
+        code:
+          stage === "handshake" || stage === "repair"
+            ? (modelIssueSchema.safeParse(this.lastModelIssue).data?.reason ?? "unknown")
+            : (networkReason(error) ?? "unknown"),
       });
     }
   }
@@ -7334,7 +7478,7 @@ export class CompanionService {
     await this.dependencies.codex
       .stop()
       .catch((error: unknown) =>
-        this.logger.error("codex_stale_session_stop_failed", { code: String(error) }),
+        this.logger.error("codex_stale_session_stop_failed", { code: errorName(error) }),
       );
   }
 
@@ -7480,7 +7624,7 @@ export class CompanionService {
         }
       }
     } catch (error) {
-      await this.logger.error("local_command_failed", { code: String(error) });
+      await this.logger.error("local_command_failed", { code: errorName(error) });
       await this.say("本地命令未能完成。");
     }
   }
@@ -7552,7 +7696,7 @@ export class CompanionService {
 
   private logConfirmationSafetyError(event: string, error: unknown): void {
     try {
-      void this.logger.error(event, { code: String(error) }).catch(() => undefined);
+      void this.logger.error(event, { code: errorName(error) }).catch(() => undefined);
     } catch {
       // Timer safety must not depend on diagnostic observers.
     }
@@ -7789,7 +7933,7 @@ export class CompanionService {
       try {
         this.dependencies.autonomy.notifyGoalCompleted();
       } catch (error) {
-        await this.logger.error("autonomy_goal_notification_failed", { code: String(error) });
+        await this.logger.error("autonomy_goal_notification_failed", { code: errorName(error) });
       }
     }
     return true;
@@ -7818,7 +7962,7 @@ export class CompanionService {
     void this.dependencies.codex
       .interrupt(active.threadId, active.turnId)
       .catch((error: unknown) =>
-        this.logger.error("codex_interrupt_failed", { code: String(error) }),
+        this.logger.error("codex_interrupt_failed", { code: errorName(error) }),
       );
   }
 
@@ -7916,7 +8060,7 @@ export class CompanionService {
     try {
       this.dependencies.confirmations.clearGameActions();
     } catch (error) {
-      void this.logger.error("task_terminal_confirmation_clear_failed", { code: String(error) });
+      void this.logger.error("task_terminal_confirmation_clear_failed", { code: errorName(error) });
     }
     const taskOnlyStop = reason === "owner_stop" || reason === "model_changed";
     const taskLimitStop = reason === "timeout" || reason === "budget_exhausted";
@@ -7928,17 +8072,17 @@ export class CompanionService {
     try {
       this.dependencies.executor.stopAll();
     } catch (error) {
-      void this.logger.error("task_terminal_executor_stop_failed", { code: String(error) });
+      void this.logger.error("task_terminal_executor_stop_failed", { code: errorName(error) });
     }
     try {
       if (taskOnlyStop || taskLimitStop) this.dependencies.mode.completeTask();
       else this.dependencies.mode.stop();
     } catch (error) {
-      void this.logger.error("task_terminal_mode_stop_failed", { code: String(error) });
+      void this.logger.error("task_terminal_mode_stop_failed", { code: errorName(error) });
     }
     this.unfinishedTaskSummary = null;
     void this.persist().catch((error: unknown) =>
-      this.logger.error("task_terminal_state_save_failed", { code: String(error) }),
+      this.logger.error("task_terminal_state_save_failed", { code: errorName(error) }),
     );
   }
 

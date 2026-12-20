@@ -594,14 +594,34 @@ function Test-WhiteLilySafeInstanceId {
   return $true
 }
 
-function Get-WhiteLilyMinecraftVersion {
-  param([string] $CommandLine)
-  if ([string]::IsNullOrWhiteSpace($CommandLine) -or $CommandLine.Length -gt 131072) { return $null }
-  try {
-    $tokens = [WhiteLilyWindowsCommandLine]::Split($CommandLine)
-  } catch {
-    return $null
+function Test-WhiteLilyGradleDaemon {
+  param([string[]] $Tokens)
+  if ($null -eq $Tokens -or $Tokens.Count -lt 5 -or
+      $Tokens[-2] -cne 'org.gradle.launcher.daemon.bootstrap.GradleDaemon' -or
+      $Tokens[-1] -cnotmatch '\A[0-9]{1,3}\.[0-9]{1,3}(?:\.[0-9]{1,3})?\z') { return $false }
+
+  # Accept only a known JVM prefix and a single matching Gradle bootstrap JAR.
+  # An earlier main class, argfile or unrecognised option keeps the listener.
+  $version = $Tokens[-1]
+  $hasLauncher = $false
+  for ($i = 1; $i -lt $Tokens.Count - 2; $i++) {
+    $option = $Tokens[$i]
+    if ($option -cin @('-cp', '-classpath', '--class-path')) {
+      $i++
+      if ($hasLauncher -or $i -ge $Tokens.Count - 2) { return $false }
+      $jar = $Tokens[$i]
+      if ($jar.Contains(';') -or -not (Test-WhiteLilySafeDrivePath -PathValue $jar)) { return $false }
+      if ([IO.Path]::GetFileName($jar) -cnotin @("gradle-daemon-main-$version.jar", "gradle-launcher-$version.jar")) { return $false }
+      $hasLauncher = $true
+    } elseif ($option -cnotmatch '\A(?:-D|-X|-javaagent:|--add-opens=|--add-exports=|--enable-native-access=).+\z') {
+      return $false
+    }
   }
+  return $hasLauncher
+}
+
+function Get-WhiteLilyMinecraftVersion {
+  param([string[]] $Tokens)
   if ($null -eq $tokens -or $tokens.Count -eq 0) { return $null }
 
   $versionIndexes = [System.Collections.Generic.List[int]]::new()
@@ -682,7 +702,12 @@ foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe' 
   $startedAt = ([DateTimeOffset]$process.CreationDate).ToUnixTimeMilliseconds()
   if ($startedAt -le 0) { continue }
   $commandLine = [string]$process.CommandLine
-  $safeVersion = Get-WhiteLilyMinecraftVersion -CommandLine $commandLine
+  $tokens = $null
+  if (-not [string]::IsNullOrWhiteSpace($commandLine) -and $commandLine.Length -le 131072) {
+    try { $tokens = [WhiteLilyWindowsCommandLine]::Split($commandLine) } catch { $tokens = $null }
+  }
+  if (Test-WhiteLilyGradleDaemon -Tokens $tokens) { continue }
+  $safeVersion = Get-WhiteLilyMinecraftVersion -Tokens $tokens
   $processes[$pidValue] = [pscustomobject]@{
     processName = $processName.ToLowerInvariant()
     processStartedAt = $startedAt

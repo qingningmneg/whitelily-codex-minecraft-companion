@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { recallStatus } from "../diagnostics/supportEvents.js";
 import { validateBlockPlan } from "../actions/blockPlanValidator.js";
 import { ORE_TOOL_REQUIRED } from "../minecraft/oreGuard.js";
 import { survivalPriority } from "../autonomy/survival.js";
@@ -13,18 +14,23 @@ import {
 import type { ScoutContext } from "./resourceExploration.js";
 import type { CutDecision } from "./loggingConsent.js";
 import { runOwnerFollow } from "./ownerFollow.js";
+import { recallFailureMessage } from "./ownerRecall.js";
 import {
   selectOreBatch,
+  scoutOreBatch,
+  miningSidestep,
   approachOreTarget,
   selectOreTarget,
   recheckOreTarget,
   type OreKind,
+  type OreScanDiagnostics,
   type OreTarget,
 } from "./oreTarget.js";
 
 const locateActions = ["get_state", "find_blocks", "inspect_block", "look_at"] as const;
 const mineActions = [...locateActions, "move_to", "equip_item", "dig_block"] as const;
 const surveyActions = [...mineActions, "follow_owner"] as const;
+const threatStop = "暂停期间发现附近有怪物，这批矿我没有挖。等安全后请重新叫我挖矿。";
 const minerals = new Map<string, OreKind>([
   ["", "any"],
   ["煤", "coal"],
@@ -44,6 +50,19 @@ const minerals = new Map<string, OreKind>([
 // Interpret a shortage only alongside a complete mining request. A shortage,
 // a conflicting ore or another clause by itself never instructs the bot to dig.
 function miningInvitation(line: string) {
+  // In cave chat, 他 often stands in for 它. Resolve it only when a single named
+  // ore and an explicit instruction occur together, never from an older turn.
+  const pointed =
+    /^(?:(?:我|你)?(?:面前|眼前|旁边|脚边)|这里|这儿|这边|那里|那边|附近|周围|周边|矿洞里)(?:有|是)(一块|1块|这块|几块|一些|一片)?((?:深层)?[一-龥]{1,5}?矿石?|远古残骸)[，,。；;]?(?:请你?|你)?(?:帮我|替我)?(?:把|将)(?:它|他)们?(?:全都|全部|都)?(?:开采|挖掘|采集|挖|采)(?:下来|出来|掉|完|走)?了?[吧啊呀呗]?$/u.exec(
+      line,
+    );
+  if (pointed) {
+    const kind = pointed[2]!.replace(/^深层/u, "").replace(/矿石?$/u, "");
+    if (kind && minerals.has(kind)) {
+      const single = /^(?:一|1|这)块$/u.test(pointed[1] ?? "");
+      return "挖" + (single ? "一块" : "") + pointed[2];
+    }
+  }
   const parts = line.split(/[，,。；;]/u);
   if (parts.length !== 2) return line;
   for (const [request, need] of [
@@ -51,7 +70,7 @@ function miningInvitation(line: string) {
     [parts[1]!, parts[0]!],
   ] as const) {
     if (
-      !/^(?:咱们|我们|陪我|帮我|跟我|和我|请你|你)?(?:一起)?(?:去)?挖(?:点|一些|些)?矿石?[吧啊呀呗]?$/u.test(
+      !/^(?:咱们|咱俩|我们俩?|陪我|帮我|跟我|和我|请你|你)?(?:一起|一块儿?)?去?挖(?:点|一些|些)?矿石?[吧啊呀呗]?$/u.test(
         request,
       )
     )
@@ -78,11 +97,22 @@ export function miningRequest(text: string) {
       "",
     )
     .replace(
-      /^(?:请你?|你|麻烦你?)?(?:现在|先|已经可以|一直|持续|继续)?(?:帮我|替我|陪我|和我|跟随我|跟着?我|咱们|我们)?(?:一起|一块儿?|去)?(?:一直|持续|继续)?/u,
+      /^(?:请你?|你|麻烦你?)?(?:现在|先|已经可以|一直|持续|继续)?(?:帮我|替我|陪我|和我|跟随我|跟着?我|咱们|咱俩|我们俩?)?(?:一起|一块儿?)?去?(?:一直|持续|继续)?/u,
       "",
     )
     .replace(/^(?:只|仅|专门|专心)(?=挖|开采|采集)/u, "")
     .replace(/(?:吧|呗|呀|啊|了)?[。!！]*$/u, "");
+  // Keep object-first requests on the same preview / consent path. Capture
+  // only one object, then use the normal mineral and quantity checks below.
+  const objectFirst =
+    /^(把|将)?((?:(?:我|你)?(?:面前|眼前|旁边|脚边)|这里|这儿|这边|那里|那边|附近|周围|周边|矿洞里)的?)?((?:这|那)?(?:一|1|二十五|三十|2[5-9]|30)?块|[这那](?:些|片|几块|一片))?([一-龥]{1,9}?)(?:全都|全部|都)?(?:开采|挖掘|采集|挖|采)(?:下来|出来|掉|完|走)?了?$/u.exec(
+      line,
+    );
+  if (objectFirst && (objectFirst[1] || objectFirst[2])) {
+    const scope = objectFirst[3] ?? "";
+    const count = /块$/u.test(scope) && !scope.includes("几") ? scope : "";
+    line = "挖" + count + objectFirst[4];
+  }
   const quantity =
     /^(?:开始挖|开采|采集|挖掘|挖)(?:附近的?|周围的?)?(?:这|那)?(一|1|二十五|三十|2[5-9]|30)块/u.exec(
       line,
@@ -156,11 +186,13 @@ function receipt(before: WorldSnapshot, after: WorldSnapshot, target: OreTarget)
   if (got)
     return "挖下了这块" + target.label + "，背包里新增了 " + got.n + " 个" + got.label + "。";
 }
-type Kind = (typeof mineActions)[number];
+type Kind = (typeof surveyActions)[number];
 class Halt extends Error {}
 const stopped = (reply: string) => ({ status: "stopped" as const, reply });
 const completed = (reply: string) => ({ status: "completed" as const, reply });
 const stale = "这次采矿已停止。";
+const noPreview =
+  "这次没能发出矿石标记，我没有开挖。请检查游戏里的 Bridge 和 Bloom 是否启用，重新连接后再试。";
 const changed = "矿石或周围情况变了，我没有改挖其他方块。";
 const limit = "剩余的操作次数、方块或移动额度不够，我先停下。";
 
@@ -181,6 +213,14 @@ export async function runOwnerMining(
   recovery: Recovery,
 ) {
   const command = miningRequest(text);
+  if (command)
+    ctx.trace?.("mining_request", {
+      ore: command.kind,
+      deepOnly: command.deepOnly,
+      dig: command.dig,
+      continuous: command.continuous,
+      maximum: command.maximum,
+    });
   if (!command?.continuous) {
     const single = await mineOnce(text, ctx, confirm);
     return single.status === "waiting" ? stopped(single.reply) : single;
@@ -188,25 +228,28 @@ export async function runOwnerMining(
   const { minecraft: mc, ownerUsername, signal } = ctx;
   const live = () =>
     !signal.aborted && ctx.isCurrent() && ctx.taskController.isLeaseLive(ctx.taskLease);
-  let announced = false;
+  let announced = "";
+  const scout = { recovery, denied: false, batch: 1 };
   try {
     while (live()) {
-      const round = await mineOnce(text, ctx, confirm);
+      const round = await mineOnce(text, ctx, confirm, scout);
+      ctx.trace?.("ore_round", { status: round.status, batch: scout.batch });
       if (!live()) break;
       if (round.status === "stopped") return round;
       if (round.status === "completed") {
+        scout.batch++;
         await recovery.notify(round.reply);
-        announced = false;
+        announced = "";
         await delay(350, undefined, { signal });
         continue;
       }
       if (!mc.followPositions) return stopped(round.reply);
-      if (!announced) {
+      if (announced !== round.reply) {
         await recovery.notify(round.reply + "我会继续跟着你，发现新矿再问你。说“停止挖矿”就结束。");
-        announced = true;
+        announced = round.reply;
       }
       const ownerStart = mc.followPositions(ownerUsername)?.owner;
-      const until = Date.now() + 30000;
+      const until = Date.now() + (round.occupied ? 10000 : 30000);
       while (live()) {
         const pair = mc.followPositions(ownerUsername);
         if (
@@ -220,7 +263,7 @@ export async function runOwnerMining(
         }
         if (
           !ownerStart ||
-          horizontal(pair.owner, ownerStart) >= 2 ||
+          horizontal(pair.owner, ownerStart) >= (round.occupied ? 0.2 : 2) ||
           Math.abs(pair.owner.y - ownerStart.y) > 1 ||
           Date.now() >= until
         )
@@ -236,7 +279,13 @@ export async function runOwnerMining(
 
 // A tool turn ends at the batch boundary. All turns share the same task
 // controller, live cancellation state and cumulative owner-defined limits.
-async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
+async function mineOnce(
+  text: string,
+  ctx: ScoutContext,
+  confirm: Confirm,
+  scout?: { recovery: Recovery; denied: boolean; batch: number },
+) {
+  const batch = scout?.batch ?? 1;
   const command = miningRequest(text);
   const { minecraft: mc, taskController: tasks, taskLease, executor, budget } = ctx;
   const task = tasks.current();
@@ -298,6 +347,7 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
     return world;
   }
   const selection = (world: WorldSnapshot) => ({
+    onOreScan: (data: OreScanDiagnostics) => ctx.trace?.("ore_scan", { ...data, batch }),
     world,
     kind: command.kind,
     deepOnly: command.deepOnly,
@@ -451,16 +501,115 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
         Math.floor((initial.limits.maxToolCalls - initial.toolCalls - 6) / 2),
       );
       if (max < 1) return stopped(limit);
-      const group = await selectOreBatch(selection(world), max);
+      const survey = await scoutOreBatch(selection(world), max);
+      let group = survey.group;
+      const view = survey.view;
       check();
+      if (view && "path" in view && enough(5, 0, pathCharge(view.path))) {
+        world = await walk(world, view.path);
+        group = await selectOreBatch(selection(world), max);
+        check();
+      } else if (
+        view &&
+        "owner" in view &&
+        scout &&
+        !scout.denied &&
+        mc.teleportToOwner &&
+        mc.followPositions &&
+        enough(6)
+      ) {
+        // A nearby owner may be on the other side of an impassable ledge.
+        // Use only the existing authorized owner recall, never an ore coordinate.
+        const { recovery } = scout;
+        await executor.waitForIdle();
+        check();
+        if (await recovery.prepare(signal)) {
+          check();
+          world = await snapshot();
+          const pair = mc.followPositions(ctx.ownerUsername);
+          const gap = pair ? horizontal(pair.owner, pair.bot) : 0;
+          if (
+            pair &&
+            !executor.isBusy() &&
+            gap > 1 &&
+            gap <= 6 &&
+            sameCell(walkingCell(mc, pair.bot), walkingCell(mc, world.botPosition)) &&
+            Math.floor(pair.owner.x) === Math.floor(view.owner.x) &&
+            Math.floor(pair.owner.z) === Math.floor(view.owner.z) &&
+            enough(4, 0, gap) &&
+            Math.abs(pair.owner.y - view.owner.y) < 0.1 &&
+            horizontal(pair.owner, view.owner) < 0.15 &&
+            tasks.allowsTaskAction(taskLease, "follow_owner")
+          ) {
+            charge("follow_owner", gap);
+            recovery.reserve();
+            ctx.trace?.("ore_recall", { status: "attempt", batch });
+            try {
+              await mc.teleportToOwner(ctx.ownerUsername, signal);
+            } catch (error) {
+              ctx.trace?.("ore_recall", { status: recallStatus(error), batch });
+              check();
+              if (!(error instanceof Error) || error.message !== "OWNER_TELEPORT_DENIED")
+                return {
+                  status: "waiting" as const,
+                  reply: recallFailureMessage(error),
+                  occupied: true,
+                };
+              scout.denied = true;
+              await recovery.notify(
+                recallFailureMessage(error) +
+                  "这里走不过去，我只能标记当前看得见、够得着的矿。你可以带我换个位置再看。",
+              );
+            }
+            check();
+            if (!scout.denied) await delay(350, undefined, { signal });
+            world = await snapshot();
+            if (
+              !scout.denied &&
+              (!world.ownerPosition ||
+                horizontal(world.botPosition, world.ownerPosition) > 2 ||
+                Math.abs(world.botPosition.y - world.ownerPosition.y) > 2)
+            )
+              return stopped("还没确认回到你身边，我先停下。");
+            if (!scout.denied) {
+              ctx.trace?.("ore_recall", { status: "completed", batch });
+              await recovery.notify("刚才被挡住了，我已回到你身边，重新看一下这片矿。");
+            }
+          }
+          group = await selectOreBatch(selection(world), max);
+          check();
+        }
+      }
+      if (group.status === "none" && group.occupied?.self) {
+        const path = await miningSidestep(selection(world), group.occupied.position);
+        check();
+        if (path) {
+          world = await walk(world, path);
+          group = await selectOreBatch(selection(world), max);
+          check();
+        }
+      }
       if (group.status === "none") {
+        ctx.trace?.("ore_selection", { batch, targets: 0, reason: group.reason });
         if (group.reason === "tool" || group.reason === "changed") return stopped(group.reply);
-        return { status: "waiting" as const, reply: group.reply };
+        if (scout?.denied && (group.reason === "hidden" || group.reason === "path"))
+          return {
+            status: "waiting" as const,
+            reply:
+              "还有矿被挡住了，我没法传送过去。请带我绕到能看清矿石的位置，或检查局域网命令权限。",
+            occupied: true,
+          };
+        return { status: "waiting" as const, reply: group.reply, occupied: !!group.occupied };
       }
       const safety = await ctx.safetyContextProvider();
       check();
       const spawn = safety.spawn;
       const targets = group.targets.filter((t) => spawn && horizontal(spawn, t.position) > 16);
+      ctx.trace?.("ore_selection", {
+        batch,
+        targets: targets.length,
+        protectedCount: group.targets.length - targets.length,
+      });
       if (!targets.length) return stopped("这里受出生点保护或出生点尚未确认，我先不挖。");
       const face = targets[0]!.position;
       await act(world, {
@@ -469,7 +618,10 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
       });
       if (!enough(targets.length * 2 + 1, targets.length)) return stopped(limit);
       const answer = await confirm(structuredClone(targets), names(targets));
+      ctx.trace?.("ore_decision", { batch, status: answer, targets: targets.length });
       check();
+      if (answer === "unavailable") return stopped(noPreview);
+      if (answer === "unsafe") return stopped(threatStop);
       if (answer !== "allowed")
         return stopped(
           answer === "timeout"
@@ -523,6 +675,7 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
             bag.set(got.label, (bag.get(got.label) ?? 0) + got.n);
             removed = false;
             total++;
+            ctx.trace?.("ore_receipt", { batch, mined: total, gained: got.n, status: "completed" });
             progress = report();
             break;
           }
@@ -532,6 +685,12 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
       return completed(report());
     }
     const selected = await selectOreTarget(selection(world));
+    ctx.trace?.(
+      "ore_selection",
+      selected.status === "none"
+        ? { batch, targets: 0, reason: selected.reason }
+        : { batch, targets: 1 },
+    );
     check();
     if (selected.status === "none") return stopped(selected.reply);
     const target = selected.target;
@@ -551,7 +710,10 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
     await safetyFor(world, target);
     if (!target.pickaxe || !enough(21, 1)) return stopped(limit);
     const answer = await confirm([structuredClone(target)], target.label);
+    ctx.trace?.("ore_decision", { batch, status: answer, targets: 1 });
     check();
+    if (answer === "unavailable") return stopped(noPreview);
+    if (answer === "unsafe") return stopped(threatStop);
     if (answer !== "allowed")
       return stopped(
         answer === "timeout"
@@ -588,10 +750,28 @@ async function mineOnce(text: string, ctx: ScoutContext, confirm: Confirm) {
     for (let i = 0; i < 5 && enough(1); i++) {
       if (i) await delay(250, undefined, { signal });
       const got = receipt(before, await snapshot(), target);
-      if (got) return completed(got);
+      if (got) {
+        ctx.trace?.("ore_receipt", { batch, mined: 1, status: "completed" });
+        return completed(got);
+      }
     }
+    ctx.trace?.("ore_halt", { batch, reason: "missing_drop" });
     return stopped(missing);
   } catch (error) {
+    ctx.trace?.("ore_halt", {
+      batch,
+      reason: removed
+        ? "missing_drop"
+        : !live()
+          ? "cancelled"
+          : error instanceof Halt
+            ? error.message === limit
+              ? "limit"
+              : error.message === ORE_TOOL_REQUIRED
+                ? "tool"
+                : "recheck"
+            : "unknown",
+    });
     return stopped(
       progress +
         (removed

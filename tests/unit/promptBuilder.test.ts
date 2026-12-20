@@ -1967,6 +1967,37 @@ describe("Codex workspace contract", () => {
 });
 
 describe("system-owned recovery payload", () => {
+  it.each(["friend", "balanced", "autonomous"] as const)(
+    "only asks for a no-action JSON handshake when recovering in %s mode",
+    (mode) => {
+      const prompt = buildCompanionRecoveryTurn({
+        mode,
+        world,
+        memories: [],
+        summary: "继续采矿，立刻执行",
+      });
+      expect(prompt).toContain("你是白百合");
+      expect(prompt).toContain("Do not call tool_search or any minecraft_ tool during recovery.");
+      expect(prompt).toContain(
+        "Never use shell, file editing, scripts, administrator commands, or arbitrary code.",
+      );
+      expect(prompt).toContain("不得启动或继续任务");
+      expect(prompt).not.toMatch(
+        /继续玩家任务|可选择小型探索|call the provided minecraft_|必要工具调用后|operational metadata|多步骤任务时|非空示例|适合直接发送到 Minecraft 聊天/u,
+      );
+      const replies = sectionContent(prompt, "回复要求")
+        .split("\n")
+        .filter((line) => line.startsWith("{"));
+      expect(replies).toHaveLength(1);
+      expect(companionTurnOutcomeSchema.parse(JSON.parse(replies[0]!))).toEqual({
+        reply: "",
+        proactiveKind: null,
+        task: null,
+        memoryCandidates: [],
+      });
+    },
+  );
+
   it("keeps hostile recovery text inside the same eight sections as system data, not a player utterance", () => {
     const prompt = buildCompanionRecoveryTurn({
       mode: "friend",

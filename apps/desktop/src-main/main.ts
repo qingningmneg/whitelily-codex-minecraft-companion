@@ -83,12 +83,19 @@ const DESKTOP_MINECRAFT_COMPONENT_MANIFEST: MinecraftComponentResourceManifest =
   artifacts: Object.freeze([
     Object.freeze({
       component: "bridge" as const,
-      fileName: "whitelily-bridge-fabric-1.21.5-0.2.4.jar",
-      bytes: 167_676,
-      sha256: "d3d3024702fd151d26d0606da969bc510fd6fce1736d7ec4507120ab49301542",
+      fileName: "whitelily-bridge-fabric-1.21.5-0.3.0.jar",
+      bytes: 235_432,
+      sha256: "4258315a9f5281a693878ed868369db7e34396929d4a344555f99157e5a9464e",
       modId: "whitelily_bridge",
-      version: "0.2.4",
+      version: "0.3.0",
       prior: Object.freeze([
+        Object.freeze({
+          fileName: "whitelily-bridge-fabric-1.21.5-0.2.4.jar",
+          bytes: 168_146,
+          sha256: "6dfa71b11cd424e6a58abe4ba91cee6cf8a04745b0781d210b5494406cef40b3",
+          modId: "whitelily_bridge",
+          version: "0.2.4",
+        }),
         Object.freeze({
           fileName: "whitelily-bridge-fabric-1.21.5-0.2.3.jar",
           bytes: 164_124,
@@ -869,8 +876,10 @@ export async function runElectronMain(): Promise<void> {
                         exportId,
                         chooseDestination: () =>
                           dialog.showSaveDialog(window, {
-                            title: "Export WhiteLily diagnostics",
-                            defaultPath: "whitelily-diagnostics.zip",
+                            title: app.getLocale().toLowerCase().startsWith("zh")
+                              ? "保存白百合诊断包"
+                              : "Save WhiteLily diagnostics",
+                            defaultPath: `whitelily-diagnostics-${new Date().toISOString().replace(/[-:]/gu, "").slice(0, 15)}.zip`,
                             filters: [{ name: "ZIP", extensions: ["zip"] }],
                             properties: ["createDirectory"],
                           }),

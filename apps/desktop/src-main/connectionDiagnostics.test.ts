@@ -1,15 +1,22 @@
 // @vitest-environment node
 
-import { appendFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SafeLogger } from "../../../src/logging/safeLogger.js";
 import { createConnectionDiagnostics } from "./connectionDiagnostics.js";
 
-vi.mock("node:fs/promises", () => ({ mkdir: vi.fn(), appendFile: vi.fn() }));
+const writeLine = vi.hoisted(() => vi.fn(async (_path: string, _data: string) => {}));
+vi.mock("../../../src/logging/rotatingLogFile.js", () => ({
+  RotatingLogFile: class {
+    constructor(private readonly path: string) {}
+    append(serialize: () => string) {
+      return writeLine(this.path, serialize());
+    }
+  },
+}));
 
 function entries() {
-  return vi.mocked(appendFile).mock.calls.map(([path, data]) => {
+  return writeLine.mock.calls.map(([path, data]) => {
     expect(path).toBe(join("logs", "companion.log"));
     const { at, ...fields } = JSON.parse(String(data));
     expect(new Date(at).toISOString()).toBe(at);
@@ -64,7 +71,7 @@ describe("desktop connection diagnostics", () => {
     vi.spyOn(SafeLogger.prototype, "info").mockImplementationOnce(() => {
       throw new Error("logging unavailable");
     });
-    vi.mocked(appendFile).mockRejectedValueOnce(new Error("disk full"));
+    writeLine.mockRejectedValueOnce(new Error("disk full"));
     await diagnostics.invalidated("runtime_failed");
     await diagnostics.lan("LAN_PROBE_FAILED", "ACCESS_DENIED");
     await diagnostics.invalidated("owner_stop");

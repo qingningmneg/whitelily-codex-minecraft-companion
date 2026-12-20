@@ -1,10 +1,17 @@
 import type { Vec3 } from "../domain/types.js";
-import { isOreRevealTenths } from "../minecraft/orePreviewTiming.js";
+import {
+  isOreRevealTenths,
+  isOreReviewOptions,
+  type OreReviewOptions,
+} from "../minecraft/orePreviewTiming.js";
+import type { MinecraftPort } from "../minecraft/minecraftPort.js";
+import type { OreReview } from "../minecraft/oreReview.js";
 
 export type CutTarget = { position: Vec3; blockName: string };
-export type CutDecision = "allowed" | "denied" | "changed" | "timeout";
+export type CutDecision = "allowed" | "denied" | "changed" | "timeout" | "unavailable" | "unsafe";
 type Preview = { refresh(): boolean; clear(): void };
 type Port = {
+  beginOreReview?: MinecraftPort["beginOreReview"];
   beginBreakPreview?(blocks: readonly CutTarget[], oreRevealTenths?: number): Preview | undefined;
 };
 const species: Record<string, string> = {
@@ -40,6 +47,7 @@ export class LoggingConsent {
         leaves: boolean;
         ore: boolean;
         multiple: boolean;
+        noteFrozenThreat: (owner: AbortSignal) => boolean;
         answer: (yes: boolean) => boolean;
         close: () => void;
       }
@@ -50,14 +58,19 @@ export class LoggingConsent {
   get waitingForOre() {
     return this.pending?.ore === true;
   }
+  noteFrozenThreat(owner: AbortSignal) {
+    return this.pending?.noteFrozenThreat(owner) ?? false;
+  }
   answer(text: string): boolean {
     if (!this.pending || text.length > 32 || /[\p{Cc}\u2028\u2029]/u.test(text)) return false;
     const line = text.trim().replace(/[!！。]+$/u, "");
-    if (no.test(line) || (this.pending.ore && oreNo.test(line))) return this.pending.answer(false);
+    if (no.test(line) || (this.pending.ore && (oreNo.test(line) || /^cancel$/iu.test(line))))
+      return this.pending.answer(false);
     if (
       assent.test(line) ||
       (this.pending.ore
-        ? batchYes.test(line) ||
+        ? /^dig this batch$/iu.test(line) ||
+          batchYes.test(line) ||
           (oreYes.test(line) && !(this.pending.multiple && line.includes("块")))
         : this.pending.leaves
           ? leavesYes.test(line)
@@ -77,7 +90,11 @@ export class LoggingConsent {
     say: (text: string) => Promise<void>,
     oreLabel?: string,
     readOreRevealTenths?: () => Promise<number>,
+    trace?: import("../diagnostics/supportEvents.js").SupportTrace,
+    readReview?: () => Promise<OreReviewOptions>,
   ): Promise<CutDecision> {
+    const previewState = (status: string) =>
+      trace?.("ore_preview", { status, targets: blocks.length });
     const first = blocks[0];
     if (!first || signal.aborted || !current() || this.pending) return "changed";
     const leaves = first.blockName.endsWith("_leaves");
@@ -122,20 +139,86 @@ export class LoggingConsent {
       if (signal.aborted || !current() || this.pending) return "changed";
     }
     let preview: Preview | undefined;
+    let review: OreReview | undefined;
+    let frozen = false;
+    let notice = "";
+    const start = performance.now();
+    const report = (status: string) =>
+      trace?.("ore_review", {
+        status,
+        targets: blocks.length,
+        elapsedMs: Math.round(performance.now() - start),
+      });
+    if (ore && readReview) {
+      const options = await readReview().catch(() => undefined);
+      if (signal.aborted || !current() || this.pending) return "changed";
+      if (isOreReviewOptions(options) && (options.freeze || options.focus)) {
+        report("negotiating");
+        const result = (await port
+          .beginOreReview?.(blocks, timing, options, signal)
+          .catch(() => ({ status: "failed" as const }))) ?? { status: "unsupported" as const };
+        if (signal.aborted || !current() || this.pending) {
+          if (result.status === "ready") result.review.clear();
+          return "changed";
+        }
+        if (result.status === "ready") {
+          review = result.review;
+          frozen = options.freeze;
+          report(options.freeze ? "frozen" : "focused");
+          notice = options.freeze ? "世界已暂停，可转头查看。" : "世界仍在运行，按住聚焦键查看。";
+        } else {
+          report(result.status);
+          switch (result.status) {
+            case "population":
+              notice = "需房主和白百合单独在同一维度。世界仍在运行，使用普通标记。";
+              break;
+            case "unsupported":
+              notice = "未连接支持聚焦的新版 Bridge。世界仍在运行，使用普通标记。";
+              break;
+            case "unsafe":
+              notice = "请先站稳并结束交互。世界仍在运行，未进入聚焦。";
+              break;
+            case "busy":
+              notice = "世界已有时间控制，白百合没有接管。使用普通标记。";
+              break;
+            case "cancelled":
+              return "denied";
+            case "timeout":
+              return "timeout";
+            default:
+              await say(
+                result.status === "render_failed"
+                  ? "游戏没有确认预览画面已显示。我已撤销这批矿石，不会开挖。"
+                  : "矿石或游戏连接发生变化，确认已撤销。",
+              ).catch(() => undefined);
+              return "changed";
+          }
+          report("fallback");
+        }
+      }
+    }
     try {
       preview =
-        timing === undefined
+        review ??
+        (timing === undefined
           ? port.beginBreakPreview?.(blocks)
-          : port.beginBreakPreview?.(blocks, timing);
+          : port.beginBreakPreview?.(blocks, timing));
     } catch {
-      return "changed";
+      previewState("failed");
+      return ore ? "unavailable" : "changed";
     }
-    if (!preview) return "changed";
+    if (!preview) {
+      previewState("unavailable");
+      return ore ? "unavailable" : "changed";
+    }
+    previewState("started");
     const visual = preview;
     return new Promise<CutDecision>((resolve) => {
       let ready = false,
         closed = false;
-      const deadline = Date.now() + 45_000;
+      const deadline = review?.deadline ?? performance.now() + 45_000;
+      let releasing = false;
+      let threatened = false;
       const finish = (result: CutDecision) => {
         if (closed) return;
         closed = true;
@@ -153,9 +236,14 @@ export class LoggingConsent {
       const stop = () => finish("changed");
       const refresh = () => {
         try {
-          if (Date.now() >= deadline) finish("timeout");
-          else if (signal.aborted || !current() || !visual.refresh()) stop();
+          if (performance.now() >= deadline) finish("timeout");
+          else if (signal.aborted || !current()) stop();
+          else if (!releasing && !visual.refresh()) {
+            previewState("lost");
+            stop();
+          }
         } catch {
+          previewState("lost");
           stop();
         }
       };
@@ -164,23 +252,74 @@ export class LoggingConsent {
         ore,
         multiple: blocks.length > 1,
         close: stop,
+        // A stationary hostile is still reported while the world is frozen.
+        // Keep the camera and deadline, but veto this batch even if the mob
+        // disappears from the next snapshot after the first live tick.
+        noteFrozenThreat: (owner: AbortSignal) => {
+          if (
+            !ore ||
+            !review ||
+            !frozen ||
+            owner !== signal ||
+            closed ||
+            releasing ||
+            signal.aborted ||
+            !current() ||
+            performance.now() >= deadline
+          )
+            return false;
+          if (!threatened) report("unsafe");
+          threatened = true;
+          return true;
+        },
         answer: (approved: boolean) => {
+          if (releasing && !closed) {
+            if (!approved) finish("denied");
+            return true;
+          }
           if (closed || !ready) return false;
           if (approved) refresh();
+          if (approved && !closed && review) {
+            releasing = true;
+            report("releasing");
+            void review.release().then((ok) => {
+              if (closed) return;
+              if (!ok || signal.aborted || !current() || performance.now() >= deadline)
+                return stop();
+              report("resumed");
+              finish(threatened ? "unsafe" : "allowed");
+            }, stop);
+            return true;
+          }
           finish(approved ? "allowed" : "denied");
           return true;
         },
       };
-      const timer = setTimeout(() => finish("timeout"), 45_000);
+      const timer = setTimeout(() => finish("timeout"), deadline - performance.now());
       const heartbeat = setInterval(refresh, 2000);
       this.pending = entry;
+      void review?.ended.then((reason) => {
+        if (reason === "resumed") return;
+        report(reason);
+        if (!closed)
+          finish(reason === "timeout" ? "timeout" : reason === "cancelled" ? "denied" : "changed");
+      });
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) return stop();
       try {
-        void say(question + "45 秒内不回复我就停下。").then(() => {
-          ready = true;
-        }, stop);
+        void say(notice + question + "45 秒内不回复我就停下。").then(
+          () => {
+            if (closed) return;
+            previewState("waiting");
+            ready = true;
+          },
+          () => {
+            previewState("send_failed");
+            stop();
+          },
+        );
       } catch {
+        previewState("send_failed");
         stop();
       }
     });

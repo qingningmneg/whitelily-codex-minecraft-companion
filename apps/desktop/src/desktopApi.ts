@@ -15,7 +15,11 @@ import {
   type AutoConnectPreferenceInput,
 } from "../../../src/desktop/autoConnectPreference.js";
 import type { AccountSnapshot } from "../../../src/codex/accountService.js";
-import { isOreRevealTenths } from "../../../src/minecraft/orePreviewTiming.js";
+import {
+  isOreRevealTenths,
+  isOreReviewOptions,
+  type OreReviewOptions,
+} from "../../../src/minecraft/orePreviewTiming.js";
 import type { ModelIssue } from "../../../src/codex/modelIssue.js";
 import type { Backpack } from "../../../src/runtime/backpack.js";
 import type { TaskLimits } from "../../../src/safety/taskBudget.js";
@@ -97,6 +101,8 @@ export const WHITE_LILY_IPC_CHANNELS = {
   setAutoConnectPreference: "whitelily:set-auto-connect-preference",
   readOrePreviewDuration: "whitelily:read-ore-preview-duration",
   setOrePreviewDuration: "whitelily:set-ore-preview-duration",
+  readOreReview: "whitelily:read-ore-review",
+  setOreReview: "whitelily:set-ore-review",
   getMinecraftComponentStatus: "whitelily:get-minecraft-component-status",
   installMinecraftComponents: "whitelily:install-minecraft-components",
   removeMinecraftComponents: "whitelily:remove-minecraft-components",
@@ -330,6 +336,8 @@ export interface WhiteLilyDesktopApi extends Partial<ModelProviderApi> {
   /** Whole-batch reveal time in tenths of a second, independent of the current world. */
   readOrePreviewDuration?(): Promise<number>;
   setOrePreviewDuration?(tenths: number): Promise<number>;
+  readOreReview?(): Promise<OreReviewOptions>;
+  setOreReview?(options: OreReviewOptions): Promise<OreReviewOptions>;
   getMinecraftComponentStatus(candidateId: string): Promise<MinecraftComponentStatus>;
   installMinecraftComponents(
     candidateId: string,
@@ -350,6 +358,10 @@ export interface WhiteLilyDesktopApi extends Partial<ModelProviderApi> {
   }): Promise<DocumentEnvelope<WorldProfile | null>>;
   subscribeRuntime(listener: (event: DesktopRendererEvent) => void): () => void;
 }
+
+export type DiagnosticIssue = NonNullable<
+  Extract<DesktopCommand, { kind: "preview_diagnostics" }>["issue"]
+>;
 
 export interface WhiteLilyTask5Api {
   previewLegacyMaintenance(
@@ -407,7 +419,7 @@ export interface WhiteLilyTask5Api {
   }): Promise<MemoryMigrationMutationResult>;
   rollbackMemoryMigration(migrationId: string): Promise<MemoryMigrationMutationResult>;
   exportMemories(): Promise<{ status: "cancelled" | "saved" }>;
-  previewDiagnostics(): Promise<DiagnosticPreview>;
+  previewDiagnostics(issue?: DiagnosticIssue): Promise<DiagnosticPreview>;
   exportDiagnostics(exportId: string): Promise<{ status: "cancelled" | "saved" }>;
   readWorldProfile(): Promise<DocumentEnvelope<WorldProfile | null>>;
   updateSafetyProfile(input: {
@@ -591,6 +603,24 @@ export function createWhiteLilyApi(transport: PreloadTransport): WhiteLilyAppApi
       });
     },
     getAccount,
+    readOreReview: async (...args: readonly unknown[]) => {
+      validateNoDesktopApiInput(args);
+      const value = await transport.invoke(WHITE_LILY_IPC_CHANNELS.readOreReview);
+      if (!isOreReviewOptions(value)) throw new Error("invalid ore review");
+      return value;
+    },
+    setOreReview: async (...args: readonly unknown[]) => {
+      const [input] = args;
+      if (args.length !== 1 || !isOreReviewOptions(input)) throw new Error("invalid ore review");
+      const value = await transport.invoke(WHITE_LILY_IPC_CHANNELS.setOreReview, input);
+      if (
+        !isOreReviewOptions(value) ||
+        value.focus !== input.focus ||
+        value.freeze !== input.freeze
+      )
+        throw new Error("invalid ore review response");
+      return value;
+    },
     readOrePreviewDuration: async (...args: readonly unknown[]) => {
       validateNoDesktopApiInput(args);
       const value = await transport.invoke(WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration);
@@ -961,11 +991,28 @@ export function createWhiteLilyApi(transport: PreloadTransport): WhiteLilyAppApi
     },
     exportMemories: async () =>
       parseExportResult(await transport.invoke(WHITE_LILY_IPC_CHANNELS.exportMemories)),
-    previewDiagnostics: () =>
-      invokeCommand(WHITE_LILY_IPC_CHANNELS.previewDiagnostics, {
-        kind: "preview_diagnostics",
-      }),
-    exportDiagnostics: async (exportId: string) => {
+    previewDiagnostics: async (...args: readonly unknown[]) => {
+      if (args.length > 1 || (args.length === 1 && args[0] === undefined))
+        throw new Error("invalid diagnostic preview");
+      const { command } = parseDesktopRequest({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "preload",
+        command: { kind: "preview_diagnostics", ...(args.length ? { issue: args[0] } : {}) },
+      });
+      if (command.kind !== "preview_diagnostics") throw new Error("invalid diagnostic preview");
+      const channel = WHITE_LILY_IPC_CHANNELS.previewDiagnostics;
+      return parseDesktopCommandResult(
+        command,
+        command.issue === undefined
+          ? await transport.invoke(channel)
+          : await transport.invoke(channel, command.issue),
+      );
+    },
+    exportDiagnostics: async (...args: readonly unknown[]) => {
+      if (args.length !== 1 || typeof args[0] !== "string") {
+        throw new Error("invalid diagnostic export");
+      }
+      const exportId = args[0];
       const command = parseDesktopRequest({
         version: DESKTOP_PROTOCOL_VERSION,
         id: "preload",

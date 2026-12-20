@@ -1259,6 +1259,7 @@ export function createProductionRuntime(
     onAuthorityLost: context.reportAuthorityLoss,
     requestedTaskLimits: effectiveWorldSafety.taskLimits,
     readOreRevealTenths: () => orePreviewPreferences.read(),
+    readOreReview: () => orePreviewPreferences.readReview(),
     ...(effectiveWorldSafety.preset === "standard" && context.readTaskLimitPreferences
       ? { readTaskLimitPreferences: context.readTaskLimitPreferences }
       : {}),

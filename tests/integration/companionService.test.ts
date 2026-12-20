@@ -6541,6 +6541,67 @@ describe("explicit owner pause", () => {
 });
 
 describe("CompanionService recovery", () => {
+  it("does not expose an arbitrary exception name on recovery restart", async () => {
+    const value = await harness({
+      persistedState: {
+        lastMode: "friend",
+        paused: true,
+        unfinishedTaskSummary: "PRIVATE_SUMMARY",
+      },
+      codexStartErrors: [
+        undefined,
+        Object.assign(new Error("PRIVATE_MESSAGE"), { name: "PRIVATE_NAME" }),
+      ],
+    });
+    await value.start();
+    await emitCommand(value, "!resume");
+    await vi.waitFor(() => expect(value.service.desktopRecoveryState()).toBe("failed"));
+    expect(value.diagnostics).toContainEqual({
+      event: "codex_recovery_failed",
+      fields: { stage: "restart", code: "unknown" },
+    });
+    expect(JSON.stringify(value.diagnostics)).not.toContain("PRIVATE_");
+  });
+
+  it.each([
+    ["invalid", "PRIVATE_SECOND_INVALID", "回复格式异常"],
+    [
+      "disconnected",
+      Object.assign(new Error("PRIVATE_ERROR"), { name: "PRIVATE_NAME", code: "ECONNRESET" }),
+      "连接中断",
+    ],
+  ] as const)(
+    "reports %s during recovery repair without logging provider data",
+    async (reason, second, notice) => {
+      const value = await harness({
+        persistedState: {
+          lastMode: "friend",
+          paused: true,
+          unfinishedTaskSummary: "PRIVATE_SUMMARY",
+        },
+        executionResponses: ['{"reply":"PRIVATE_BAD_SCHEMA"}', second],
+      });
+      await value.service.start("deepseek-chat");
+      await emitCommand(value, "!resume");
+      await vi.waitFor(() => expect(value.service.desktopRecoveryState()).toBe("failed"));
+      expect(value.service.desktopModelIssue()).toEqual({ provider: "deepseek", reason });
+      expect(value.minecraft.chatLog.at(-1)).toContain(notice);
+      expect(value.mode.snapshot().paused).toBe(true);
+      expect(value.diagnostics).toContainEqual({
+        event: "codex_recovery_failed",
+        fields: { stage: "repair", code: reason },
+      });
+      expect(JSON.stringify(value.diagnostics)).not.toContain("PRIVATE_");
+      const prompts = value.codex.turnsFor("execution").map((turn) => turn.text);
+      expect(prompts).toHaveLength(2);
+      for (const prompt of prompts)
+        expect(prompt).toContain(
+          '{"reply":"","proactiveKind":null,"task":null,"memoryCandidates":[]}',
+        );
+      expect(prompts[1]).not.toContain("PRIVATE_");
+    },
+  );
+
   it("recovers an externally managed session with the exact live model and reasoning effort", async () => {
     const value = await harness({
       runtimeReasoningEffort: "xhigh",
@@ -9598,7 +9659,11 @@ describe("CompanionService output and commands", () => {
     expect(value.confirmations.get(confirmationId)).toBeUndefined();
     expect(value.taskController.current()).toBeNull();
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
-    expect(value.errors).toContain("Error: confirmation timer set failed");
+    expect(value.diagnostics).toContainEqual({
+      event: "confirmation_expiry_timer_set_failed",
+      fields: { code: "Error" },
+    });
+    expect(JSON.stringify(value.diagnostics)).not.toContain("confirmation timer set failed");
 
     value.codex.releaseTurnResult(0);
     await value.untilTurnSettled();
@@ -9694,7 +9759,11 @@ describe("CompanionService output and commands", () => {
 
     await expect(value.stop()).resolves.toBeUndefined();
 
-    expect(value.errors).toContain("Error: confirmation timer clear failed");
+    expect(value.diagnostics).toContainEqual({
+      event: "confirmation_expiry_timer_clear_failed",
+      fields: { code: "Error" },
+    });
+    expect(JSON.stringify(value.diagnostics)).not.toContain("confirmation timer clear failed");
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:process_exit"]);
     value.fireConfirmationTimer(timer!.id);
     await Promise.resolve();

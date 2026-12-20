@@ -2,6 +2,8 @@ import type { Vec3, WorldSnapshot } from "../domain/types.js";
 import type { ResourceReadPort } from "../resources/resourceTypes.js";
 
 export const FOOD_FISH_ATTACK_REACH = 3;
+// Survey only. Reaching and breaking ore always use the shorter physical limits.
+export const ORE_SURVEY_RADIUS = 6;
 
 export interface InspectedBlock {
   readonly name: string;
@@ -77,6 +79,12 @@ export interface BreakPreview {
 }
 
 export interface MinecraftPort {
+  beginOreReview?(
+    blocks: readonly BreakTarget[],
+    timing: number | undefined,
+    options: import("./orePreviewTiming.js").OreReviewOptions,
+    signal: AbortSignal,
+  ): Promise<import("./oreReview.js").ReviewResult>;
   /** Temporary visual hint only. It cannot approve an action or modify blocks. */
   beginBreakPreview?(
     blocks: readonly BreakTarget[],
@@ -92,9 +100,13 @@ export interface MinecraftPort {
   snapshot(ownerUsername: string): Promise<WorldSnapshot>;
   /** Synchronous dispatch check without refreshing entity or search authority. */
   currentBotPosition?(): Vec3;
+  /** Only the live, registered bot entity can identify its own snapshot entry. */
+  currentBotEntityId?(): number | undefined;
   findBlock(blockName: string, maxDistance: number): Promise<Vec3 | null>;
   inspectBlock(position: Vec3): Promise<InspectedBlock | null>;
   findBlocks(query: BlockSearchQuery): Promise<BlockSearchResult>;
+  /** Loaded ore within the local survey radius. No visibility or permission implied. */
+  nearbyOreBlocks?(): readonly InspectedBlock[];
   furnaceSnapshot(position: Vec3, isCurrent?: () => boolean): Promise<FurnaceSnapshot>;
   say(message: string): Promise<void>;
   teleportToOwner?(username: string, signal: AbortSignal): Promise<void>;

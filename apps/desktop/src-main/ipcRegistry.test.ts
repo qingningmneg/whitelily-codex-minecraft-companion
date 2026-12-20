@@ -464,6 +464,24 @@ describe("IPC registry", () => {
       const inputs = [3, 50, 4, 29];
       expect(await Promise.all(inputs.map((n) => api.setOrePreviewDuration!(n)))).toEqual(inputs);
       expect(await new OrePreviewPreferences(root).read()).toBe(29);
+      expect(await api.readOreReview!()).toEqual({ focus: false, freeze: false });
+      for (const bad of [
+        null,
+        {},
+        { focus: 1, freeze: true },
+        { focus: true, freeze: true, extra: 1 },
+      ]) {
+        await expect(h.invoke("whitelily:set-ore-review", bad)).rejects.toThrow();
+        await expect(api.setOreReview!(bad as never)).rejects.toThrow();
+      }
+      const flags = [
+        { focus: true, freeze: false },
+        { focus: false, freeze: true },
+        { focus: true, freeze: true },
+      ];
+      expect(await Promise.all(flags.map((opt) => api.setOreReview!(opt)))).toEqual(flags);
+      expect(await new OrePreviewPreferences(root).readReview()).toEqual(flags[2]);
+      expect(await api.readOrePreviewDuration!()).toBe(29);
       expect(h.request).not.toHaveBeenCalled();
     } finally {
       h.cleanup();
@@ -913,6 +931,8 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference,
         WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration,
         WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
+        WHITE_LILY_IPC_CHANNELS.readOreReview,
+        WHITE_LILY_IPC_CHANNELS.setOreReview,
       ].sort(),
     );
     expect(handlers.has("whitelily:execute")).toBe(false);
@@ -1102,6 +1122,7 @@ describe("IPC registry", () => {
       if (command.kind === "export_redacted_memories") return memoryEnvelope;
       if (command.kind === "preview_diagnostics") {
         return {
+          release: "R29.3",
           exportId: "diagnostic_1234567890",
           actionCapability: {
             workspaceVersion: "workspace-1",
@@ -1118,6 +1139,7 @@ describe("IPC registry", () => {
             { logicalName: "app-log.jsonl", size: 20, redactions: 0 },
             { logicalName: "audit-log.jsonl", size: 20, redactions: 0 },
             { logicalName: "config-schema-summary.json", size: 20, redactions: 0 },
+            { logicalName: "issue-summary.json", size: 20, redactions: 0 },
           ],
           omitted: [
             "minecraft-saves",
@@ -1190,6 +1212,24 @@ describe("IPC registry", () => {
     await expect(invoke(WHITE_LILY_IPC_CHANNELS.previewDiagnostics)).resolves.toMatchObject({
       exportId: "diagnostic_1234567890",
     });
+    const issue = { area: "mining", frequency: "sometimes", symptom: "missing_preview" };
+    await expect(invoke(WHITE_LILY_IPC_CHANNELS.previewDiagnostics, issue)).resolves.toMatchObject({
+      release: "R29.3",
+      exportId: "diagnostic_1234567890",
+    });
+    expect(request).toHaveBeenLastCalledWith({ kind: "preview_diagnostics", issue });
+    const requestsBeforeInvalidPreview = vi.mocked(request).mock.calls.length;
+    for (const args of [
+      [undefined],
+      [null],
+      ["private chat"],
+      [{ ...issue, symptom: "private text" }],
+      [{ ...issue, path: "private.zip" }],
+      [issue, "private.zip"],
+    ]) {
+      await expect(invoke(WHITE_LILY_IPC_CHANNELS.previewDiagnostics, ...args)).rejects.toThrow();
+    }
+    expect(request).toHaveBeenCalledTimes(requestsBeforeInvalidPreview);
     await expect(
       invoke(WHITE_LILY_IPC_CHANNELS.exportDiagnostics, "diagnostic_1234567890"),
     ).resolves.toEqual({ status: "saved" });
@@ -2080,6 +2120,8 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setAutoConnectPreference,
         WHITE_LILY_IPC_CHANNELS.readOrePreviewDuration,
         WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
+        WHITE_LILY_IPC_CHANNELS.readOreReview,
+        WHITE_LILY_IPC_CHANNELS.setOreReview,
       ].sort(),
     );
     expect(unsubscribeSupervisor).toHaveBeenCalledOnce();
@@ -2309,6 +2351,8 @@ describe("typed preload API", () => {
         "setAutoConnectPreference",
         "readOrePreviewDuration",
         "setOrePreviewDuration",
+        "readOreReview",
+        "setOreReview",
       ].sort(),
     );
     await api.status();

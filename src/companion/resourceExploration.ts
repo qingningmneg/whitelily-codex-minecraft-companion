@@ -31,6 +31,7 @@ export interface ScoutRequest {
   radius: number;
 }
 export interface ScoutContext {
+  trace?: import("../diagnostics/supportEvents.js").SupportTrace;
   minecraft: MinecraftPort;
   executor: ActionExecutor;
   budget: TurnToolBudget;

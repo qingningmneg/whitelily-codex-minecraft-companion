@@ -718,6 +718,16 @@ describe("desktop protocol v1", () => {
 
   it("accepts only opaque capability-shaped diagnostic commands and strict path-free results", () => {
     const previewCommand = { kind: "preview_diagnostics" as const };
+    const issue = { area: "mining", frequency: "sometimes", symptom: "missing_preview" };
+    const previewIssue = (input: unknown) =>
+      parseDesktopRequest({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "diagnostic-issue",
+        command: { ...previewCommand, issue: input },
+      });
+    expect(previewIssue(issue)).toMatchObject({ command: { issue } });
+    expect(() => previewIssue({ ...issue, raw: "private" })).toThrow();
+    expect(() => previewIssue({ ...issue, symptom: "secret" })).toThrow();
     const archiveCommand = {
       kind: "prepare_diagnostic_archive" as const,
       exportId: "diagnostic_1234567890",
@@ -764,6 +774,7 @@ describe("desktop protocol v1", () => {
         { logicalName: "app-log.jsonl", size: 20, redactions: 0 },
         { logicalName: "audit-log.jsonl", size: 20, redactions: 0 },
         { logicalName: "config-schema-summary.json", size: 20, redactions: 0 },
+        { logicalName: "issue-summary.json", size: 20, redactions: 0 },
       ],
       omitted: [
         "minecraft-saves",

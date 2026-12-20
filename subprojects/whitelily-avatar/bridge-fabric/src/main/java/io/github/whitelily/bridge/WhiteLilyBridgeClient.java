@@ -18,6 +18,7 @@ public final class WhiteLilyBridgeClient implements ClientModInitializer {
     ResourceEvidenceNetworking.register();
     BreakPreviewNetworking.register();
     BreakPreviewRenderer.register();
+    OreFocusClient.register();
     Path presenceDirectory = BridgeRuntime.preparePresenceDirectory();
     Optional<Instant> processStart = ProcessHandle.current().info().startInstant();
     if (presenceDirectory == null || processStart.isEmpty()) {

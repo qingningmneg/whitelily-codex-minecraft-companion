@@ -1,5 +1,6 @@
 package io.github.whitelily.bridge;
 
+import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexConsumer;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -9,7 +10,9 @@ import net.fabricmc.fabric.api.client.networking.v1.ClientPlayConnectionEvents;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderContext;
 import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.resources.ResourceLocation;
@@ -44,6 +47,8 @@ public final class BreakPreviewRenderer {
   private static final int MAX_TARGETS = 64;
   private static final double OFFSET = 0.002;
   private static final long START = System.nanoTime();
+  private static final ResourceLocation WHITE =
+      ResourceLocation.withDefaultNamespace("textures/misc/white.png");
 
   private BreakPreviewRenderer() {}
 
@@ -51,7 +56,7 @@ public final class BreakPreviewRenderer {
     ClientWorldEvents.AFTER_CLIENT_WORLD_CHANGE.register((client, world) -> CURRENT.set(null));
     ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> CURRENT.set(null));
     ClientTickEvents.END_CLIENT_TICK.register(BreakPreviewRenderer::current);
-    WorldRenderEvents.AFTER_ENTITIES.register(BreakPreviewRenderer::render);
+    WorldRenderEvents.LAST.register(BreakPreviewRenderer::render);
   }
 
   // The integrated server publishes a new immutable snapshot in its own thread.
@@ -121,11 +126,26 @@ public final class BreakPreviewRenderer {
     return frame;
   }
 
+  // Iris 1.8.11 maps this to ENTITIES_EYES_TRANS. Its debug structure
+  // pipeline is unmapped, and Bliss clips translucent beacon vertices.
+  static RenderType previewLayer() {
+    return RenderType.entityTranslucentEmissive(WHITE, false);
+  }
+
   private static void render(WorldRenderContext context) {
+    var review = OreReview.current();
+    try {
+      renderPreview(context);
+    } catch (RuntimeException error) {
+      if (review == null) throw error;
+      OreFocusClient.failed(review, error);
+    }
+  }
+
+  private static void renderPreview(WorldRenderContext context) {
     var client = Minecraft.getInstance();
     var frame = current(client);
-    if (frame == null || context.world() != client.level
-        || context.consumers() == null || context.matrixStack() == null) return;
+    if (frame == null || context.world() != client.level || context.matrixStack() == null) return;
     var level = context.world();
     // Never substitute a replacement block, guess the rest of a tree, or mark a partial list.
     for (Target target : frame.targets()) {
@@ -140,8 +160,10 @@ public final class BreakPreviewRenderer {
     var eye = context.camera().getPosition();
     long now = System.nanoTime();
     Matrix4f pose = context.matrixStack().last().pose();
-    // Position/color quads use vanilla depth testing with no depth writes or GL state overrides.
-    var buffer = context.consumers().getBuffer(RenderType.debugStructureQuads());
+    // LAST runs after the entity batches have closed. Draw just our own mesh
+    // immediately, with vanilla depth testing and no depth writes.
+    var layer = previewLayer();
+    var buffer = Tesselator.getInstance().begin(layer.mode(), layer.format());
     int steps = frame.targets().size() <= 8 ? 16 : 8;
     for (int i = 0; i < frame.targets().size(); i++) {
       var target = frame.targets().get(i);
@@ -152,6 +174,9 @@ public final class BreakPreviewRenderer {
       int resolution = boxes.size() == 1 ? steps : 4;
       for (var box : boxes) paint(buffer, pose, box.move(pos), eye, frame, i, now, resolution);
     }
+    var mesh = buffer.build();
+    if (mesh != null) layer.draw(mesh);
+    OreFocusClient.capture(context, frame);
   }
 
   // Client visuals never change the selection or grant permission to break a block.
@@ -219,7 +244,7 @@ public final class BreakPreviewRenderer {
         int color = ((int) (125 + 68 * glint) << 16) | ((int) (69 + 151 * glint) << 8) | 255;
         int outer = (alpha << 24) | color;
         int inner = ((alpha / 2) << 24) | color;
-        // A triangle in the shared vanilla quad buffer.
+        // A triangle in the quad buffer.
         edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, cut * .5, .090, outer);
         edgeVertex(out, pose, eye, axis, plane, left, bottom, edge, (cut + 1) * .5, .090, outer);
         vertex(out, pose, eye, axis, plane, centerU, centerV, inner);
@@ -295,7 +320,11 @@ public final class BreakPreviewRenderer {
     double x = axis == 1 ? plane : u;
     double y = axis == 2 ? plane : v;
     double z = axis == 0 ? plane : axis == 1 ? u : v;
-    out.addVertex(pose, (float) (x - eye.x), (float) (y - eye.y), (float) (z - eye.z)).setColor(color);
+    // A white texel and uniform upward lighting preserve the per-vertex
+    // lacquer colors on all six faces, including without a shader pack.
+    out.addVertex(pose, (float) (x - eye.x), (float) (y - eye.y), (float) (z - eye.z))
+        .setColor(color).setUv(.5f, .5f).setOverlay(OverlayTexture.NO_OVERLAY)
+        .setLight(LightTexture.FULL_BRIGHT).setNormal(0, 1, 0);
   }
 
   // Two diagonal sweeps at different speeds. A cool violet base keeps the wood grain visible.

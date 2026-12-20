@@ -23,6 +23,7 @@ public final class BreakPreviewNetworking {
   private BreakPreviewNetworking() {}
 
   static void register() {
+    OreReviewNetworking.register();
     PayloadTypeRegistry.playC2S().register(BreakPreviewPayload.TYPE, BreakPreviewPayload.CODEC);
     ServerPlayNetworking.registerGlobalReceiver(BreakPreviewPayload.TYPE, BreakPreviewNetworking::receive);
     ServerTickEvents.END_SERVER_TICK.register(server -> SESSION.expire(server, System.nanoTime()));
@@ -31,11 +32,15 @@ public final class BreakPreviewNetworking {
 
   /** Bind to the original player *before* Fabric queues the callback on the server thread. */
   public static void bind(ServerGamePacketListenerImpl listener, ServerboundCustomPayloadPacket packet) {
-    if (!(packet.payload() instanceof BreakPreviewPayload payload)) return;
+    if (!(packet.payload() instanceof BreakPreviewPayload)
+        && !(packet.payload() instanceof OreReviewPayload)) return;
     ServerPlayer player = listener.player;
     Connection connection = ((ServerCommonPacketListenerImplAccessor) listener).whitelily$connection();
     if (connection.getPacketListener() == listener && connection.isConnected() && player.connection == listener) {
-      ConnectionEvidenceGrants.current(player.server, connection, player).ifPresent(payload::bind);
+      ConnectionEvidenceGrants.current(player.server, connection, player).ifPresent(grant -> {
+        if (packet.payload() instanceof BreakPreviewPayload payload) payload.bind(grant);
+        if (packet.payload() instanceof OreReviewPayload payload) payload.bind(grant);
+      });
     }
   }
 
@@ -51,11 +56,13 @@ public final class BreakPreviewNetworking {
     var grant = ConnectionEvidenceGrants.current(server, connection, player).orElse(null);
     long now = System.nanoTime();
     var plan = payload.claim(grant, now);
-    if (plan == null) return;
+    if (plan == null || OreReviewNetworking.occupied(server)) return;
     ServerLevel level = player.serverLevel();
     SESSION.accept(server, connection, player, grant, plan, level.dimension().location().toString(),
         target -> matches(level, target), now, payload.ttlMillis(now));
   }
+
+  static void clearLegacy(Object server) { SESSION.clear(server); }
 
   private static boolean matches(ServerLevel level, Target target) {
     var pos = new BlockPos(target.x(), target.y(), target.z());

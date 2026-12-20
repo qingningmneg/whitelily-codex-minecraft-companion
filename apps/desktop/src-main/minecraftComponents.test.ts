@@ -34,7 +34,8 @@ const FIXTURE_PID = process.pid;
 const PROCESS_STARTED_AT = 1_785_196_800_123;
 const BEFORE_PROCESS_START = new Date(PROCESS_STARTED_AT - 10_000);
 const AFTER_PROCESS_START = new Date(PROCESS_STARTED_AT + 10_000);
-const BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
+const BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.3.0.jar";
+const GLINT_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.4.jar";
 const PRIOR_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.3.jar";
 const PREVIEW_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.2.jar";
 const BEFORE_PREVIEW_BRIDGE_FILE = "whitelily-bridge-fabric-1.21.5-0.2.1.jar";
@@ -55,6 +56,7 @@ interface Fixture {
   readonly presence: string;
   readonly candidateId: string;
   readonly bridge: Buffer;
+  readonly glintBridge: Buffer;
   readonly priorBridge: Buffer;
   readonly previewBridge: Buffer;
   readonly beforePreviewBridge: Buffer;
@@ -107,7 +109,8 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
   await mkdir(mods, { recursive: true });
   await mkdir(resources);
   await mkdir(presence);
-  const bridge = options.bridgeBytes ?? jar("whitelily_bridge", "0.2.4");
+  const bridge = options.bridgeBytes ?? jar("whitelily_bridge", "0.3.0");
+  const glintBridge = jar("whitelily_bridge", "0.2.4");
   const priorBridge = jar("whitelily_bridge", "0.2.3");
   const previewBridge = jar("whitelily_bridge", "0.2.2");
   const beforePreviewBridge = jar("whitelily_bridge", "0.2.1");
@@ -140,8 +143,15 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
         bytes: bridge.byteLength,
         sha256: sha256(bridge),
         modId: "whitelily_bridge",
-        version: "0.2.4",
+        version: "0.3.0",
         prior: [
+          {
+            fileName: GLINT_BRIDGE_FILE,
+            bytes: glintBridge.byteLength,
+            sha256: sha256(glintBridge),
+            modId: "whitelily_bridge",
+            version: "0.2.4",
+          },
           {
             fileName: PRIOR_BRIDGE_FILE,
             bytes: priorBridge.byteLength,
@@ -229,6 +239,7 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
     resources,
     presence,
     bridge,
+    glintBridge,
     priorBridge,
     previewBridge,
     beforePreviewBridge,
@@ -340,7 +351,7 @@ async function writePresence(
       pid: FIXTURE_PID,
       processStartEpochMs: PROCESS_STARTED_AT,
       minecraftVersion: "1.21.5",
-      bridgeVersion: "0.2.4",
+      bridgeVersion: "0.3.0",
       writtenAt: PROCESS_STARTED_AT + 100,
       ...patch,
     })}\n`,
@@ -353,8 +364,9 @@ describe("Minecraft component manager", () => {
     const fixture = await createFixture();
     try {
       const bridge = fixture.manifest.artifacts.find(({ modId }) => modId === "whitelily_bridge")!;
-      expect(bridge.version).toBe("0.2.4");
+      expect(bridge.version).toBe("0.3.0");
       expect(bridge.prior.map(({ version }) => version)).toEqual([
+        "0.2.4",
         "0.2.3",
         "0.2.2",
         "0.2.1",
@@ -442,6 +454,7 @@ describe("Minecraft component manager", () => {
   });
 
   it.each([
+    [GLINT_BRIDGE_FILE, "glintBridge"],
     [PRIOR_BRIDGE_FILE, "priorBridge"],
     [PREVIEW_BRIDGE_FILE, "previewBridge"],
     [BEFORE_PREVIEW_BRIDGE_FILE, "beforePreviewBridge"],
@@ -565,6 +578,7 @@ describe("Minecraft component manager", () => {
   });
 
   it.each([
+    [GLINT_BRIDGE_FILE, "0.2.4"],
     [PRIOR_BRIDGE_FILE, "0.2.3"],
     [PREVIEW_BRIDGE_FILE, "0.2.2"],
     [BEFORE_PREVIEW_BRIDGE_FILE, "0.2.1"],

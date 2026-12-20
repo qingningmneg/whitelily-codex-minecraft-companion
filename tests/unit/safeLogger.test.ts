@@ -1,8 +1,22 @@
-import { mkdtemp, readFile } from "node:fs/promises";
+import {
+  link,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  stat,
+  symlink,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { SafeLogger } from "../../src/logging/safeLogger.js";
+import {
+  SafeLogger,
+  COMPANION_LOG_MAX_BYTES,
+  COMPANION_LOG_RETAINED_FILES,
+} from "../../src/logging/safeLogger.js";
 
 async function logPath(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), "whitelily-log-"));
@@ -10,6 +24,90 @@ async function logPath(): Promise<string> {
 }
 
 describe("SafeLogger", () => {
+  it("bounds the companion log and all four histories across concurrent instances", async () => {
+    expect(COMPANION_LOG_RETAINED_FILES).toBe(5);
+    expect(COMPANION_LOG_MAX_BYTES).toBe(5 * 1024 * 1024);
+    const dir = await mkdtemp(join(tmpdir(), "whitelily-rotation-"));
+    const path = join(dir, "companion.log");
+    const writers = [
+      new SafeLogger(path, { maxBytes: 155 }),
+      new SafeLogger(path, { maxBytes: 155 }),
+    ];
+    await Promise.all(
+      Array.from({ length: 12 }, (_, counter) =>
+        writers[counter % 2]!.info("mining_scan", {
+          counter,
+          chat: "private chat",
+          email: "user@example.invalid",
+        }),
+      ),
+    );
+    expect((await readdir(dir)).sort()).toEqual([
+      "companion.log",
+      "companion.log.1",
+      "companion.log.2",
+      "companion.log.3",
+      "companion.log.4",
+    ]);
+    for (let i = 0; i < 5; i++) {
+      const name = i === 0 ? path : path + "." + i;
+      const raw = await readFile(name, "utf8");
+      expect(raw.endsWith("\n")).toBe(true);
+      expect(raw).not.toContain("private chat");
+      expect(raw).not.toContain("user@example.invalid");
+      expect((await stat(name)).size).toBeLessThanOrEqual(155);
+      expect(JSON.parse(raw)).toMatchObject({ event: "mining_scan", counter: 11 - i });
+    }
+  });
+  it("rotates by UTF-8 bytes, preserves exact fits and refuses oversize lines without rotation", async () => {
+    const path = await logPath();
+    const fields = { note: "白百合" };
+    const bytes = Buffer.byteLength(
+      JSON.stringify({ ...fields, at: new Date().toISOString(), level: "info", event: "ore" }) +
+        "\n",
+    );
+    const logger = new SafeLogger(path, { maxBytes: bytes * 2, retainedFiles: 2 });
+    await logger.info("ore", fields);
+    await logger.info("ore", fields);
+    const previous = await readFile(path, "utf8");
+    expect(Buffer.byteLength(previous)).toBe(bytes * 2);
+    await expect(logger.info("ore", { note: "白".repeat(bytes) })).rejects.toThrow(
+      "log append failed",
+    );
+    expect(await readFile(path, "utf8")).toEqual(previous);
+    await expect(stat(path + ".1")).rejects.toMatchObject({ code: "ENOENT" });
+    await logger.info("ore", fields);
+    expect(await readFile(path + ".1", "utf8")).toEqual(previous);
+    expect((await stat(path)).size).toBe(bytes);
+  });
+  it("rejects untrusted log directories, hard links and linked histories before any write", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "whitelily-log-links-"));
+    const outside = join(dir, "outside");
+    await mkdir(outside);
+    const secret = join(outside, "companion.log");
+    await writeFile(secret, "untouched");
+    const junction = join(dir, "junction");
+    await symlink(outside, junction, "junction");
+    await expect(new SafeLogger(join(junction, "companion.log")).info("test")).rejects.toThrow(
+      "log append failed",
+    );
+    const path = join(dir, "companion.log");
+    const logger = new SafeLogger(path, { maxBytes: 128 });
+    await link(secret, path);
+    await expect(logger.info("test")).rejects.toThrow("log append failed");
+    await unlink(path);
+    await writeFile(path, "x".repeat(128));
+    await link(secret, path + ".4");
+    await expect(logger.info("test")).rejects.toThrow("log append failed");
+    expect(await readFile(path, "utf8")).toBe("x".repeat(128));
+    await unlink(path + ".4");
+    await logger.error("recovered");
+    expect(JSON.parse(await readFile(path, "utf8"))).toMatchObject({
+      level: "error",
+      event: "recovered",
+    });
+    expect(await readFile(secret, "utf8")).toBe("untouched");
+  });
   it("redacts secrets and drops root full chat fields", async () => {
     const path = await logPath();
     const logger = new SafeLogger(path);

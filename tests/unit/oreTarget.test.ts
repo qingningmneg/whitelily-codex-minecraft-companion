@@ -2,10 +2,12 @@ import { describe, it, expect } from "vitest";
 import {
   selectOreTarget,
   recheckOreTarget,
+  scoutOreBatch,
   selectOreBatch,
   approachOreTarget,
   type OreTarget,
   type OreKind,
+  type OreScanDiagnostics,
   type OreTargetContext,
 } from "../../src/companion/oreTarget.js";
 import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
@@ -75,6 +77,33 @@ function cave(kind: OreKind = "any", tool = "iron_pickaxe") {
   return { ctx, world, put, blocks, blind, charges, abort };
 }
 describe("local ore selection", () => {
+  it("does not confuse touching an ore wall with standing on the ore", async () => {
+    const { ctx, world, put } = cave();
+    put("iron_ore", p(1));
+    world.botPosition = p(0.7, -23, 0.5);
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "batch" });
+  });
+  it("distinguishes floor support from concealed ore and rejects a blocked sidestep", async () => {
+    const { ctx, put, blind } = cave();
+    put("iron_ore", p(0, -24));
+    ctx.minecraft.probeDryPath = async () => "blocked";
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({
+      status: "none",
+      reason: "unsafe",
+      reply: expect.stringContaining("我脚下"),
+    });
+    blind.add(key(p(0, -24)));
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "none", reason: "hidden" });
+  });
+  it("never uses another ore as a landing spot or sidesteps towards lava", async () => {
+    const { ctx, put } = cave("iron");
+    put("iron_ore", p(0, -24));
+    put("coal_ore", p(1, -24));
+    put("lava", p(2, -24));
+    const result = await selectOreBatch(ctx, 30);
+    expect(result).toMatchObject({ status: "none", reason: "unsafe" });
+    expect(result).not.toHaveProperty("stepAside");
+  });
   it("prefers a visible harvestable ore over a closer hidden vein and ignores search order", async () => {
     const { ctx, put, blind } = cave();
     put("coal_ore", p(4));
@@ -391,6 +420,220 @@ const lockedIron = (position: Vec3): OreTarget => ({
 });
 
 describe("continuous ore selection", () => {
+  it.each([
+    ["water", 1, 0],
+    ["flowing_water", 1, 0],
+    ["lava", 0, 1],
+    ["flowing_lava", 0, 1],
+    ["stone", 0, 0],
+  ] as const)(
+    "counts cached adjacent %s while preserving the obstructed ray and read budget",
+    async (material, waterAdjacent, lavaAdjacent) => {
+      const { ctx, put, reads } = openFloor();
+      put("iron_ore", p(7, -22));
+      put(material, p(6, -22));
+      const plain = await selectOreBatch(ctx, 30);
+      expect(plain).toMatchObject({ status: "none", reason: "hidden" });
+      const original = reads.splice(0);
+      const scans: OreScanDiagnostics[] = [];
+      ctx.onOreScan = (report) => {
+        scans.push(report);
+      };
+      expect(await selectOreBatch(ctx, 30)).toEqual(plain);
+      expect(reads).toEqual(original);
+      expect(scans).toMatchObject([{ hidden: 1, unsafe: 0, waterAdjacent, lavaAdjacent }]);
+    },
+  );
+  it("includes known fluid hazards without inspecting hidden six-neighbor cells just for diagnostics", async () => {
+    const { ctx, put, reads, blind } = openFloor();
+    put("iron_ore", p(3, -22));
+    put("water", p(3, -21));
+    put("iron_ore", p(-2, -22));
+    put("lava", p(-2, -21));
+    blind.add(key(p(-2, -22)));
+    const scans: OreScanDiagnostics[] = [];
+    ctx.onOreScan = (report) => {
+      scans.push(report);
+    };
+    await selectOreBatch(ctx, 30);
+    expect(scans).toMatchObject([{ unsafe: 1, hidden: 1, waterAdjacent: 1, lavaAdjacent: 0 }]);
+    expect(reads).not.toContain(key(p(-2, -21)));
+  });
+  it("ignores its own live player entry when the next step is 0.807 blocks from the origin", async () => {
+    const { ctx, put, world } = cave("iron");
+    world.botPosition = p(0.693, -23, 0.5);
+    const player = { id: 18, kind: "player", position: { ...world.botPosition } };
+    world.nearbyEntities = [player];
+    const lock = lockedIron(p(8, -22));
+    put(lock.blockName, lock.position);
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "none", reason: "path" });
+    ctx.minecraft.currentBotEntityId = () => player.id;
+    expect((await scoutOreBatch(ctx, 30)).group).toEqual({ status: "batch", targets: [lock] });
+    expect(await approachOreTarget(ctx, lock)).toMatchObject({ status: "approach" });
+    world.nearbyEntities.push({ ...player, kind: "minecraft:player", id: 19 });
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "none", reason: "path" });
+    world.nearbyEntities = [{ ...player, position: p(1.5, -23, 0.5) }];
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "none", reason: "path" });
+    world.nearbyEntities = [player];
+    world.ownerPosition = player.position;
+    expect(await approachOreTarget(ctx, lock)).toMatchObject({ status: "none", reason: "path" });
+    delete world.ownerPosition;
+    put("iron_ore", p(0, -24));
+    expect(await recheckOreTarget(ctx, lockedIron(p(0, -24)))).toMatchObject({
+      status: "none",
+      reason: "unsafe",
+      occupied: { self: true },
+    });
+  });
+  it("exposes only counts from the stationary scan and tolerates failing observers", async () => {
+    const { ctx, put, blind } = cave("iron");
+    put("iron_ore", p(-2));
+    put("iron_ore", p(1));
+    blind.add(key(p(1)));
+    put("iron_ore", p(9, -22));
+    const seen: OreScanDiagnostics[] = [];
+    ctx.onOreScan = (scan) => {
+      seen.push(scan);
+      throw Error("test observer failed");
+    };
+    expect((await scoutOreBatch(ctx, 30)).group).toMatchObject({ status: "batch" });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      pages: 1,
+      truncatedPages: 0,
+      pageCandidates: 3,
+      supplemented: 0,
+      checked: 3,
+      ready: 1,
+      hidden: 1,
+      approach: 1,
+      path: 0,
+    });
+    expect(Object.values(seen[0]!).every((n) => Number.isSafeInteger(n) && n >= 0)).toBe(true);
+    ctx.onOreScan = async (scan) => {
+      seen.push(scan);
+      throw Error("rejected diagnostics");
+    };
+    ctx.minecraft.probeDryPath = async () => "unknown";
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "batch" });
+    expect(seen[1]).toMatchObject({
+      path: 1,
+      approach: 0,
+      probes: 12,
+      unknownProbes: 12,
+      blockedProbes: 0,
+      probeLimit: 1,
+    });
+    await recheckOreTarget(ctx, lockedIron(p(-2)));
+    expect(seen).toHaveLength(2);
+  });
+  it("counts only new same-kind positions in the local supplement", async () => {
+    const { ctx, put } = cave("iron");
+    put("iron_ore", p(1));
+    put("iron_ore", p(-2));
+    ctx.minecraft.findBlocks = async () => ({ blocks: [block("iron_ore", p(1))], truncated: true });
+    ctx.minecraft.nearbyOreBlocks = () => [
+      block("iron_ore", p(1)),
+      block("iron_ore", p(-2)),
+      block("coal_ore", p(2)),
+    ];
+    let report: OreScanDiagnostics | undefined;
+    ctx.onOreScan = (event) => {
+      report = event;
+    };
+    await selectOreBatch(ctx, 30);
+    expect(report).toMatchObject({
+      pages: 1,
+      truncatedPages: 1,
+      pageCandidates: 1,
+      supplemented: 1,
+      checked: 2,
+      ready: 2,
+    });
+  });
+  it("prefers a dry walk to an exposed side and rechecks from the new viewpoint", async () => {
+    const { ctx, put, world } = openFloor();
+    world.ownerPosition = p(-1.5, -23, 2.5);
+    put("iron_ore", p(1, -22));
+    put("iron_ore", p(3, -22));
+    const first = await scoutOreBatch(ctx, 30);
+    expect(first.group).toEqual({ status: "batch", targets: [lockedIron(p(1, -22))] });
+    if (!first.view || !("path" in first.view)) throw Error("missing dry walk");
+    const stand = first.view.path.at(-1)!;
+    world.botPosition = p(stand.x + 0.5, stand.y, stand.z + 0.5);
+    const next = await selectOreBatch(ctx, 30);
+    if (next.status !== "batch") throw Error(next.reason);
+    expect(next.targets).toHaveLength(2);
+  });
+  it("discards a proposed viewpoint when movement invalidates the survey", async () => {
+    const { ctx, put, world } = openFloor();
+    world.ownerPosition = p(-1.5, -23, 2.5);
+    put("iron_ore", p(2, -22));
+    put("iron_ore", p(3, -22));
+    let live = world.botPosition;
+    ctx.minecraft.currentBotPosition = () => live;
+    ctx.minecraft.probeDryPath = async () => {
+      live = p(2.5, -23, 1.5);
+      return "blocked";
+    };
+    expect(await scoutOreBatch(ctx, 30)).toMatchObject({
+      group: { status: "none", reason: "changed" },
+    });
+  });
+  it("does not count an estimated exposed face as a real hit after walking", async () => {
+    const { ctx, put, world, blind } = openFloor();
+    world.ownerPosition = p(-1.5, -23, 2.5);
+    put("iron_ore", p(2, -22));
+    put("iron_ore", p(3, -22));
+    const first = await scoutOreBatch(ctx, 30);
+    if (!first.view || !("path" in first.view)) throw Error("missing dry walk");
+    const stand = first.view.path.at(-1)!;
+    world.botPosition = p(stand.x + 0.5, stand.y, stand.z + 0.5);
+    blind.add(key(p(3, -22)));
+    expect(await selectOreBatch(ctx, 30)).toEqual({
+      status: "batch",
+      targets: [lockedIron(p(2, -22))],
+    });
+  });
+  it("fills a truncated page from near ore while retaining live visibility, safety and type checks", async () => {
+    const { ctx, put, blind } = cave("copper");
+    for (let x = -4; x < 4; ++x)
+      for (let z = -2; z < 2; ++z) {
+        put("copper_ore", p(x, -26, z));
+        blind.add(key(p(x, -26, z)));
+      }
+    put("copper_ore", p(2));
+    put("deepslate_copper_ore", p(2, -22));
+    put("gold_ore", p(1));
+    put("copper_ore", p(-1));
+    blind.add(key(p(-1)));
+    put("copper_ore", p(-2));
+    put("lava", p(-2, -22));
+    Object.assign(ctx.minecraft, {
+      nearbyOreBlocks: () =>
+        [2, 2, -1, -2, 1]
+          .map((x) => block(x === 1 ? "gold_ore" : "copper_ore", p(x)))
+          .concat([block("deepslate_copper_ore", p(2, -22)), block("copper_ore", p(3))]),
+    });
+    const r = await selectOreBatch(ctx, 30);
+    if (r.status !== "batch") throw Error(r.reason);
+    expect(r.targets.map((t) => t.position)).toEqual([p(2, -22), p(2)]);
+  });
+  it("fills the visible edge of a dense vein just past ray range only with a safe approach", async () => {
+    const { ctx, put } = openFloor();
+    const target = p(5, -22, 2);
+    put("iron_ore", target);
+    ctx.minecraft.findBlocks = async () => ({ blocks: [], truncated: true });
+    ctx.minecraft.nearbyOreBlocks = () => [block("iron_ore", target)];
+    const group = await selectOreBatch(ctx, 30);
+    expect(group).toEqual({ status: "batch", targets: [lockedIron(target)] });
+    expect(await recheckOreTarget(ctx, lockedIron(target))).toMatchObject({
+      status: "none",
+      reason: "far",
+    });
+    ctx.minecraft.probeDryPath = async () => "blocked";
+    expect(await selectOreBatch(ctx, 30)).toMatchObject({ status: "none", reason: "path" });
+  });
   it.each([4, 8])(
     "plans all 30 blocks on a 6×5 exposed wall %i cells away without repeating observations or paths",
     async (x) => {
@@ -445,6 +688,21 @@ describe("continuous ore selection", () => {
       expect(blocks.size).toBe(0);
     },
   );
+  it("keeps the entire near vein across the survey boundary and defers a separate distant vein", async () => {
+    const { ctx, put, blocks } = openFloor();
+    const near = [p(5, -22, -2), p(6, -22, -2), p(7, -22, -2)];
+    const distant = p(12, -22, 2);
+    for (const pos of [...near, distant]) put("iron_ore", pos);
+    expect(await selectOreBatch(ctx, 30)).toEqual({
+      status: "batch",
+      targets: near.map(lockedIron),
+    });
+    for (const pos of near) blocks.delete(key(pos));
+    expect(await selectOreBatch(ctx, 30)).toEqual({
+      status: "batch",
+      targets: [lockedIron(distant)],
+    });
+  });
   it("does not expand an invalid count into a request for every ore", async () => {
     const { ctx, put, charges } = cave();
     put("coal_ore", p(2));

@@ -21,7 +21,11 @@ import { DocumentStoreError } from "../../../src/storage/documentStore.js";
 import { autoConnectPreferenceInputSchema } from "../../../src/desktop/autoConnectPreference.js";
 import type { AutoConnectPreferences } from "./autoConnectPreferences.js";
 import type { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
-import { isOreRevealTenths } from "../../../src/minecraft/orePreviewTiming.js";
+import {
+  isOreRevealTenths,
+  isOreReviewOptions,
+  type OreReviewOptions,
+} from "../../../src/minecraft/orePreviewTiming.js";
 import type { ConfirmedWorldBinding } from "../../../src/world/worldProfileStore.js";
 import type { ExternalUrlPolicy } from "./externalUrlPolicy.js";
 import type { Pcl2Candidate } from "./discovery/pcl2Discovery.js";
@@ -103,7 +107,8 @@ export interface IpcRegistryOptions {
   };
   minecraftComponentManager?: MinecraftComponentManager;
   autoConnectPreferences?: Pick<AutoConnectPreferences, "read" | "set">;
-  orePreviewPreferences?: Pick<OrePreviewPreferences, "read" | "save">;
+  orePreviewPreferences?: Pick<OrePreviewPreferences, "read" | "save"> &
+    Partial<Pick<OrePreviewPreferences, "readReview" | "saveReview">>;
   startupSettings?: {
     read(): { enabled: boolean; available: boolean };
     set(enabled: boolean): { enabled: boolean; available: boolean };
@@ -735,8 +740,14 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.exportMemories);
     options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.previewDiagnostics, async (_event, ...args) => {
-      validateNoIpcInput(args);
-      const command = { kind: "preview_diagnostics" } as const;
+      if (args.length > 1 || (args.length === 1 && args[0] === undefined))
+        throw new Error("invalid IPC input");
+      const { command } = parseDesktopRequest({
+        version: DESKTOP_PROTOCOL_VERSION,
+        id: "ipc",
+        command: { kind: "preview_diagnostics", ...(args.length ? { issue: args[0] } : {}) },
+      });
+      if (command.kind !== "preview_diagnostics") throw new Error("invalid IPC input");
       return parseDesktopCommandResult(command, await options.supervisor.request(command));
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.previewDiagnostics);
@@ -914,6 +925,35 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       },
     );
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration);
+    const review = (input?: OreReviewOptions) => {
+      const result = oreQueue.then(async () => {
+        const store = options.orePreviewPreferences;
+        const saved = input ? await store?.saveReview?.(input) : await store?.readReview?.();
+        if (
+          !isOreReviewOptions(saved) ||
+          (input && (input.freeze !== saved.freeze || input.focus !== saved.focus))
+        )
+          throw new Error("invalid ore review");
+        return saved;
+      });
+      oreQueue = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result.catch(() => {
+        throw new Error("ore review unavailable");
+      });
+    };
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.readOreReview, async (_event, ...args) => {
+      validateNoIpcInput(args);
+      return review();
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readOreReview);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.setOreReview, async (_event, ...args) => {
+      if (args.length !== 1 || !isOreReviewOptions(args[0])) throw new Error("invalid IPC input");
+      return review(args[0]);
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setOreReview);
     if (options.avatarModels) {
       options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.listAvatarModels, async (_event, ...args) => {
         validateNoIpcInput(args);

@@ -826,6 +826,7 @@ describe("DesktopChildServer", () => {
         { logicalName: "app-log.jsonl" as const, size: 20, redactions: 0 },
         { logicalName: "audit-log.jsonl" as const, size: 20, redactions: 0 },
         { logicalName: "config-schema-summary.json" as const, size: 20, redactions: 0 },
+        { logicalName: "issue-summary.json" as const, size: 20, redactions: 0 },
       ],
       omitted: [
         "minecraft-saves" as const,
@@ -908,6 +909,7 @@ describe("DesktopChildServer", () => {
           { logicalName: "app-log.jsonl" as const, size: 0, redactions: 0 },
           { logicalName: "audit-log.jsonl" as const, size: 0, redactions: 0 },
           { logicalName: "config-schema-summary.json" as const, size: 20, redactions: 0 },
+          { logicalName: "issue-summary.json" as const, size: 20, redactions: 0 },
         ],
         omitted: [
           "minecraft-saves" as const,

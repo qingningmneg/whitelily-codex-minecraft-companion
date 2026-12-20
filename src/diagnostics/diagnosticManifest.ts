@@ -1,5 +1,37 @@
+import { diagnosticLog } from "./diagnosticLogSummary.js";
+import { z } from "zod";
 import { redactPublicTextWithCount } from "../memory/redaction.js";
 import type { RuntimeSnapshot } from "../runtime/runtimeEvents.js";
+
+export const DIAGNOSTIC_RELEASE = "R30.1";
+export const diagnosticIssueSchema = z
+  .object({
+    area: z.enum([
+      "connection",
+      "conversation",
+      "movement",
+      "mining",
+      "interaction",
+      "performance",
+      "other",
+    ]),
+    frequency: z.enum(["once", "sometimes", "always", "unknown"]),
+    symptom: z
+      .enum([
+        "no_reply",
+        "wrong_target",
+        "missing_preview",
+        "stuck",
+        "unexpected_stop",
+        "reconnect",
+        "missing_drop",
+        "slow",
+        "other",
+      ])
+      .optional(),
+  })
+  .strict();
+export type DiagnosticIssue = z.infer<typeof diagnosticIssueSchema>;
 
 export const DIAGNOSTIC_ENTRY_NAMES = [
   "app-version.json",
@@ -9,6 +41,7 @@ export const DIAGNOSTIC_ENTRY_NAMES = [
   "app-log.jsonl",
   "audit-log.jsonl",
   "config-schema-summary.json",
+  "issue-summary.json",
 ] as const;
 
 export const DIAGNOSTIC_OMISSIONS = [
@@ -44,6 +77,7 @@ export type DiagnosticLogicalName = (typeof DIAGNOSTIC_ENTRY_NAMES)[number];
 export type DiagnosticActionErrorCode = (typeof DIAGNOSTIC_ACTION_ERROR_CODES)[number];
 
 export interface DiagnosticPreview {
+  release?: string;
   exportId: string;
   actionCapability: DiagnosticActionCapability;
   files: Array<{ logicalName: DiagnosticLogicalName; size: number; redactions: number }>;
@@ -134,6 +168,9 @@ function boundedToolCount(value: number): number {
 }
 
 export interface DiagnosticManifestValues {
+  issue?: DiagnosticIssue;
+  capturedAt?: string;
+  actions?: DiagnosticActionCapability;
   appVersion: string;
   osSummary: Readonly<Record<string, unknown>>;
   dependencyVersions: Readonly<Record<string, unknown>>;
@@ -149,83 +186,28 @@ export interface DiagnosticEntry {
   redactions: number;
 }
 
-const appLogScalarFields = new Set([
-  "at",
-  "level",
-  "event",
-  "code",
-  "reason",
-  "status",
-  "kind",
-  "action",
-  "category",
-  "setting",
-  "connected",
-  "enabled",
-  "healthProbe",
-  "port",
-  "counter",
-  "limit",
-  "used",
-  "startedAt",
-  "expectedActionCategoryCount",
-  "owner",
-  "ownerUsername",
-  "path",
-  "address",
-  "ip",
-  "authUrl",
-  "accessToken",
-  "token",
-  "email",
-]);
-const taskLimitFields = new Set([
-  "maxToolCalls",
-  "maxBlockChanges",
-  "maxHorizontalTravel",
-  "maxDurationMs",
-  "maxDangerousOperations",
-]);
-const taskCounterFields = new Set([
-  "toolCalls",
-  "blockChanges",
-  "horizontalTravel",
-  "dangerousOperations",
-]);
-const auditTopLevelFields = new Set([
-  "schemaVersion",
-  "timestamp",
-  "kind",
-  "worldIdHash",
-  "taskId",
-]);
-const auditDetailFields = new Set([
-  "startedAt",
-  "expectedActionCategoryCount",
-  ...taskLimitFields,
-  ...taskCounterFields,
-  "reason",
-  "status",
-  "code",
-  "port",
-  "connected",
-  "counter",
-  "action",
-  "category",
-  "limit",
-  "used",
-  "healthProbe",
-  "setting",
-  "enabled",
-  "ownerUsername",
-  "path",
-  "address",
-  "authUrl",
-  "accessToken",
-  "email",
-]);
-
 export function createDiagnosticEntries(values: DiagnosticManifestValues): DiagnosticEntry[] {
+  const app = diagnosticLog(values.appLog, false);
+  const audit = diagnosticLog(values.auditLog, true);
+  const actions = values.actions;
+  const summary = {
+    schemaVersion: 1,
+    release: DIAGNOSTIC_RELEASE,
+    capturedAt: values.capturedAt,
+    issue: diagnosticIssueSchema.optional().parse(values.issue),
+    actions: actions && {
+      state: actions.state,
+      mcpListening: actions.mcpListening,
+      discoveredToolCount: actions.discoveredToolCount,
+      errorCode: actions.errorCode,
+    },
+    app: app.summary,
+    audit: audit.summary,
+    timing: app.timing,
+    recentFailures: [...app.recentFailures, ...audit.recentFailures]
+      .sort((a, b) => String(a.at ?? "").localeCompare(String(b.at ?? "")))
+      .slice(-10),
+  };
   const entries: Array<[DiagnosticLogicalName, { value: string; redactions: number }]> = [
     ["app-version.json", redactPublicTextWithCount(serializeJson({ version: values.appVersion }))],
     ["os-summary.json", redactPublicTextWithCount(serializeJson(values.osSummary))],
@@ -237,12 +219,13 @@ export function createDiagnosticEntries(values: DiagnosticManifestValues): Diagn
       "minecraft-compatibility.json",
       redactPublicTextWithCount(serializeJson(values.compatibilityManifest)),
     ],
-    ["app-log.jsonl", sanitizeJsonLines(values.appLog)],
-    ["audit-log.jsonl", sanitizeJsonLines(values.auditLog)],
+    ["app-log.jsonl", app.log],
+    ["audit-log.jsonl", audit.log],
     [
       "config-schema-summary.json",
       redactPublicTextWithCount(serializeJson(values.configSchemaSummary)),
     ],
+    ["issue-summary.json", { value: serializeJson(summary), redactions: 0 }],
   ];
   return entries.map(([logicalName, redacted]) => ({
     logicalName,
@@ -253,66 +236,4 @@ export function createDiagnosticEntries(values: DiagnosticManifestValues): Diagn
 
 function serializeJson(value: unknown): string {
   return `${JSON.stringify(value, null, 2)}\n`;
-}
-
-function sanitizeJsonLines(value: string): { value: string; redactions: number } {
-  if (value.length === 0) return { value: "", redactions: 0 };
-  let redactions = 0;
-  const lines = value.split(/\r?\n/u).map((line) => {
-    if (line.length === 0) return "";
-    const redacted = redactPublicTextWithCount(serializeApprovedLogRecord(line));
-    redactions += redacted.redactions;
-    return redacted.value;
-  });
-  return { value: lines.join("\n"), redactions };
-}
-
-function serializeApprovedLogRecord(line: string): string {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(line) as unknown;
-  } catch {
-    return JSON.stringify({ event: "unapproved_log_record" });
-  }
-  if (!isRecord(parsed)) return JSON.stringify({ event: "unapproved_log_record" });
-  if ("schemaVersion" in parsed || "timestamp" in parsed || "detail" in parsed) {
-    const approved: Record<string, unknown> = approvedPrimitiveRecord(parsed, auditTopLevelFields);
-    if (isRecord(parsed.detail)) {
-      approved.detail = approvedPrimitiveRecord(parsed.detail, auditDetailFields);
-    }
-    return JSON.stringify(approved);
-  }
-  const approved: Record<string, unknown> = approvedPrimitiveRecord(parsed, appLogScalarFields);
-  if (isRecord(parsed.limits)) {
-    approved.limits = approvedPrimitiveRecord(parsed.limits, taskLimitFields);
-  }
-  if (isRecord(parsed.counters)) {
-    approved.counters = approvedPrimitiveRecord(parsed.counters, taskCounterFields);
-  }
-  return JSON.stringify(approved);
-}
-
-function approvedPrimitiveRecord(
-  value: Readonly<Record<string, unknown>>,
-  approvedFields: ReadonlySet<string>,
-): Record<string, string | number | boolean | null> {
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      (entry): entry is [string, string | number | boolean | null] =>
-        approvedFields.has(entry[0]) && isJsonPrimitive(entry[1]),
-    ),
-  );
-}
-
-function isJsonPrimitive(value: unknown): value is string | number | boolean | null {
-  return (
-    value === null ||
-    typeof value === "string" ||
-    typeof value === "boolean" ||
-    (typeof value === "number" && Number.isFinite(value))
-  );
-}
-
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
 }

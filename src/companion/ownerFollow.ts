@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { recallStatus } from "../diagnostics/supportEvents.js";
 import { survivalPriority } from "../autonomy/survival.js";
 import { recallFailureMessage } from "./ownerRecall.js";
 import type { Vec3 } from "../domain/types.js";
@@ -165,9 +166,11 @@ export async function runOwnerFollow(
       }
       if (!chargeMovement(extra)) return stop(limit);
       recovery.reserve();
+      ctx.trace?.("follow_recall", { status: "attempt", reason: owner ? "blocked" : "lost" });
       try {
         await minecraft.teleportToOwner(ownerUsername, signal);
       } catch (error) {
+        ctx.trace?.("follow_recall", { status: recallStatus(error) });
         if (!live()) return stop(inactive);
         const code = error instanceof Error ? error.message : "";
         if (code === "OWNER_TELEPORT_OFFLINE" || code === "OWNER_TELEPORT_STALE")
@@ -194,11 +197,13 @@ export async function runOwnerFollow(
         landed.owner.z - landed.bot.z,
       );
       if (!(arrival <= 4)) {
+        ctx.trace?.("follow_recall", { status: "unconfirmed" });
         waitingAt = latest ? { ...latest.owner } : undefined;
         if (!latest) waitForSight = true;
         await recovery.notify("还没确认传送到你身边，我会等你换个位置再跟上。");
         return;
       }
+      ctx.trace?.("follow_recall", { status: "completed" });
       await recovery.notify(
         owner
           ? "刚才那段路走不通，我已传送到你身边，继续跟着你。"

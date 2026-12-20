@@ -77,6 +77,53 @@ const avatarSnapshot = {
 } as const;
 
 describe("Task 5 preload API", () => {
+  it("previews only structured diagnostic options and rejects private fields before IPC", async () => {
+    const invoke = vi.fn().mockRejectedValue(new Error("unavailable"));
+    const api = createWhiteLilyApi({ invoke, subscribe: () => () => undefined });
+    const issue = { area: "interaction", frequency: "always", symptom: "wrong_target" } as const;
+    for (const invalid of [
+      null,
+      "raw chat",
+      { area: "conversation" },
+      { ...issue, area: "custom" },
+      { ...issue, frequency: "last night" },
+      { ...issue, detail: "private free text" },
+      { ...issue, path: "private.zip" },
+    ]) {
+      await expect(api.previewDiagnostics(invalid as never)).rejects.toThrow();
+    }
+    await expect(
+      Reflect.apply(api.previewDiagnostics, api, [issue, "private.zip"]),
+    ).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    await expect(api.previewDiagnostics(issue)).rejects.toThrow("unavailable");
+    await expect(api.previewDiagnostics()).rejects.toThrow("unavailable");
+    expect(invoke.mock.calls).toEqual([
+      [WHITE_LILY_IPC_CHANNELS.previewDiagnostics, issue],
+      [WHITE_LILY_IPC_CHANNELS.previewDiagnostics],
+    ]);
+  });
+
+  it("only sends one diagnostic preview ID and never exposes a saved path to the page", async () => {
+    const exportId = "diagnostic_1234567890";
+    const invoke = vi
+      .fn()
+      .mockResolvedValueOnce({ status: "saved", filePath: "private.zip" })
+      .mockResolvedValueOnce({ status: "cancelled" });
+    const api = createWhiteLilyApi({ invoke, subscribe: () => () => undefined });
+    await expect(api.exportDiagnostics("private.zip")).rejects.toThrow();
+    await expect(
+      Reflect.apply(api.exportDiagnostics, api, [exportId, "private.zip"]),
+    ).rejects.toThrow();
+    expect(invoke).not.toHaveBeenCalled();
+    await expect(api.exportDiagnostics(exportId)).rejects.toThrow("invalid export result");
+    await expect(api.exportDiagnostics(exportId)).resolves.toEqual({ status: "cancelled" });
+    expect(invoke.mock.calls).toEqual([
+      [WHITE_LILY_IPC_CHANNELS.exportDiagnostics, exportId],
+      [WHITE_LILY_IPC_CHANNELS.exportDiagnostics, exportId],
+    ]);
+  });
+
   it("forwards a bounded model issue and rejects raw provider details in the transcript", async () => {
     const issue = { provider: "deepseek", reason: "timeout", seconds: 25 };
     const invoke = vi

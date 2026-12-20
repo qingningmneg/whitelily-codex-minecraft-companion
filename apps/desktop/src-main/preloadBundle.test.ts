@@ -69,6 +69,8 @@ it("runs the built preload with only sandbox-approved module access", async () =
         readOwnerIdentity: expect.any(Function),
         readOrePreviewDuration: expect.any(Function),
         setOrePreviewDuration: expect.any(Function),
+        readOreReview: expect.any(Function),
+        setOreReview: expect.any(Function),
         updateOwnerIdentity: expect.any(Function),
         subscribeOwnerIdentity: expect.any(Function),
         subscribeAvatarModels: expect.any(Function),

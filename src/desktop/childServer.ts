@@ -58,7 +58,7 @@ import type {
   DiagnosticExporter,
   PreparedDiagnosticArchive,
 } from "../diagnostics/diagnosticExporter.js";
-import type { DiagnosticPreview } from "../diagnostics/diagnosticManifest.js";
+import type { DiagnosticPreview, DiagnosticIssue } from "../diagnostics/diagnosticManifest.js";
 import { OwnerIdentityError, type OwnerIdentityAccess } from "../identity/ownerIdentity.js";
 import { ActionCapabilityError } from "../app.js";
 import { deriveSaveProfileId } from "../world/saveIdentity.js";
@@ -272,6 +272,7 @@ export interface DesktopChildDiagnostics {
   preview(
     actions: RuntimeSnapshot["actions"],
     lastError: RuntimeSnapshot["lastError"],
+    issue?: DiagnosticIssue,
   ): Promise<DiagnosticPreview>;
   createArchive(exportId: string): Promise<PreparedDiagnosticArchive>;
   dispose(): Promise<void>;
@@ -1184,7 +1185,11 @@ export class DesktopChildServer {
           const snapshot = this.#snapshot();
           await this.#writeCommandResult(
             request,
-            await this.#requireDiagnostics().preview(snapshot.actions, snapshot.lastError),
+            await this.#requireDiagnostics().preview(
+              snapshot.actions,
+              snapshot.lastError,
+              ...(request.command.issue ? [request.command.issue] : []),
+            ),
           );
           return;
         }

@@ -169,8 +169,8 @@ describe("DiagnosticExporter", () => {
       schemaVersion: 1,
       timestamp: "2026-07-29T00:00:00.000Z",
       kind: "action_denied",
-      worldIdHash: "a".repeat(64),
-      taskId: "task_public_123",
+      worldRef: 1,
+      taskRef: 1,
       detail: {
         action: "dig",
         category: "block_change",
