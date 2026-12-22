@@ -194,8 +194,10 @@ const stale = "这次采矿已停止。";
 const noPreview =
   "这次没能发出矿石标记，我没有开挖。请检查游戏里的 Bridge 和 Bloom 是否启用，重新连接后再试。";
 const changed = "矿石或周围情况变了，我没有改挖其他方块。";
+const guestJoined = "有其他玩家加入，我已取消这批采矿。想继续的话，请重新告诉我挖哪种矿。";
 const limit = "剩余的操作次数、方块或移动额度不够，我先停下。";
 
+type MiningContext = ScoutContext & { stillApproved?: () => Promise<boolean> };
 type Confirm = (targets: readonly OreTarget[], label: string) => Promise<CutDecision>;
 type Recovery = Parameters<typeof runOwnerFollow>[2];
 const tally = (items: Map<string, number>) =>
@@ -208,7 +210,7 @@ const names = (targets: readonly OreTarget[]) => {
 };
 export async function runOwnerMining(
   text: string,
-  ctx: ScoutContext,
+  ctx: MiningContext,
   confirm: Confirm,
   recovery: Recovery,
 ) {
@@ -245,7 +247,9 @@ export async function runOwnerMining(
       }
       if (!mc.followPositions) return stopped(round.reply);
       if (announced !== round.reply) {
-        await recovery.notify(round.reply + "我会继续跟着你，发现新矿再问你。说“停止挖矿”就结束。");
+        await recovery.notify(
+          round.reply + "我会继续跟着你，发现新矿会先核实。说“停止挖矿”就结束。",
+        );
         announced = round.reply;
       }
       const ownerStart = mc.followPositions(ownerUsername)?.owner;
@@ -281,7 +285,7 @@ export async function runOwnerMining(
 // controller, live cancellation state and cumulative owner-defined limits.
 async function mineOnce(
   text: string,
-  ctx: ScoutContext,
+  ctx: MiningContext,
   confirm: Confirm,
   scout?: { recovery: Recovery; denied: boolean; batch: number },
 ) {
@@ -413,6 +417,9 @@ async function mineOnce(
     corridor?: Vec3[],
     target?: OreTarget,
   ) {
+    check();
+    if (action.kind === "dig_block" && ctx.stillApproved && !(await ctx.stillApproved()))
+      throw new Halt("自动挖矿已关闭，我已停止开采。");
     check();
     const safety =
       action.kind === "dig_block" && target
@@ -622,6 +629,7 @@ async function mineOnce(
       check();
       if (answer === "unavailable") return stopped(noPreview);
       if (answer === "unsafe") return stopped(threatStop);
+      if (answer === "population") return stopped(guestJoined);
       if (answer !== "allowed")
         return stopped(
           answer === "timeout"
@@ -714,6 +722,7 @@ async function mineOnce(
     check();
     if (answer === "unavailable") return stopped(noPreview);
     if (answer === "unsafe") return stopped(threatStop);
+    if (answer === "population") return stopped(guestJoined);
     if (answer !== "allowed")
       return stopped(
         answer === "timeout"

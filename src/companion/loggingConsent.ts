@@ -8,7 +8,8 @@ import type { MinecraftPort } from "../minecraft/minecraftPort.js";
 import type { OreReview } from "../minecraft/oreReview.js";
 
 export type CutTarget = { position: Vec3; blockName: string };
-export type CutDecision = "allowed" | "denied" | "changed" | "timeout" | "unavailable" | "unsafe";
+export type CutDecision =
+  "allowed" | "denied" | "changed" | "timeout" | "unavailable" | "unsafe" | "population";
 type Preview = { refresh(): boolean; clear(): void };
 type Port = {
   beginOreReview?: MinecraftPort["beginOreReview"];
@@ -44,6 +45,7 @@ const no =
 export class LoggingConsent {
   private pending:
     | {
+        journey: "road" | "invite" | undefined;
         leaves: boolean;
         ore: boolean;
         multiple: boolean;
@@ -54,6 +56,9 @@ export class LoggingConsent {
     | undefined;
   get waiting() {
     return !!this.pending;
+  }
+  get waitingForJourney() {
+    return this.pending?.journey;
   }
   get waitingForOre() {
     return this.pending?.ore === true;
@@ -66,6 +71,18 @@ export class LoggingConsent {
     const line = text.trim().replace(/[!！。]+$/u, "");
     if (no.test(line) || (this.pending.ore && (oreNo.test(line) || /^cancel$/iu.test(line))))
       return this.pending.answer(false);
+    if (this.pending.journey) {
+      if (
+        assent.test(line) ||
+        (this.pending.journey === "road"
+          ? /^(?:修路|挖吧|开始修路|同意修路|挖开吧)$/u
+          : /^(?:走吧|去吧|出发吧?|带我去吧?|牵手吧?|继续带路|继续走吧?)$/u
+        ).test(line)
+      )
+        return this.pending.answer(true);
+      if (/^(?:不要|不去|别挖|不修|别修|不走)了?$/u.test(line)) return this.pending.answer(false);
+      return false;
+    }
     if (
       assent.test(line) ||
       (this.pending.ore
@@ -92,13 +109,15 @@ export class LoggingConsent {
     readOreRevealTenths?: () => Promise<number>,
     trace?: import("../diagnostics/supportEvents.js").SupportTrace,
     readReview?: () => Promise<OreReviewOptions>,
+    journey?: { kind: "road" } | { kind: "invite"; question: string },
   ): Promise<CutDecision> {
     const previewState = (status: string) =>
       trace?.("ore_preview", { status, targets: blocks.length });
     const first = blocks[0];
-    if (!first || signal.aborted || !current() || this.pending) return "changed";
-    const leaves = first.blockName.endsWith("_leaves");
-    const name = species[first.blockName.replace(/_(?:log|leaves)$/u, "")] ?? "树";
+    if ((!first && journey?.kind !== "invite") || signal.aborted || !current() || this.pending)
+      return "changed";
+    const leaves = !!first?.blockName.endsWith("_leaves");
+    const name = species[(first?.blockName ?? "").replace(/_(?:log|leaves)$/u, "")] ?? "树";
     const ore = oreLabel !== undefined;
     if (
       ore &&
@@ -113,21 +132,28 @@ export class LoggingConsent {
         ))
     )
       return "changed";
-    const question = ore
-      ? blocks.length === 1
-        ? "要我挖掉这块" + oreLabel + "吗？看清紫色标记后，回复“挖吧”或“取消”。"
-        : "这批共 " +
-          blocks.length +
-          " 块（" +
-          oreLabel +
-          "）。要挖紫色标记的这些矿吗？回复“挖吧”或“取消”。"
-      : leaves
-        ? "还需要单独清开这 " + blocks.length + " 格树叶。看清紫色标记后，回复“清开树叶”或“取消”。"
-        : "要我砍掉这棵" +
-          name +
-          "的 " +
-          blocks.length +
-          " 格原木吗？看清紫色标记后，回复“砍吧”或“不是这棵”。";
+    const question =
+      journey?.kind === "invite"
+        ? journey.question
+        : journey?.kind === "road"
+          ? "这段路需要挖开紫色标记的 " + blocks.length + " 格普通石土。回复“修路”或“取消”。"
+          : ore
+            ? blocks.length === 1
+              ? "要我挖掉这块" + oreLabel + "吗？看清紫色标记后，回复“挖吧”或“取消”。"
+              : "这批共 " +
+                blocks.length +
+                " 块（" +
+                oreLabel +
+                "）。要挖紫色标记的这些矿吗？回复“挖吧”或“取消”。"
+            : leaves
+              ? "还需要单独清开这 " +
+                blocks.length +
+                " 格树叶。看清紫色标记后，回复“清开树叶”或“取消”。"
+              : "要我砍掉这棵" +
+                name +
+                "的 " +
+                blocks.length +
+                " 格原木吗？看清紫色标记后，回复“砍吧”或“不是这棵”。";
     let timing: number | undefined;
     if (ore && readOreRevealTenths) {
       try {
@@ -199,10 +225,12 @@ export class LoggingConsent {
     }
     try {
       preview =
-        review ??
-        (timing === undefined
-          ? port.beginBreakPreview?.(blocks)
-          : port.beginBreakPreview?.(blocks, timing));
+        journey?.kind === "invite"
+          ? { refresh: () => true, clear: () => {} }
+          : (review ??
+            (timing === undefined
+              ? port.beginBreakPreview?.(blocks)
+              : port.beginBreakPreview?.(blocks, timing)));
     } catch {
       previewState("failed");
       return ore ? "unavailable" : "changed";
@@ -248,6 +276,7 @@ export class LoggingConsent {
         }
       };
       const entry = {
+        journey: journey?.kind,
         leaves,
         ore,
         multiple: blocks.length > 1,
@@ -301,8 +330,9 @@ export class LoggingConsent {
       void review?.ended.then((reason) => {
         if (reason === "resumed") return;
         report(reason);
-        if (!closed)
-          finish(reason === "timeout" ? "timeout" : reason === "cancelled" ? "denied" : "changed");
+        if (closed) return;
+        if (reason === "population") return finish("population");
+        finish(reason === "timeout" ? "timeout" : reason === "cancelled" ? "denied" : "changed");
       });
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) return stop();

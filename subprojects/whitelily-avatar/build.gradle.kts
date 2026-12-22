@@ -407,7 +407,10 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         val artifact = prepared.artifact
         val prior =
           if (artifact.component == "bridge") {
-            "[{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.4.jar\", \"bytes\": 168146, " +
+            "[{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.3.0.jar\", \"bytes\": 235432, " +
+              "\"sha256\": \"4258315a9f5281a693878ed868369db7e34396929d4a344555f99157e5a9464e\", " +
+              "\"modId\": \"whitelily_bridge\", \"version\": \"0.3.0\"}," +
+              "{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.4.jar\", \"bytes\": 168146, " +
               "\"sha256\": \"6dfa71b11cd424e6a58abe4ba91cee6cf8a04745b0781d210b5494406cef40b3\", " +
               "\"modId\": \"whitelily_bridge\", \"version\": \"0.2.4\"}," +
               "{\"fileName\": \"whitelily-bridge-fabric-1.21.5-0.2.3.jar\", \"bytes\": 164124, " +
@@ -559,6 +562,21 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         "{\"name\":" + jsonString(name) + ",\"bytes\":" + bytes +
           ",\"sha256\":" + jsonString(hash) + "}"
       }
+    // Upgrade only an exact seven-file 0.3.0 ore review distribution.
+    val previousReviewManifest = "131f99238643b3f60ca536bcade347dfabe5f6efd4a6f9c1f1885753615c740b"
+    val previousReviewFileRequests =
+      listOf(
+        Triple("fabric-api-0.128.2+1.21.5.jar", 2_248_994, "a82fd00827206e911936ed1e0ceaec6eb55d061ca5d3c5d63c7f0031426d29ae"),
+        Triple("Fabric-API-LICENSE.txt", 11_357, "b40930bbcf80744c86c46a12bc9da056641d722716c378f5659b9e555ef833e1"),
+        Triple("minecraft-components-manifest.json", 3_031, previousReviewManifest),
+        Triple("whitelily-avatar-fabric-1.21.5-0.1.1.jar", 257_936, "11a4375fada69928a4d1e0d8f6d330bc35ba23ab99c8b8e4c444eaa69f3a9271"),
+        Triple("whitelily-bridge-fabric-1.21.5-0.3.0.jar", 235_432, "4258315a9f5281a693878ed868369db7e34396929d4a344555f99157e5a9464e"),
+        Triple("WhiteLily-LICENSE.txt", 11_123, "226d0e41f61309952c27fcc11a5140c4e735115f702ff0484ff0c25cfbbeee16"),
+        Triple("WhiteLily-NOTICE.txt", 2_038, "4691f7da0c91eaa086d48c6822547a27cefd5d910712a11bb19b1aa66c10828e"),
+      ).map { (name, bytes, hash) ->
+        "{\"name\":" + jsonString(name) + ",\"bytes\":" + bytes +
+          ",\"sha256\":" + jsonString(hash) + "}"
+      }
     // The Iris rendering fix keeps the 0.2.4 wire protocol and jar name.
     // Only migrate the exact seven-file release that preceded it.
     val previousIrisManifest = "2f9c5fe5ac3256161184c4fb8050de5b71dfc7f4a824d4d90f6ec7e0e871b698"
@@ -665,6 +683,10 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
         Files.size(existingManifest) == 2_227L &&
         sha256(Files.readAllBytes(existingManifest)) ==
           "8a9b70dd9f487537d7e2588d3a0ca74436678f4cd5565543704631f5549be1c1"
+    val existingManifestIsPreviousReview =
+      Files.isRegularFile(existingManifest, LinkOption.NOFOLLOW_LINKS) &&
+        Files.size(existingManifest) == 3_031L &&
+        sha256(Files.readAllBytes(existingManifest)) == previousReviewManifest
     val existingManifestIsPreviousIris =
       Files.isRegularFile(existingManifest, LinkOption.NOFOLLOW_LINKS) &&
         Files.size(existingManifest) == 2_830L &&
@@ -687,6 +709,7 @@ val stageMinecraftComponents = tasks.register("stageMinecraftComponents") {
       when {
         existingNames.contains("geckolib-fabric-1.21.5-5.1.0.jar") -> legacyFileRequests
         existingManifestIsCurrent -> currentFileRequests
+        existingManifestIsPreviousReview -> previousReviewFileRequests
         existingManifestIsPreviousIris -> previousIrisFileRequests
         existingManifestIsPreviousGlint -> previousGlintFileRequests
         existingManifestIsPreviousPickup -> previousPickupFileRequests

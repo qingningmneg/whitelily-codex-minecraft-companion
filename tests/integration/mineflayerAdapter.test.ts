@@ -5954,6 +5954,36 @@ describe("MineflayerAdapter", () => {
       expect(packets[2].params.offset).toBe(0);
     },
   );
+  it("acknowledges signed player chat in wire order after the 20-message window rolls over", async () => {
+    const f = await teleportFixture();
+    const require = createRequire(import.meta.url);
+    const { createSerializer, createDeserializer } = require("minecraft-protocol");
+    const { computeChatChecksum } = require("minecraft-protocol/src/datatypes/checksums");
+    const options = { version: "1.21.5", state: "play" };
+    const encoder = createSerializer(options);
+    const decoder = createDeserializer({ ...options, isServer: true });
+    const seen = (f.client as any)._lastSeenMessages;
+    const history: { signature: Buffer }[] = [];
+    for (let i = 1; i <= 83; i++) {
+      const signature = Buffer.alloc(256);
+      signature.writeUInt32BE(i * i + 123, 252);
+      seen.push(signature);
+      history.push({ signature });
+      const expected = computeChatChecksum(history.slice(-20));
+      for (const offset of [1, 0]) {
+        await f.adapter.say("收到");
+        const [name, params] = f.raw.mock.calls.at(-1)!;
+        const packet = decoder.parsePacketBuffer(encoder.createPacketBuffer({ name, params })).data;
+        expect(packet.name).toBe("chat_message");
+        expect(packet.params.checksum, "chat " + i).toBe(expected);
+        expect(packet.params.offset).toBe(offset);
+        expect(packet.params.acknowledged.readUIntLE(0, 3)).toBe(
+          ((1 << Math.min(i, 20)) - 1) << Math.max(0, 20 - i),
+        );
+      }
+    }
+  });
+
   it("keeps the SDK signed command and consumes its acknowledgements only once", async () => {
     const f = await teleportFixture();
     Object.assign(f.client, { profileKeys: {}, _session: {} });
@@ -6165,6 +6195,34 @@ describe("MineflayerAdapter", () => {
 
     expect(bot.attack).toHaveBeenCalledWith(zombie);
     expect(bot.pathfinder.goto).toHaveBeenCalledWith(expect.any(GoalNear));
+  });
+
+  it("rechecks hostile escort reach and sight without pursuing the target", async () => {
+    const bot = new FakeBot();
+    const hostile = { id: 7, name: "zombie", type: "hostile", position: { x: 3.3, y: 64, z: 0 } };
+    bot.entities["7"] = hostile;
+    createBot.mockReturnValue(bot);
+    const adapter = createOwnedAdapter(config());
+    const connecting = adapter.connect();
+    await flush();
+    bot.emit("spawn");
+    await connecting;
+    expect(adapter.visibleHostile(7)).toBe(false);
+    await adapter.snapshot("TestOwner");
+    expect(adapter.visibleHostile(7)).toBe(true);
+    bot.waitForTicks
+      .mockImplementationOnce(async () => {
+        hostile.position.x = 2.8;
+      })
+      .mockImplementationOnce(async () => {
+        bot.world.raycast.mockReturnValue({});
+      });
+    await expect(
+      adapter.attackHostile(7, new AbortController().signal, () => true),
+    ).rejects.toThrow("lost contact");
+    expect(bot.attack).toHaveBeenCalledOnce();
+    expect(bot.pathfinder.goto).not.toHaveBeenCalled();
+    expect(bot.waitForTicks.mock.calls).toEqual([[2], [17]]);
   });
 
   it("repeats hostile attacks until the exact authorized object emits entityDead and cleans listeners", async () => {

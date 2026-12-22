@@ -12,7 +12,28 @@ import {
 } from "../support/companionHarness.js";
 
 const unavailable = "Codex 暂时不可用，我已安全暂停。你仍可以使用 !status、!stop 和记忆命令。";
-const naturalTaskFailure = "这次没能完成，请再试一次。";
+const pauseSuffix = "我已安全暂停，排查后可点“恢复对话”。";
+const invalidPaused = "ChatGPT 回复格式异常，请重试。" + pauseSuffix;
+const authPaused = "ChatGPT 登录验证失败，请在软件里重新登录。我已安全暂停，登录后可点“恢复对话”。";
+const serverPaused = "ChatGPT 服务已断开，请检查登录状态。" + pauseSuffix;
+const quotaPausedNotice = "ChatGPT 返回额度不足提示，请在软件里检查余额或可用额度。" + pauseSuffix;
+const noQuery = "没有收到可核实的查询结果。请指定要查的物品或区域。";
+const incompleteQuery =
+  "查询停在核对结果这一步，现有信息还不足以确认目标。请缩小查询范围或指定物品。";
+const invalidModelReply = "ChatGPT 回复格式异常，请重试。";
+const unknownModelReply = "ChatGPT 没有返回可用的答复。请在软件的模型设置里检查连接。";
+const transportFailure = "ChatGPT 暂不可用，请检查网络和模型设置。";
+const busyModelReply = "ChatGPT 服务繁忙，请稍后重试。";
+const gamePending = "仍有游戏操作在收尾，这次没有核实执行结果。请先检查位置和背包，避免重复操作。";
+const movementFailed =
+  "“移动”没有成功。实际结果还未核实。请选一处可站立的落脚点，或者让我先走到近处。";
+const waitingNotStarted = "本次没有收到“等待”的执行记录。请说明还要等多久，或要等什么条件。";
+const noMovementRecord =
+  "本次没有收到“移动”的执行记录。请选一处可站立的落脚点，或者让我先走到近处。";
+const noSmeltingRecord = "本次没有收到“移动、烧炼”的执行记录。请先检查熔炉的原料、燃料和输出格。";
+const noPlan = "任务停在制定步骤时，没有核实到游戏动作。请先指定一个要处理的目标，我再核对现场。";
+const unattributedFailure =
+  "游戏动作报告失败，但无法确认是哪一步。请先核对位置和背包，避免重复操作。";
 const harnesses: Array<Awaited<ReturnType<typeof createCompanionHarness>>> = [];
 const legacyOwnerTaskActions = [
   "get_state",
@@ -1082,7 +1103,7 @@ describe("CompanionService lifecycle", () => {
     });
     await value.start();
     await value.emitOwnerText("连接中断");
-    await value.untilChat(unavailable);
+    await value.untilChat(authPaused);
     expect(value.service.desktopRecoveryState()).toBe("failed");
     expect(value.service.requestDesktopRecovery()).toBe(true);
     await vi.waitFor(() => expect(value.service.desktopRecoveryState()).toBeUndefined());
@@ -1144,7 +1165,7 @@ describe("CompanionService lifecycle", () => {
     expect(value.service.requestDesktopRecovery()).toBe(true);
     expect(value.service.desktopRecoveryState()).toBe("recovering");
     expect(value.service.requestDesktopRecovery()).toBe(false);
-    await value.untilChat(unavailable);
+    await value.untilChat(invalidPaused);
     await vi.waitFor(() => expect(value.service.desktopRecoveryState()).toBe("failed"));
     expect(value.service.requestDesktopRecovery()).toBe(true);
     await value.untilChat("已恢复。");
@@ -1217,7 +1238,7 @@ describe("CompanionService lifecycle", () => {
     await value.start();
 
     await emitCommand(value, "!resume");
-    await value.untilChat(unavailable);
+    await value.untilChat(invalidPaused);
 
     const internal = value.service as unknown as {
       generation: number;
@@ -1664,7 +1685,7 @@ describe("CompanionService lifecycle", () => {
       await untilExecutionSettled(value);
     });
 
-    it("keeps two invalid intent structures local and asks a fixed natural clarification", async () => {
+    it("reports two malformed model decisions without repeating private response content", async () => {
       const ownerMessage = "OWNER_PRIVATE_AMBIGUOUS_REQUEST";
       const firstInvalidOutput = "MODEL_PRIVATE_FIRST_INVALID_OUTPUT";
       const secondInvalidOutput = "MODEL_PRIVATE_SECOND_INVALID_OUTPUT";
@@ -1691,7 +1712,9 @@ describe("CompanionService lifecycle", () => {
       expect(value.taskAuditEvents).toEqual([]);
       expect(value.budgetEvents).toEqual([]);
       expect(value.mode.snapshot().paused).toBe(false);
-      expect(value.minecraft.chatLog).toEqual(["你希望我陪你聊聊天，还是要我在游戏里做一件事？"]);
+      expect(value.minecraft.chatLog).toHaveLength(1);
+      expect(value.minecraft.chatLog[0]).toMatch(/格式.*没有执行/);
+      expect(value.service.desktopModelIssue()).toEqual({ provider: "openai", reason: "invalid" });
       expect(value.errors).toContain("invalid_structure");
       const repairPrompt = value.codex.turnsFor("intent")[1]?.text ?? "";
       expect(repairPrompt).not.toContain(ownerMessage);
@@ -3105,7 +3128,7 @@ describe("CompanionService lifecycle", () => {
       expect(value.minecraft.chatLog).toHaveLength(2);
       expect(value.minecraft.chatLog[0]).toContain("背包：小麦种子×9");
       expect(value.minecraft.chatLog[0]).toContain("未跟踪到鳕鱼或鲑鱼");
-      expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+      expect(value.minecraft.chatLog.at(-1)).toBe(incompleteQuery);
       expect(value.budget.snapshot().totalCalls).toBe(2);
     });
 
@@ -3166,7 +3189,7 @@ describe("CompanionService lifecycle", () => {
       expect(first).toContain("背包：");
       if (first.includes("面包配方")) expect(first).toContain("参考配方，尚未核实服务器接受。");
       expect(value.minecraft.chatLog).toContain("查询报告有省略，不能据此认定已列出全部结果。");
-      expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+      expect(value.minecraft.chatLog.at(-1)).toBe(incompleteQuery);
       expect(value.minecraft.chatLog).toHaveLength(3);
     });
 
@@ -3694,7 +3717,7 @@ describe("CompanionService lifecycle", () => {
         await value.untilTurnSettled();
         expect(value.minecraft.chatLog).toEqual(
           status === "stopped"
-            ? ["查询记录已过期，不能据此确认当前资源。", naturalTaskFailure]
+            ? ["查询记录已过期，不能据此确认当前资源。", incompleteQuery]
             : ["查询记录已过期，不能据此确认当前资源。"],
         );
       },
@@ -3719,7 +3742,7 @@ describe("CompanionService lifecycle", () => {
       await value.untilExecutionSettled();
       expect(value.minecraft.chatLog).toEqual([
         "本次只读查询：背包：小麦种子×9；装备：空；支持燃料：空（仅限已支持种类）。",
-        naturalTaskFailure,
+        incompleteQuery,
       ]);
       expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
       expectZeroInternalDisclosure(value);
@@ -3771,7 +3794,7 @@ describe("CompanionService lifecycle", () => {
       await value.untilExecutionSettled();
       expect(value.minecraft.chatLog).toEqual([
         "本次只读查询：已加载区块小麦：已找到0处，查询尚未覆盖全部范围，不能断言没有。",
-        naturalTaskFailure,
+        incompleteQuery,
       ]);
       expect(consume).toHaveBeenCalledTimes(4);
       expect(value.codex.turnsFor("execution")).toHaveLength(1);
@@ -3807,7 +3830,7 @@ describe("CompanionService lifecycle", () => {
       await readInventory(value);
       value.codex.releaseTurnResult(0);
       await value.untilExecutionSettled();
-      expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+      expect(value.minecraft.chatLog).toEqual([incompleteQuery]);
       expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
     });
 
@@ -3821,7 +3844,7 @@ describe("CompanionService lifecycle", () => {
         await readInventory(value);
         value.codex.releaseTurnResult(0);
         await value.untilTurnSettled();
-        expect(value.minecraft.chatLog).toEqual(status === "stopped" ? [naturalTaskFailure] : []);
+        expect(value.minecraft.chatLog).toEqual(status === "stopped" ? [noMovementRecord] : []);
       },
     );
 
@@ -4051,7 +4074,7 @@ describe("CompanionService lifecycle", () => {
         expect(value.minecraft.chatLog).toContain("查询报告有省略，不能据此认定已列出全部结果。");
         expect(value.minecraft.chatLog[1]).toMatch(/^本次只读查询：/);
         expect(value.taskTerminalReasons).toEqual([status === "stopped" ? "failed" : "completed"]);
-        if (status === "stopped") expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+        if (status === "stopped") expect(value.minecraft.chatLog.at(-1)).toBe(incompleteQuery);
       },
     );
   });
@@ -4625,8 +4648,8 @@ describe("CompanionService lifecycle", () => {
       ],
     },
     {
-      label: "building",
-      ownerText: "造一个小房子",
+      label: "craft and place",
+      ownerText: "合成一张工作台并在空地放下",
       allowedActions: [
         "get_state",
         "find_blocks",
@@ -5695,7 +5718,7 @@ describe("CompanionService lifecycle", () => {
     expect(value.taskController.current()).toBeNull();
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
     expect(value.mode.snapshot().paused).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([transportFailure + noPlan]);
   });
 
   it("starts and stops its autonomy scheduler without duplicate lifecycle subscriptions", async () => {
@@ -5736,6 +5759,33 @@ describe("CompanionService lifecycle", () => {
     await startPlayerTurn(value, "first\r\nsecond");
 
     expect(value.codex.turns[0]?.text).toContain('"ownerMessage":"first  second"');
+  });
+
+  it("records owner presence only for the owner when LAN guests join and leave", async () => {
+    const presence: Record<string, unknown>[] = [];
+    const value = await harness({
+      logger: {
+        error: async () => undefined,
+        info: async (event, fields) => {
+          if (
+            event === "game_session" &&
+            (fields?.kind === "owner_online" || fields?.kind === "owner_offline")
+          )
+            presence.push(fields);
+        },
+      },
+    });
+    await value.start();
+
+    value.minecraft.emit({ kind: "owner_online", username: "Visitor" });
+    value.minecraft.emit({ kind: "owner_offline", username: "Visitor" });
+    expect(presence).toEqual([]);
+    expect(value.mode.snapshot().paused).toBe(false);
+
+    value.minecraft.emit({ kind: "owner_online", username: "TestOwner" });
+    value.minecraft.emit({ kind: "owner_offline", username: "TestOwner" });
+    expect(presence).toEqual([{ kind: "owner_online" }, { kind: "owner_offline" }]);
+    await value.untilState((state) => state.paused);
   });
 
   it("owner-offline immediately interrupts active work, clears confirmation, pauses, and persists", async () => {
@@ -6519,7 +6569,7 @@ describe("explicit owner pause", () => {
     Object.assign(value.minecraft, { teleportToOwner: recall });
     await value.start();
     await value.emitOwnerText("检查连接");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
     expect(value.service.submitOwnerMessage("!tp")).toBe(true);
     value.fireMergeTimers();
     await value.untilTurnSettled();
@@ -6611,7 +6661,7 @@ describe("CompanionService recovery", () => {
     });
     await value.service.start("service-live-model");
     await startPlayerTurn(value, "trigger exact-pair recovery");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
 
     await emitCommand(value, "!resume");
     await vi.waitFor(() => expect(value.codex.startedThreads).toHaveLength(4));
@@ -6637,7 +6687,7 @@ describe("CompanionService recovery", () => {
     });
     await value.service.start("service-live-model");
     await startPlayerTurn(value, "trigger unavailable-pair recovery");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
     value.minecraft.chatLog.splice(0);
 
     await emitCommand(value, "!resume");
@@ -6667,7 +6717,7 @@ describe("CompanionService recovery", () => {
     });
     await value.service.start("service-live-model");
     await startPlayerTurn(value, "trigger immediate authority loss");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
 
     await emitCommand(value, "!resume");
     await vi.waitFor(() => expect(value.codex.validateSelectionCalls).toBe(1));
@@ -6735,8 +6785,8 @@ describe("CompanionService recovery", () => {
     });
     await value.start();
     await startPlayerTurn(value, "trigger quota");
-    await value.untilChat(unavailable);
-    expect(value.minecraft.chatLog).toEqual([unavailable]);
+    await value.untilChat(serverPaused);
+    expect(value.minecraft.chatLog).toEqual([serverPaused]);
     value.minecraft.chatLog.splice(0);
     value.budgetEvents.splice(0);
 
@@ -6768,7 +6818,7 @@ describe("CompanionService recovery", () => {
     });
     await value.start();
     await startPlayerTurn(value, "trigger failure");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
     value.budgetEvents.splice(0);
 
     value.minecraft.emit({ kind: "chat", username: "TestOwner", message: "!resume" });
@@ -6802,7 +6852,7 @@ describe("CompanionService recovery", () => {
     });
     await value.service.start("gpt-5.6-terra");
     await startPlayerTurn(value, "trigger external recovery");
-    await value.untilChat(unavailable);
+    await value.untilChat(serverPaused);
     value.minecraft.emit({ kind: "chat", username: "TestOwner", message: "!resume" });
     await value.untilCodexStart(0);
     const companionRecoveryStopCount = value.codex.stopCalls;
@@ -6885,8 +6935,8 @@ describe("CompanionService recovery", () => {
       });
       await value.start();
       await startPlayerTurn(value, "hello");
-      await value.untilChat(unavailable);
-      expect(value.minecraft.chatLog).toEqual([unavailable]);
+      await value.untilChat(serverPaused);
+      expect(value.minecraft.chatLog).toEqual([serverPaused]);
       expect(value.mode.snapshot().paused).toBe(true);
 
       await emitCommand(value, "!resume");
@@ -6910,7 +6960,7 @@ describe("CompanionService recovery", () => {
     ["failed turn", [{ status: "failed" as const, text: "" }]],
     ["invalid schema", ["not json", "still not json"]],
   ])(
-    "%s recovery remains unhealthy and paused and emits only the fixed unavailable message",
+    "%s recovery remains unhealthy and paused and emits only the known public cause",
     async (_label, recoveryResponses) => {
       vi.useFakeTimers();
       const value = await harness({
@@ -6919,12 +6969,13 @@ describe("CompanionService recovery", () => {
       });
       await value.start();
       await startPlayerTurn(value, "hello");
-      await value.untilChat(unavailable);
+      await value.untilChat(serverPaused);
       await emitCommand(value, "!resume");
-      await value.untilChat(unavailable);
+      const recoveryFailure = _label === "invalid schema" ? invalidPaused : unavailable;
+      await value.untilChat(recoveryFailure);
 
       expect(value.mode.snapshot().paused).toBe(true);
-      expect(value.minecraft.chatLog).toEqual([unavailable, unavailable]);
+      expect(value.minecraft.chatLog).toEqual([serverPaused, recoveryFailure]);
       await emitCommand(value, "!status");
       expect(value.minecraft.chatLog.at(-1)).toContain("Codex：不可用");
       expect(value.minecraft.chatLog).not.toContain("已恢复。");
@@ -9202,7 +9253,7 @@ describe("CompanionService output and commands", () => {
     });
     expect(value.autonomy.goalsCompleted).toBe(0);
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
-    expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+    expect(value.minecraft.chatLog.at(-1)).toBe(movementFailed);
 
     await value.stop();
     const restarted = await harness({ storageDirectory: value.directory });
@@ -9358,7 +9409,7 @@ describe("CompanionService output and commands", () => {
     });
     expect(value.autonomy.goalsCompleted).toBe(0);
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
-    expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+    expect(value.minecraft.chatLog.at(-1)).toBe(movementFailed);
 
     await value.stop();
     const restarted = await harness({ storageDirectory: value.directory });
@@ -9884,10 +9935,10 @@ describe("CompanionService output and commands", () => {
     const value = await harness({ codexResponses: [invalid, invalid] });
     await value.start();
     await startPlayerTurn(value, "remember these");
-    await value.untilChat(naturalTaskFailure);
+    await value.untilChat(invalidModelReply + noPlan);
 
     await expect(value.memories.list()).resolves.toEqual([]);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([invalidModelReply + noPlan]);
     expect(value.mode.snapshot().paused).toBe(false);
   });
 
@@ -9917,7 +9968,7 @@ describe("CompanionService output and commands", () => {
     await untilExecutionSettled(value);
 
     expect(value.codex.turnsFor("execution")).toHaveLength(1);
-    expect(value.minecraft.chatLog).not.toContain(naturalTaskFailure);
+    expect(value.minecraft.chatLog).not.toContain(invalidModelReply + noPlan);
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:completed"]);
     expect(value.taskTerminalReasons).toEqual(["completed"]);
     expect(value.mode.snapshot()).toMatchObject({ taskId: null, paused: false });
@@ -11264,7 +11315,7 @@ describe("CompanionService adaptive execution replans", () => {
 
     expect(value.taskTerminalReasons).toEqual(["model_unavailable"]);
     expect(value.mode.snapshot().paused).toBe(true);
-    expect(value.minecraft.chatLog).toContain(unavailable);
+    expect(value.minecraft.chatLog).toContain(quotaPausedNotice);
     expect(value.codex.interruptions).toEqual([]);
     expect(value.savedStates.at(-1)).toMatchObject({
       paused: true,
@@ -11314,7 +11365,7 @@ describe("CompanionService adaptive execution replans", () => {
 
     expect(value.taskController.current()).toMatchObject({ id: task.id, lease: task.lease });
     expect(value.taskTerminalReasons).toEqual([]);
-    expect(value.minecraft.chatLog).not.toContain(naturalTaskFailure);
+    expect(value.minecraft.chatLog).not.toContain(busyModelReply + noSmeltingRecord);
     expect(value.diagnostics.filter(({ event }) => event === "codex_task_failed")).toEqual([]);
 
     value.fireModelRetryTimer(value.modelRetryTimerRecords()[0]!.id);
@@ -11369,7 +11420,7 @@ describe("CompanionService adaptive execution replans", () => {
 
     expect(value.taskController.current()).toBeNull();
     expect(value.taskTerminalReasons).toEqual(["failed"]);
-    expect(value.minecraft.chatLog).toContain(naturalTaskFailure);
+    expect(value.minecraft.chatLog).toContain(busyModelReply + noSmeltingRecord);
     expect(value.diagnostics.filter(({ event }) => event === "codex_task_failed")).toHaveLength(1);
   });
 
@@ -11984,9 +12035,12 @@ describe("CompanionService adaptive execution replans", () => {
         expect(reply).toContain("旧补种记录");
         expect(reply).toContain("核对");
         expect(reply).toContain("重试不能解除");
-        expect(reply).not.toBe(naturalTaskFailure);
+        expect(reply).not.toContain("安全检查拦下");
+      } else if (reason === "RESOURCE_SEEDS_UNAVAILABLE") {
+        expect(reply).toContain("请检查背包里的小麦种子");
       } else {
-        expect(reply).toBe(naturalTaskFailure);
+        expect(reply).toContain(kind === "jump" ? "跳跃" : "收获");
+        expect(reply).toContain("被安全检查拦下了，这一步没有执行");
       }
       expect(reply).not.toMatch(internalDisclosurePattern);
       expect(reply).not.toContain("RESOURCE_");
@@ -11998,7 +12052,9 @@ describe("CompanionService adaptive execution replans", () => {
         await value.emitOwnerText("这次不用收割，结束新任务");
         await vi.waitFor(() => expect(value.codex.turnsFor("execution")).toHaveLength(3));
         await value.untilExecutionSettled();
-        expect(value.minecraft.chatLog.at(-1)).toBe(naturalTaskFailure);
+        expect(value.minecraft.chatLog.at(-1)).toBe(
+          "本次没有收到“收获、跳跃”的执行记录。请先核对成熟作物和背包里的收获。",
+        );
       }
     },
   );
@@ -13087,7 +13143,7 @@ describe("CompanionService zero disclosure privacy regressions", () => {
     await value.start();
 
     await value.emitOwnerText(ownerMessage);
-    await value.untilChat(naturalTaskFailure);
+    await value.untilChat(invalidModelReply + noQuery);
 
     const intentPrompt = value.codex.turnsFor("intent")[0]?.text ?? "";
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
@@ -13150,7 +13206,7 @@ describe("CompanionService task failure containment", () => {
       paused: false,
       unfinishedTaskSummary: null,
     });
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([waitingNotStarted]);
     expect(value.minecraft.chatLog).not.toContain(privateReply);
     expect(value.autonomy.goalsCompleted).toBe(0);
   });
@@ -13212,12 +13268,15 @@ describe("CompanionService task failure containment", () => {
       }),
     ).toMatchObject({ isError: true });
     expect(value.mode.snapshot().paused).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([invalidModelReply + gamePending]);
     expect((value.service as unknown as { codexHealthy: boolean }).codexHealthy).toBe(true);
 
     await value.emitOwnerText("你好呀");
     await value.untilChat("你好呀，今天也很高兴见到你。");
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, "你好呀，今天也很高兴见到你。"]);
+    expect(value.minecraft.chatLog).toEqual([
+      invalidModelReply + gamePending,
+      "你好呀，今天也很高兴见到你。",
+    ]);
     expect(value.codex.turnsFor("execution")).toHaveLength(2);
   });
 
@@ -13272,12 +13331,15 @@ describe("CompanionService task failure containment", () => {
       }),
     ).toMatchObject({ isError: true });
     expect(value.mode.snapshot().paused).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([unknownModelReply + gamePending]);
     expect((value.service as unknown as { codexHealthy: boolean }).codexHealthy).toBe(true);
 
     await value.emitOwnerText("你好呀");
     await value.untilChat("普通聊天仍然可用。");
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, "普通聊天仍然可用。"]);
+    expect(value.minecraft.chatLog).toEqual([
+      unknownModelReply + gamePending,
+      "普通聊天仍然可用。",
+    ]);
   });
 
   it("keeps one Minecraft tool failure inside the current execution turn", async () => {
@@ -13389,12 +13451,12 @@ describe("CompanionService task failure containment", () => {
     expect(value.executor.pendingCount()).toBe(0);
     expect(value.budget.snapshot().active).toBe(false);
     expect(value.mode.snapshot().paused).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([movementFailed]);
     expect(value.minecraft.chatLog.join("\n")).not.toContain("PRIVATE_CONFIRMED_ACTION_FAILURE");
 
     await value.emitOwnerText("你好呀");
     await value.untilChat("确认失败后仍能聊天。");
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, "确认失败后仍能聊天。"]);
+    expect(value.minecraft.chatLog).toEqual([movementFailed, "确认失败后仍能聊天。"]);
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
   });
 
@@ -13453,12 +13515,12 @@ describe("CompanionService task failure containment", () => {
     expect(value.budget.snapshot().active).toBe(false);
     expect(value.mode.snapshot().paused).toBe(false);
     expect(value.minecraft.calls.filter((call) => call.method === "moveTo")).toEqual([]);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([unattributedFailure]);
     expect(value.minecraft.chatLog.join("\n")).not.toContain("PRIVATE_QUEUED_ORDINARY_FAILURE");
 
     await value.emitOwnerText("你好呀");
     await value.untilChat("排队失败后仍能聊天。");
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, "排队失败后仍能聊天。"]);
+    expect(value.minecraft.chatLog).toEqual([unattributedFailure, "排队失败后仍能聊天。"]);
     expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
   });
 });
@@ -13475,7 +13537,7 @@ describe("CompanionService scoped Codex fails closed and recovery", () => {
     });
     await value.start();
     await startPlayerTurn(value, "prepare food");
-    await vi.waitFor(() => expect(value.minecraft.chatLog).toContain(unavailable));
+    await vi.waitFor(() => expect(value.minecraft.chatLog).toContain(quotaPausedNotice));
     return value;
   }
 
@@ -13762,10 +13824,10 @@ describe("CompanionService scoped Codex fails closed and recovery", () => {
     await value.start();
 
     await value.emitOwnerText("trigger authentication loss");
-    await value.untilChat(unavailable);
+    await value.untilChat(authPaused);
 
     expect(value.mode.snapshot().paused).toBe(true);
-    expect(value.minecraft.chatLog).toEqual([unavailable]);
+    expect(value.minecraft.chatLog).toEqual([authPaused]);
     expect((value.service as unknown as { codexHealthy: boolean }).codexHealthy).toBe(false);
 
     await emitCommand(value, "!resume");
@@ -13786,16 +13848,20 @@ describe("CompanionService scoped Codex fails closed and recovery", () => {
     await value.start();
 
     await value.emitOwnerText("transport failure one");
-    await value.untilChat(naturalTaskFailure);
+    await value.untilChat(transportFailure);
     await value.emitOwnerText("transport failure two");
     await vi.waitFor(() => expect(value.minecraft.chatLog).toHaveLength(2));
     expect(value.mode.snapshot().paused).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([transportFailure, transportFailure]);
 
     await value.emitOwnerText("transport failure three");
-    await value.untilChat(unavailable);
+    await value.untilChat(transportFailure + pauseSuffix);
     expect(value.mode.snapshot().paused).toBe(true);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure, naturalTaskFailure, unavailable]);
+    expect(value.minecraft.chatLog).toEqual([
+      transportFailure,
+      transportFailure,
+      transportFailure + pauseSuffix,
+    ]);
     expect((value.service as unknown as { codexHealthy: boolean }).codexHealthy).toBe(false);
 
     await emitCommand(value, "!resume");
@@ -13810,11 +13876,11 @@ describe("CompanionService failures", () => {
     const value = await harness({ codexResponses: ["bad one", "bad two"] });
     await value.start();
     await startPlayerTurn(value, "bad");
-    await value.untilChat(naturalTaskFailure);
+    await value.untilChat(invalidModelReply + noPlan);
 
     expect(value.budgetEvents.filter((event) => event === "begin")).toHaveLength(2);
     expect(value.budget.snapshot().active).toBe(false);
-    expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+    expect(value.minecraft.chatLog).toEqual([invalidModelReply + noPlan]);
     expect(value.mode.snapshot().paused).toBe(false);
   });
 
@@ -13828,11 +13894,11 @@ describe("CompanionService failures", () => {
       const value = await harness({ codexResponses: [response] });
       await value.start();
       await startPlayerTurn(value, "fail");
-      await value.untilChat(naturalTaskFailure);
+      await value.untilChat(unknownModelReply + noPlan);
 
       expect(value.budgetEvents.filter((event) => event === "begin")).toHaveLength(1);
       expect(value.budget.snapshot().active).toBe(false);
-      expect(value.minecraft.chatLog).toEqual([naturalTaskFailure]);
+      expect(value.minecraft.chatLog).toEqual([unknownModelReply + noPlan]);
       expect(value.mode.snapshot().paused).toBe(false);
     },
   );

@@ -21,6 +21,9 @@ import { DocumentStoreError } from "../../../src/storage/documentStore.js";
 import { autoConnectPreferenceInputSchema } from "../../../src/desktop/autoConnectPreference.js";
 import type { AutoConnectPreferences } from "./autoConnectPreferences.js";
 import type { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
+import type { JourneyPreferences } from "../../../src/storage/journeyPreferences.js";
+import { parseHousePreview } from "../src/housePreview.js";
+import { parseJourneyOptions, type JourneyOptions } from "../../../src/safety/journeyOptions.js";
 import {
   isOreRevealTenths,
   isOreReviewOptions,
@@ -109,6 +112,8 @@ export interface IpcRegistryOptions {
   autoConnectPreferences?: Pick<AutoConnectPreferences, "read" | "set">;
   orePreviewPreferences?: Pick<OrePreviewPreferences, "read" | "save"> &
     Partial<Pick<OrePreviewPreferences, "readReview" | "saveReview">>;
+  journeyPreferences?: Pick<JourneyPreferences, "read" | "save">;
+  readHousePreview?: () => Promise<unknown>;
   startupSettings?: {
     read(): { enabled: boolean; available: boolean };
     set(enabled: boolean): { enabled: boolean; available: boolean };
@@ -954,6 +959,43 @@ export function registerIpcHandlers(options: IpcRegistryOptions): () => void {
       return review(args[0]);
     });
     registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setOreReview);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.readHousePreview, async (_event, ...args) => {
+      validateNoIpcInput(args);
+      try {
+        return options.readHousePreview
+          ? parseHousePreview(await options.readHousePreview())
+          : null;
+      } catch {
+        throw new Error("house preview unavailable");
+      }
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readHousePreview);
+    // A new settings page must observe earlier writes even if the old page was closed.
+    let journeyQueue = Promise.resolve();
+    const accessJourneyOptions = (input?: JourneyOptions) => {
+      const result = journeyQueue.then(async () => {
+        const store = options.journeyPreferences;
+        const saved = input ? await store?.save(input) : await store?.read();
+        return parseJourneyOptions(saved, input);
+      });
+      journeyQueue = result.then(
+        () => undefined,
+        () => undefined,
+      );
+      return result.catch(() => {
+        throw new Error("journey settings unavailable");
+      });
+    };
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.readJourneyOptions, async (_event, ...args) => {
+      validateNoIpcInput(args);
+      return accessJourneyOptions();
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.readJourneyOptions);
+    options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.setJourneyOptions, async (_event, ...args) => {
+      if (args.length !== 1) throw new Error("invalid IPC input");
+      return accessJourneyOptions(parseJourneyOptions(args[0]));
+    });
+    registeredChannels.push(WHITE_LILY_IPC_CHANNELS.setJourneyOptions);
     if (options.avatarModels) {
       options.ipcMain.handle(WHITE_LILY_IPC_CHANNELS.listAvatarModels, async (_event, ...args) => {
         validateNoIpcInput(args);

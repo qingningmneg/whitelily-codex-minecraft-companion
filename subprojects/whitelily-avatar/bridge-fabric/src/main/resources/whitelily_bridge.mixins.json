@@ -15,6 +15,8 @@
     "ServerGamePacketListenerImplMixin",
     "ServerPlayerMixin",
     "MinecraftServerMixin",
+    "JourneyInputMixin",
+    "JourneyPushMixin",
     "OreFreezeTickRateMixin",
     "OreFreezeEntityMixin",
     "OreFreezePlayerMixin",

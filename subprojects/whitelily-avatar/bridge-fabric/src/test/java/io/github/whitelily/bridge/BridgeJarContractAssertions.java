@@ -20,7 +20,7 @@ import java.util.jar.JarFile;
 import java.util.stream.Collectors;
 
 final class BridgeJarContractAssertions {
-  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.3.0.jar";
+  private static final String EXPECTED_JAR = "whitelily-bridge-fabric-1.21.5-0.4.0.jar";
   private static final List<String> ORDERED_ENTRIES =
       List.of(
           "META-INF/MANIFEST.MF",
@@ -71,6 +71,20 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/CraftTransferLedger.class",
           "io/github/whitelily/bridge/HandshakeProof.class",
           "io/github/whitelily/bridge/HandshakeProofSlot.class",
+          "io/github/whitelily/bridge/JourneyClient.class",
+          "io/github/whitelily/bridge/JourneyGround.class",
+          "io/github/whitelily/bridge/JourneyLink.class",
+          "io/github/whitelily/bridge/JourneyNetworking$Frame.class",
+          "io/github/whitelily/bridge/JourneyNetworking$Offer.class",
+          "io/github/whitelily/bridge/JourneyNetworking$Session.class",
+          "io/github/whitelily/bridge/JourneyNetworking.class",
+          "io/github/whitelily/bridge/JourneyPath$Ground.class",
+          "io/github/whitelily/bridge/JourneyPath.class",
+          "io/github/whitelily/bridge/JourneyPayload$Request.class",
+          "io/github/whitelily/bridge/JourneyPayload.class",
+          "io/github/whitelily/bridge/JourneyTrace$Check.class",
+          "io/github/whitelily/bridge/JourneyTrace$Stop.class",
+          "io/github/whitelily/bridge/JourneyTrace.class",
           "io/github/whitelily/bridge/OreFocusClient$Camera.class",
           "io/github/whitelily/bridge/OreFocusClient$Status.class",
           "io/github/whitelily/bridge/OreFocusClient.class",
@@ -130,6 +144,7 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/ServerInventorySnapshot$PlayerInventoryAccess.class",
           "io/github/whitelily/bridge/ServerInventorySnapshot.class",
           "io/github/whitelily/bridge/ServerSaveIdentity.class",
+          "io/github/whitelily/bridge/VillageLookup.class",
           "io/github/whitelily/bridge/WhiteLilyBridge.class",
           "io/github/whitelily/bridge/WhiteLilyBridgeClient.class",
           "io/github/whitelily/bridge/WindowsOwnedFile$Identity.class",
@@ -139,6 +154,8 @@ final class BridgeJarContractAssertions {
           "io/github/whitelily/bridge/mixin/AbstractContainerMenuMixin.class",
           "io/github/whitelily/bridge/mixin/BlockOreLootMixin.class",
           "io/github/whitelily/bridge/mixin/ConnectionMixin.class",
+          "io/github/whitelily/bridge/mixin/JourneyInputMixin.class",
+          "io/github/whitelily/bridge/mixin/JourneyPushMixin.class",
           "io/github/whitelily/bridge/mixin/MinecraftServerMixin.class",
           "io/github/whitelily/bridge/mixin/OreFocusGuiMixin.class",
           "io/github/whitelily/bridge/mixin/OreFocusKeyboardMixin.class",
@@ -208,7 +225,7 @@ final class BridgeJarContractAssertions {
           metadata.keySet());
       assertEquals(1, metadata.get("schemaVersion").getAsInt());
       assertEquals("whitelily_bridge", metadata.get("id").getAsString());
-      assertEquals("0.3.0", metadata.get("version").getAsString());
+      assertEquals("0.4.0", metadata.get("version").getAsString());
       assertEquals(
           metadata.get("version").getAsString(),
           BridgePresencePublisher.BRIDGE_VERSION,
@@ -243,6 +260,8 @@ final class BridgeJarContractAssertions {
           mixins.getAsJsonArray("client"),
           Set.of(
               "ConnectionMixin",
+              "JourneyInputMixin",
+              "JourneyPushMixin",
               "AbstractContainerMenuMixin",
               "BlockOreLootMixin",
               "OreFocusGuiMixin",
@@ -279,6 +298,8 @@ final class BridgeJarContractAssertions {
               "io/github/whitelily/bridge/mixin/BlockOreLootMixin",
               "io/github/whitelily/bridge/mixin/ResultSlotMixin",
               "io/github/whitelily/bridge/mixin/ConnectionMixin",
+              "io/github/whitelily/bridge/mixin/JourneyInputMixin",
+              "io/github/whitelily/bridge/mixin/JourneyPushMixin",
               "io/github/whitelily/bridge/mixin/OreFocusGuiMixin",
               "io/github/whitelily/bridge/mixin/OreFocusKeyboardMixin",
               "io/github/whitelily/bridge/mixin/OreFocusLocalPlayerMixin",
@@ -295,7 +316,12 @@ final class BridgeJarContractAssertions {
               "io/github/whitelily/bridge/mixin/ServerHandshakePacketListenerImplMixin",
               "io/github/whitelily/bridge/mixin/ServerLoginPacketListenerImplMixin"),
           mappings.keySet());
+      assertReviewMappings(mappings, "JourneyInputMixin", java.util.Map.of(
+          "tick", "Lnet/minecraft/class_743;method_3129()V"));
+      assertReviewMappings(mappings, "JourneyPushMixin", java.util.Map.of(
+          "doPush(Lnet/minecraft/world/entity/Entity;)V", "Lnet/minecraft/class_1309;method_6087(Lnet/minecraft/class_1297;)V"));
       assertReviewMappings(mappings, "OreFocusGuiMixin", java.util.Map.of(
+          "renderOverlayMessage", "Lnet/minecraft/class_329;method_55800(Lnet/minecraft/class_332;Lnet/minecraft/class_9779;)V",
           "render", "Lnet/minecraft/class_329;method_1753(Lnet/minecraft/class_332;Lnet/minecraft/class_9779;)V"));
       assertReviewMappings(mappings, "OreFocusKeyboardMixin", java.util.Map.of(
           "keyPress", "Lnet/minecraft/class_309;method_1466(JIIII)V"));
@@ -473,7 +499,7 @@ final class BridgeJarContractAssertions {
         "whitelily.review.focus", "whitelily.review.cycle", "whitelily.review.choice",
         "whitelily.review.releaseFocus", "whitelily.review.releaseTerrain",
         "whitelily.review.turn", "whitelily.review.behind",
-        "whitelily.review.cancel");
+        "whitelily.review.cancel", "whitelily.journey.lead", "whitelily.journey.wait");
     for (String lang : List.of("zh_cn", "en_us")) {
       JsonObject labels = json(jar, "assets/whitelily_bridge/lang/" + lang + ".json");
       assertEquals(keys, labels.keySet(), lang + " ore review language keys");

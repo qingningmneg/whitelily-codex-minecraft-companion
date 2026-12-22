@@ -134,11 +134,12 @@ export function HomePage({
   const [ownerDraft, setOwnerDraft] = useState("");
   const [ownerSendPending, setOwnerSendPending] = useState(false);
   const [ownerSendState, setOwnerSendState] = useState<
-    "idle" | "sent" | "rejected" | "failed" | "confirmSent" | "confirmRejected"
+    "idle" | "sent" | "rejected" | "failed" | "confirmSent" | "confirmRejected" | "confirmFailed"
   >("idle");
   const draftTaskId = useRef<string | undefined>(undefined);
   const [recovery, setRecovery] = useState<CompanionRecoveryState>();
   const [modelIssue, setModelIssue] = useState<ModelIssue>();
+  const [transcriptUnavailable, setTranscriptUnavailable] = useState(false);
   const recoveryRequest = useRef(false);
   const transcriptVersion = useRef(0);
   const sessionGeneration = useRef(0);
@@ -156,6 +157,7 @@ export function HomePage({
   useEffect(() => {
     setRecovery(undefined);
     setModelIssue(undefined);
+    setTranscriptUnavailable(false);
     setBackpack(undefined);
     recoveryRequest.current = false;
     if (snapshot?.lifecycle !== "running" || typeof api.readCompanionTranscript !== "function")
@@ -171,6 +173,7 @@ export function HomePage({
         .then((result) => {
           if (version !== transcriptVersion.current) return;
           if (generation === sessionGeneration.current) {
+            setTranscriptUnavailable(false);
             setModelIssue(result.modelIssue);
             if (result.modelIssue)
               setOwnerSendState((current) => (current === "sent" ? "idle" : current));
@@ -197,6 +200,7 @@ export function HomePage({
           if (version === transcriptVersion.current && generation === sessionGeneration.current) {
             setBackpack(undefined);
             setModelIssue(undefined);
+            setTranscriptUnavailable(true);
           }
         })
         .finally(() => {
@@ -252,6 +256,7 @@ export function HomePage({
         event.kind === "lifecycle"
       ) {
         sessionGeneration.current += 1;
+        setTranscriptUnavailable(false);
         setBackpack(undefined);
         setModelIssue(undefined);
       }
@@ -434,8 +439,8 @@ export function HomePage({
     if (text.length === 0 || ownerSendPending || !canSend) return;
     setOwnerSendPending(true);
     setOwnerSendState("idle");
+    const confirmation = /^!(?:allow|deny)\b/iu.test(text);
     try {
-      const confirmation = /^!(?:allow|deny)\b/iu.test(text);
       if (
         confirmation &&
         (snapshot?.task?.status !== "waiting_confirmation" ||
@@ -456,7 +461,7 @@ export function HomePage({
         setOwnerSendState(confirmation ? "confirmRejected" : "rejected");
       }
     } catch {
-      if (mounted.current) setOwnerSendState("failed");
+      if (mounted.current) setOwnerSendState(confirmation ? "confirmFailed" : "failed");
     } finally {
       if (mounted.current) setOwnerSendPending(false);
     }
@@ -752,6 +757,11 @@ export function HomePage({
                   : "chat.help",
             )}
           </p>
+          {transcriptUnavailable && snapshot?.lifecycle === "running" ? (
+            <p className="state-panel" role="status">
+              {translate(locale, "chat.transcriptUnavailable")}
+            </p>
+          ) : null}
           {issueText && !recovery ? (
             <p className="state-panel" role="status">
               {issueText}

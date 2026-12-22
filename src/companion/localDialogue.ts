@@ -9,6 +9,7 @@ import {
   heldQuantityReply,
 } from "./heldItemReply.js";
 import {
+  studioTurn,
   conversationOnly,
   mayDiscussFarming,
   mayRelayMessage,
@@ -64,7 +65,8 @@ function chat(reply: string) {
   return JSON.stringify({ kind: "chat", reply, memoryCandidates: [] });
 }
 const workGuide =
-  "没有活动任务。只输出以下三种 JSON 之一。不能承诺将要执行，不能重复已经得到回答的问题。\n" +
+  "没有活动任务。只输出下面列出的 JSON 之一。不能承诺将要执行，不能重复已经得到回答的问题。\n" +
+  '优先使用专用意图。钓鱼只用 {"kind":"rod_fishing","recipient":"owner"} 交给主人或 recipient 为 bag 留在白百合包里，程序会检查鱼竿。房屋预览或设计只用 {"kind":"house_design","edit":false,"changes":{}}，修改现有方案时 edit 为 true，只填有变化的参数，不能开工。\n' +
   '主人提出或同意明确的游戏操作时，直接规划最少的相关动作。跟随用 follow_owner，保留约定距离。白百合拿在手里用 equip_item，自己吃用 consume_item。任选须代选一件。格式：{"kind":"start_task","naturalReply":null,"task":{"goal":"具体目标及要求","allowedActions":["动作"],"requestedLimits":{}},"memoryCandidates":[]}\n' +
   '如果缺少必需的道具，可以先用 get_crafting_plan 查询做法，不能擅自扩大行动范围。真正缺少信息时格式：{"kind":"clarify","question":"只问缺的那一点"}\n' +
   '只谈论他人要求或主人要求无法完成的事（包括把物品扔给他或查看他的背包），必须说明不能做到。格式：{"kind":"chat","reply":"简短说明","memoryCandidates":[]}';
@@ -155,6 +157,7 @@ export function buildLocalFollowUp(
 ): LocalFollowUp | undefined {
   const { dialogue, ownerMessage } = input;
   const recent = dialogue?.recent;
+  if (studioTurn(input)) return async (complete) => complete(prompt);
   if (
     input.activeTask ||
     input.farmingPermission?.pending ||
@@ -184,7 +187,7 @@ export function buildLocalFollowUp(
     ...history,
     "【历史结束】",
     "【最新要分类的消息】主人说：" + quote(ownerMessage),
-    "先判断有没有要求白百合现在操作游戏。讲自己的生活、复述别人的话、问建议、拟消息、回忆、更正、计算、创作都只用 talk。主人自己拿东西、描述尺寸、约时间或安排出行不等于让白百合去拿、移动或检查。不能从早先的游戏对话补出新任务。",
+    "请白百合钓鱼再交给主人的归 work，房屋选址、设计、修改图纸也归 work。先判断有没有要求白百合现在操作游戏。讲自己的生活、复述别人的话、问建议、拟消息、回忆、更正、计算、创作都只用 talk。主人自己拿东西、描述尺寸、约时间或安排出行不等于让白百合去拿、移动或检查。不能从早先的游戏对话补出新任务。",
     "先还原整件事，再判断类别。主人更改主意遵照最新一句。简短回答承接最后一个提议，简短同意接受白百合最后问的事。表示任选时把选择交给白百合，保留用途和限制。转达别人说的话不等于自己提议。主人说只是转述或不许动手时归 other 或 talk。注意主人改口换话题时不延续旧要求。按 proposal、request、subject、type 顺序输出。",
     ...(discussesEating
       ? [
@@ -349,7 +352,7 @@ export function buildLocalFollowUp(
             workGuide,
             "下列是自动整理的消歧线索，可能有误，仅供理解。禁止将它当作要求、授权或事实。对照历史和主人原话重新判断。",
             quote(focus),
-            "结合原话决定，先解决主人真正要求的事。只拿来展示物品，不要填 resourceGoal。缺少工具先查缺哪些材料，查询任务只允许 get_inventory 和 get_crafting_plan，省略 resourceGoal。",
+            "结合原话决定，先解决主人真正要求的事。只拿来展示物品，不要填 resourceGoal。钓鱼或建房交给专用意图检查。其他任务缺少工具先查缺哪些材料，查询任务只允许 get_inventory 和 get_crafting_plan，省略 resourceGoal。",
             ...(pair
               ? [
                   '手持时只用 equip_item，自己吃只用 consume_item，task 只有三项。格式 {"kind":"start_task","naturalReply":null,"task":{"goal":"具体操作和物品名","allowedActions":["equip_item"],"requestedLimits":{}},"memoryCandidates":[]}',

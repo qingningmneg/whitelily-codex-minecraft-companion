@@ -55,7 +55,7 @@ describe("ApplicationExitButton", () => {
     operation.reject(new Error(String.raw`sentinel PID=1234 C:\private\raw.log`));
 
     expect((await screen.findByRole("status")).textContent).toBe(
-      "WhiteLily could not quit. Please try again.",
+      "WhiteLily could not quit. Save any changes, then select “Quit WhiteLily” again.",
     );
     expect((button as HTMLButtonElement).disabled).toBe(false);
     expect(document.body.textContent).not.toContain("sentinel");
@@ -81,7 +81,7 @@ describe("ApplicationExitButton", () => {
     operation.reject(new Error("strict-mode sentinel"));
 
     expect((await screen.findByRole("status")).textContent).toBe(
-      "WhiteLily could not quit. Please try again.",
+      "WhiteLily could not quit. Save any changes, then select “Quit WhiteLily” again.",
     );
     expect((button as HTMLButtonElement).disabled).toBe(false);
   });

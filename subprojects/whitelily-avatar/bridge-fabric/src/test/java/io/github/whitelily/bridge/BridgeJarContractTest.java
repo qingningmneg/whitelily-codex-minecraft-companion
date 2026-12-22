@@ -28,7 +28,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 class BridgeJarContractTest {
   private static final String EXPECTED_JAR =
-      "whitelily-bridge-fabric-1.21.5-0.3.0.jar";
+      "whitelily-bridge-fabric-1.21.5-0.4.0.jar";
 
   @TempDir Path temporaryDirectory;
 
@@ -160,6 +160,8 @@ class BridgeJarContractTest {
     Path source = Path.of(System.getProperty("whitelily.bridge.jar"));
     Path license = Path.of(System.getProperty("whitelily.license"));
     String[][] hooks = {
+        {"JourneyInputMixin", "tick", "JourneyInputMixin refmap"},
+        {"JourneyPushMixin", "doPush(Lnet/minecraft/world/entity/Entity;)V", "JourneyPushMixin refmap"},
         {"OreFreezeTickRateMixin", "setFrozen(Z)V", "OreFreezeTickRateMixin refmap"},
         {"OreFreezeEntityMixin", "isEntityFrozen(Lnet/minecraft/world/entity/Entity;)Z", "OreFreezeEntityMixin refmap"},
         {"OreFreezeListenerMixin", "shouldHandleMessage(Lnet/minecraft/network/protocol/Packet;)Z", "OreFreezeListenerMixin refmap"},

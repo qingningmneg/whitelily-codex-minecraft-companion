@@ -69,8 +69,69 @@ function clearAtFeet(block: NonNullable<ReturnType<Bot["blockAt"]>>): boolean {
   if (block.boundingBox !== "empty" || block.shapes?.length !== 0) return false;
   return (
     block.name === "short_grass" ||
+    block.name === "leaf_litter" ||
     (block.name === "snow" && String(block.getProperties().layers) === "1")
   );
+}
+
+type NetworkColumn = Extract<
+  ReturnType<Bot["world"]["getColumnAt"]>,
+  { loadParsedLight?: unknown }
+>;
+type ColumnFactory = new (options: { minY: number; worldHeight: number }) => NetworkColumn;
+type LightOrder = "native" | "reversed" | "unknown";
+const lightOrders = new WeakMap<ColumnFactory, LightOrder>();
+
+// Java sends adjacent X pairs as low/high nibbles. Some network decoders
+// reverse the eight bytes in a row. Probe a disposable column, never the world.
+function probeLightOrder(Column: ColumnFactory): LightOrder {
+  try {
+    const probe = new Column({ minY: 0, worldHeight: 16 });
+    const data = Buffer.alloc(2048);
+    for (let i = 0; i < 8; i++) data[i] = 2 * i + ((2 * i + 1) << 4);
+    probe.loadParsedLight!([data], [], [[0, 2]], [[0, 0]], [[0, 0]], [[0, 0]]);
+    const row = Array.from({ length: 16 }, (_, x) => probe.getSkyLight(new Pos(x, 0, 0)));
+    if (row.every((value, x) => value === x)) return "native";
+    if (row.every((value, x) => value === (x ^ 14))) return "reversed";
+  } catch {
+    // An incompatible decoder cannot establish that a landing is outdoors.
+  }
+  return "unknown";
+}
+
+function journeySky(bot: Bot, p: Pos, raw: number) {
+  const column = bot.world?.getColumnAt?.(p);
+  if (!column || !("loadParsedLight" in column) || !column.loadParsedLight) return raw;
+  const Column = column.constructor as ColumnFactory;
+  let order = lightOrders.get(Column);
+  if (!order) {
+    order = probeLightOrder(Column);
+    lightOrders.set(Column, order);
+  }
+  if (order === "unknown") return;
+  if (order === "native") return raw;
+  // getSkyLight takes local X/Z and world Y. Only remap the light sample.
+  return column.getSkyLight(new Pos((p.x & 15) ^ 14, p.y, p.z & 15));
+}
+
+export function journeyCell(bot: Bot, position: Vec3) {
+  const p = pos(position);
+  const b = bot.blockAt(p, false);
+  if (!b || b.isWaterlogged || unsafe.has(b.name)) return;
+  const sky = journeySky(bot, p, b.skyLight ?? 0);
+  if (sky === undefined) return;
+  const shape = b.shapes?.[0];
+  const ground =
+    b.boundingBox === "block" &&
+    b.shapes.length === 1 &&
+    !!shape &&
+    shape[0] === 0 &&
+    shape[1] === 0 &&
+    shape[2] === 0 &&
+    shape[3] === 1 &&
+    (shape[4] === 1 || (shape[4] === 15 / 16 && b.name === "dirt_path")) &&
+    shape[5] === 1;
+  return { name: b.name, ground, clear: clearAtFeet(b), sky };
 }
 
 function standing(bot: Bot, p: Vec3): "dry" | "unknown" | "blocked" {

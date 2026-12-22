@@ -3,6 +3,7 @@ import { isAuthorityFreeTerminalRuntimeSnapshot } from "../../../src/desktop/des
 import type { OwnerIdentitySnapshot } from "../../../src/identity/ownerIdentity";
 import { Sidebar, type AppRoute } from "./components/Sidebar";
 import { ApplicationExitButton } from "./components/ApplicationExitButton";
+import { HousePreviewEntry } from "./components/HousePreview";
 import { ModelProviderSession } from "./components/ModelProviderSettings";
 import type {
   OwnerIdentityAuthoritySnapshot,
@@ -251,6 +252,7 @@ function App({ api }: AppProps) {
   return (
     <div className="app-shell" lang={locale}>
       <Sidebar
+        preview={phase === "main" && <HousePreviewEntry api={desktopApi} locale={locale} />}
         exitControl={<ApplicationExitButton api={desktopApi} locale={locale} />}
         locale={locale}
         activeItem={activeNavigation}

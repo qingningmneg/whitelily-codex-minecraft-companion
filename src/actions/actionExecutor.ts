@@ -42,6 +42,10 @@ export interface ActionDispatchFence {
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
   /** Local, single-use capability bound to one target of the owner's approved preview. */
   readonly takeOrePickaxe?: (position: Vec3, blockName: string) => string | undefined;
+  /** Re-read the local construction cell after Bridge preparation and before a block write. */
+  readonly roadStillSafe?: () => boolean;
+  /** An escort can defend in place, never pursue a target off the checked path. */
+  readonly guardInPlace?: boolean;
   readonly queueItemId?: string;
   isLive(): boolean;
 }
@@ -567,6 +571,8 @@ export class ActionExecutor {
             signal.throwIfAborted();
             if (!isLive()) throw this.abortError();
             if (!applicable()) throw new Error("RESOURCE_ACTION_AUTHORITY_CHANGED");
+            if (job.dispatchFence?.roadStillSafe && !job.dispatchFence.roadStillSafe())
+              throw new Error("ROAD_CONDITIONS_CHANGED");
             if (route === "waypoint" || route === "destination") {
               // Preparation and the Bridge may both have awaited I/O. Read the
               // actual feet now and dispatch without another asynchronous gap.
@@ -621,6 +627,8 @@ export class ActionExecutor {
             } else if (job.action.kind === "move_to" && job.context.autonomousSurvival) {
               if (!job.corridor) throw new Error("Missing retreat corridor");
               await this.minecraft.moveTo(job.action.position, signal, job.corridor, "retreat");
+            } else if (job.action.kind === "attack_hostile" && job.dispatchFence?.guardInPlace) {
+              await this.minecraft.attackHostile(job.action.entityId, signal, isLive);
             } else if (job.action.kind === "follow_owner" && job.dispatchFence?.ownerStep) {
               await this.minecraft.followOwner(
                 this.ownerUsername(),

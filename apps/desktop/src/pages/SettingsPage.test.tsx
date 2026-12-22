@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { OwnerIdentitySnapshot } from "../../../../src/identity/ownerIdentity.js";
+import type { JourneyOptions } from "../../../../src/storage/journeyPreferences.js";
 import type { WhiteLilyAppApi } from "../desktopApi.js";
 import type { MinecraftComponentStatus } from "../../src-main/minecraftComponents.js";
 import { SettingsPage } from "./SettingsPage.js";
@@ -121,6 +122,99 @@ function deferred<T>() {
 describe("SettingsPage", () => {
   afterEach(cleanup);
 
+  it("saves a cave exit strategy without changing the travel or mining policy", async () => {
+    const initial: JourneyOptions = { travel: "high", mining: "ask", logging: "auto" };
+    const save = vi.fn(async (value: JourneyOptions) => value);
+    renderSettings(api({ readJourneyOptions: async () => initial, setJourneyOptions: save }), {
+      locale: "zh-CN",
+    });
+    const fewest = await screen.findByRole<HTMLInputElement>("radio", { name: "最少破坏" });
+    await waitFor(() => expect(fewest.checked).toBe(true));
+    const fastest = screen.getByRole<HTMLInputElement>("radio", { name: "预计最快" });
+    await userEvent.click(fastest);
+    await waitFor(() => expect(fastest.checked).toBe(true));
+    expect(save).toHaveBeenLastCalledWith({ ...initial, cave: "fastest" });
+    await userEvent.click(screen.getByRole("radio", { name: "零破坏" }));
+    expect(save).toHaveBeenLastCalledWith({ ...initial, cave: "none" });
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "高" }).checked).toBe(true);
+  });
+
+  it("keeps automatic mining and logging independent when the owner lowers travel safety", async () => {
+    const initial: JourneyOptions = { travel: "standard", mining: "ask", logging: "ask" };
+    const pending = deferred<JourneyOptions>();
+    const save = vi
+      .fn(async (value: JourneyOptions) => value)
+      .mockImplementationOnce(() => pending.promise);
+    renderSettings(api({ readJourneyOptions: async () => initial, setJourneyOptions: save }), {
+      locale: "zh-CN",
+    });
+    const low = await screen.findByRole<HTMLInputElement>("radio", { name: "低" });
+    const standard = screen.getByRole<HTMLInputElement>("radio", { name: "标准" });
+    const mining = screen.getByRole<HTMLInputElement>("switch", { name: "挖矿前跳过确认" });
+    const logging = screen.getByRole<HTMLInputElement>("switch", { name: "砍树前跳过确认" });
+    await waitFor(() => expect(standard.checked).toBe(true));
+    expect(mining.checked || logging.checked).toBe(false);
+    await userEvent.click(low);
+    expect(save).toHaveBeenLastCalledWith({ travel: "low", mining: "ask", logging: "ask" });
+    expect(standard.checked && low.disabled && mining.disabled && logging.disabled).toBe(true);
+    await act(async () => pending.resolve({ travel: "low", mining: "ask", logging: "ask" }));
+    await waitFor(() => expect(low.checked).toBe(true));
+    await userEvent.click(mining);
+    await waitFor(() => expect(mining.checked).toBe(true));
+    expect(logging.checked).toBe(false);
+    await userEvent.click(logging);
+    await waitFor(() => expect(logging.checked).toBe(true));
+    await userEvent.click(screen.getByRole("radio", { name: "高" }));
+    expect(save).toHaveBeenLastCalledWith({ travel: "high", mining: "auto", logging: "auto" });
+    await userEvent.click(mining);
+    expect(save).toHaveBeenLastCalledWith({ travel: "high", mining: "ask", logging: "auto" });
+  });
+
+  it("locks controls on failed reads and unexpected write replies until the current options are reloaded", async () => {
+    const initial: JourneyOptions = { travel: "high", mining: "ask", logging: "auto" };
+    const read = vi.fn(async () => initial).mockRejectedValueOnce(Error("private path"));
+    const save = vi.fn(async () => ({ ...initial, travel: "low" as const }));
+    renderSettings(api({ readJourneyOptions: read, setJourneyOptions: save }));
+    await screen.findByText(/Could not load safety settings.*Try again.*read the current options/);
+    expect(screen.queryByText(/private path/)).toBeNull();
+    const mining = screen.getByRole<HTMLInputElement>("switch", {
+      name: "Skip mining confirmation",
+    });
+    expect(mining.disabled).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mining.disabled).toBe(false));
+    await userEvent.click(mining);
+    await screen.findByText(/Could not verify the saved settings/);
+    expect(mining.disabled && !mining.checked).toBe(true);
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "High" }).checked).toBe(true);
+    read.mockResolvedValueOnce({ travel: "low", mining: "auto", logging: "ask" });
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(mining.checked && !mining.disabled).toBe(true));
+    expect(screen.getByRole<HTMLInputElement>("radio", { name: "Low" }).checked).toBe(true);
+  });
+
+  it("retries a failed ore review read without changing the switches", async () => {
+    const read = vi
+      .fn(async () => ({ focus: true, freeze: false }))
+      .mockRejectedValueOnce(Error("private"));
+    const save = vi.fn();
+    renderSettings(
+      api({
+        readOrePreviewDuration: async () => 13,
+        setOrePreviewDuration: async (n) => n,
+        readOreReview: read,
+        setOreReview: save,
+      }),
+    );
+    await screen.findByText(/read the ore review settings.*Try again/);
+    const focus = screen.getByRole<HTMLInputElement>("switch", { name: "Show only selected ores" });
+    expect(focus.disabled).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(focus.checked && !focus.disabled).toBe(true));
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("saves review switches independently and keeps the last confirmed state on failure", async () => {
     const save = vi.fn(async (v: { focus: boolean; freeze: boolean }) => v);
     renderSettings(
@@ -144,8 +238,11 @@ describe("SettingsPage", () => {
     expect(save).toHaveBeenLastCalledWith({ focus: true, freeze: true });
     save.mockRejectedValueOnce(Error("private"));
     await userEvent.click(focus);
-    await screen.findByText(/无法同步矿石/);
+    await screen.findByText(/矿石确认设置.*是否已保存.*读取当前设置/);
     expect(focus.checked && freeze.checked).toBe(true);
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(!focus.checked && !freeze.checked && !focus.disabled).toBe(true));
+    expect(save).toHaveBeenCalledTimes(3);
     expect(screen.queryByText(/private/)).toBeNull();
   });
 

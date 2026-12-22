@@ -141,7 +141,7 @@ describe("desktop child diagnostic version composition", () => {
     await vi.waitFor(() => expect(rawOutput).toContain('"id":"preview"'));
     const preview = response(rawOutput, "preview");
     expect(preview.ok).toBe(true);
-    expect(preview.result).toMatchObject({ release: "R30.1" });
+    expect(preview.result).toMatchObject({ release: "R32.0" });
     const exportId = (preview.result as { exportId: string }).exportId;
 
     input.write(`${request("archive", { kind: "prepare_diagnostic_archive", exportId })}\n`);
@@ -163,7 +163,7 @@ describe("desktop child diagnostic version composition", () => {
     expect(entries.get("app-log.jsonl")).not.toContain("58999");
     expect(entries.get("audit-log.jsonl")).toContain('"reason":"failed"');
     expect(JSON.parse(entries.get("issue-summary.json")!)).toMatchObject({
-      release: "R30.1",
+      release: "R32.0",
       issue,
       app: { truncated: true, events: { ore_scan: 2, ore_preview: 1, model_failure: 1 } },
       audit: { truncated: true, events: { task_stopped: 1 } },

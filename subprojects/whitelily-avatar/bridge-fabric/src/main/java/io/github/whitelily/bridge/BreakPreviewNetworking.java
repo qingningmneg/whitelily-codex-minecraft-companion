@@ -33,13 +33,15 @@ public final class BreakPreviewNetworking {
   /** Bind to the original player *before* Fabric queues the callback on the server thread. */
   public static void bind(ServerGamePacketListenerImpl listener, ServerboundCustomPayloadPacket packet) {
     if (!(packet.payload() instanceof BreakPreviewPayload)
-        && !(packet.payload() instanceof OreReviewPayload)) return;
+        && !(packet.payload() instanceof OreReviewPayload)
+        && !(packet.payload() instanceof JourneyPayload)) return;
     ServerPlayer player = listener.player;
     Connection connection = ((ServerCommonPacketListenerImplAccessor) listener).whitelily$connection();
     if (connection.getPacketListener() == listener && connection.isConnected() && player.connection == listener) {
       ConnectionEvidenceGrants.current(player.server, connection, player).ifPresent(grant -> {
         if (packet.payload() instanceof BreakPreviewPayload payload) payload.bind(grant);
         if (packet.payload() instanceof OreReviewPayload payload) payload.bind(grant);
+        if (packet.payload() instanceof JourneyPayload payload) payload.bind(grant);
       });
     }
   }

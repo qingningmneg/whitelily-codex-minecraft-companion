@@ -338,7 +338,7 @@ it.each(["chat", "say", "fallback"])(
       await h.executor.execute({ kind: "say", message: offer }, { owner: { x: 0, y: 64, z: 0 } });
     }
     const published = h.minecraft.chatLog.at(-1)!;
-    expect(published).toContain(source === "fallback" ? "陪你聊聊天" : offer);
+    expect(published).toContain(source === "fallback" ? "格式无法识别" : offer);
     const query = "附近有没有煤矿？";
     expect(h.service.submitOwnerMessage(query)).toBe(true);
     h.fireMergeTimers();
@@ -635,7 +635,11 @@ it.each([
     await h.ownerSays(request);
     expect(h.minecraft.chatLog).toHaveLength(1);
     const visible = h.minecraft.chatLog[0]!;
-    expect(["这次没能完成，请再试一次。", "好，我知道了。"]).toContain(visible);
+    expect([
+      "回复分行后含有不适合公开发送的内容，我拦下了整段。可以让我只说明结论。",
+      "这条回复可能被游戏识别成命令，我没有发送。可以让我用普通文字说明。",
+      "好，我知道了。",
+    ]).toContain(visible);
     await h.ownerSays("再说一遍");
     expect(recent(h)).toEqual([owner(request), lily(visible)]);
     expect(h.codex.turnsFor("execution")).toEqual([]);
@@ -741,7 +745,7 @@ it("still delivers a direct owner's model structure failure on the next turn", a
   const error = Object.assign(new Error("not public"), { name: "CodexInvalidStructureError" });
   const h = await setup({ intentResponses: [error, chat("在呢。")] });
   await h.ownerSays("在吗？");
-  const failure = "这次没能完成，请再试一次。";
+  const failure = "ChatGPT 回复格式异常，请重试。";
   expect(h.minecraft.chatLog).toEqual([failure]);
   await h.ownerSays("再试一次");
   expect(recent(h)).toEqual([owner("在吗？"), lily(failure)]);
@@ -752,7 +756,7 @@ it("remembers the public failure when the owner asks to retry, without quoting e
     intentResponses: [new Error("private transport diagnostic"), chat("好。")],
   });
   await h.ownerSays("你包里还有面包吗？");
-  const failure = "这次没能完成，请再试一次。";
+  const failure = "ChatGPT 没有返回可用的答复。请在软件的模型设置里检查连接。";
   expect(h.minecraft.chatLog.at(-1)).toBe(failure);
   await h.ownerSays("再试一次吧");
   expect(recent(h)).toEqual([owner("你包里还有面包吗？"), lily(failure)]);
@@ -760,12 +764,12 @@ it("remembers the public failure when the owner asks to retry, without quoting e
   expect(h.codex.turnsFor("execution")).toHaveLength(0);
 });
 
-it("includes the public fallback clarification after two invalid responses", async () => {
+it("retains the public format diagnostic after two invalid responses", async () => {
   const h = await setup({ intentResponses: ["bad", "bad", chat("好的。")] });
   await h.ownerSays("你怎么看？");
   const question = h.minecraft.chatLog.at(-1)!;
-  expect(question).toContain("陪你聊聊天");
-  await h.ownerSays("前者");
+  expect(question).toContain("格式无法识别");
+  await h.ownerSays("上一句怎么了");
   expect(recent(h)).toEqual([owner("你怎么看？"), lily(question)]);
 });
 

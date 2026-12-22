@@ -82,7 +82,7 @@ it("uses partial owner overrides in the plan, execution budget and lease, then r
     deferredTurns: [0, 1],
   });
   for (const [index, expected] of [{ ...suggested, ...changes }, suggested].entries()) {
-    await h.emitOwnerText(index === 0 ? "去河边钓鱼" : "再去河边钓一会儿");
+    await h.emitOwnerText(index === 0 ? "去河边找些食物" : "再去河边找些食物");
     await h.untilCodexTurns(index + 1);
     expect(h.taskController.current()?.disclosure.limits).toEqual(expected);
     expect(h.taskController.budgetSnapshot().limits).toEqual(expected);

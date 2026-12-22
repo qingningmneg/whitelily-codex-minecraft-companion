@@ -447,9 +447,7 @@ describe("bilingual control-center home", () => {
     taskStop.reject(new Error("lease-secret C:\\private\\prompt.txt"));
     await taskStop.promise.catch(() => undefined);
 
-    expect(
-      await screen.findByText("未能停止当前任务，请重试；必要时可使用紧急停止。"),
-    ).toBeTruthy();
+    expect(await screen.findByText(/未确认当前任务已停止.*紧急停止/)).toBeTruthy();
     expect(document.body.textContent).not.toContain("lease-secret");
     expect((screen.getByRole("button", { name: "紧急停止" }) as HTMLButtonElement).disabled).toBe(
       false,
@@ -1345,7 +1343,7 @@ describe("bilingual control-center home", () => {
     ["dns", /解析.*DNS/, /DNS.*network/i],
     ["certificate", /证书.*时间/, /certificate.*clock/i],
     ["disconnected", /中断.*网络/, /interrupted.*network/i],
-    ["invalid", /格式.*重试/, /response.*again/i],
+    ["invalid", /格式.*未能确认.*已完成.*重试/, /response.*confirm.*already.*again/i],
     ["request", /请求.*设置/, /request.*settings/i],
     ["unavailable", /不可用.*检查/, /unavailable.*check/i],
     ["stopped", /断开.*检查/, /disconnected.*check/i],
@@ -1412,7 +1410,9 @@ describe("bilingual control-center home", () => {
     read.mockRejectedValueOnce(new Error("private response"));
     await act(async () => poll());
     expect(screen.queryByText(/DNS|private response/)).toBeNull();
+    expect(screen.getByText(/桌面未能更新对话和背包.*游戏聊天/)).toBeTruthy();
     await act(async () => poll());
+    expect(screen.queryByText(/桌面未能更新对话和背包/)).toBeNull();
     act(() => harness.emit({ kind: "lifecycle", state: "stopped" }));
     expect(screen.queryByText(/DNS/)).toBeNull();
   });
@@ -1537,9 +1537,35 @@ describe("bilingual control-center home", () => {
 
     expect(harness.api.sendOwnerMessage).toHaveBeenCalledWith("现在能听到吗");
     expect(field.value).toBe("现在能听到吗");
-    expect(await screen.findByText("她现在没法回应，检查一下连接状态。")).toBeTruthy();
+    expect(await screen.findByText(/白百合未受理这条消息.*游戏连接.*对话/)).toBeTruthy();
     expect(field.disabled).toBe(false);
   });
+
+  it.each([
+    ["你好", /未确认白百合是否收到消息.*重复发送/],
+    ["!allow 5", /未确认指令是否生效.*确认编号/],
+  ] as const)(
+    "reports a missing receipt for %s without guessing or resubmitting",
+    async (message, expected) => {
+      const harness = createApiHarness({
+        snapshot: {
+          ...activeSnapshot,
+          task: { ...activeSnapshot.task!, status: "waiting_confirmation" },
+        },
+      });
+      vi.mocked(harness.api.sendOwnerMessage).mockRejectedValue(new Error("private failure"));
+      const user = userEvent.setup();
+      const view = render(<HomePage api={harness.api} locale="zh-CN" />);
+      const field = await screen.findByRole("textbox", { name: "对白百合说的话" });
+      await user.type(field, message + "{Enter}");
+      expect(screen.getByRole("alert").textContent).toMatch(expected);
+      expect((field as HTMLInputElement).value).toBe(message);
+      view.rerender(<HomePage api={harness.api} locale="en" />);
+      expect(screen.getByRole("alert").textContent).toMatch(/could not confirm/i);
+      expect(screen.getByRole("alert").textContent).not.toMatch(/private|quota|network/i);
+      expect(harness.api.sendOwnerMessage).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("keeps transcript polling off and the composer disabled while the runtime is starting", async () => {
     const startingSnapshot: RuntimeSnapshot = {

@@ -54,8 +54,17 @@ function request(text: string) {
   if (!match) return;
   return { byOwner: match[1] === "我", wood: match[2] ? woods.get(match[2]) : undefined };
 }
+export function continuousLogging(text: string) {
+  return (
+    text.length <= 64 &&
+    !/[\p{Cc}\u2028\u2029]/u.test(text) &&
+    /^(?:(?:白百合|WhiteLily)[，, ]?)?(?:请你?|你)?(?:帮我)?(?:持续|连续|一直|不停地?)(?:砍树|砍木头|伐木)(?:吧|呀|呗)?[。!！]*$/iu.test(
+      text.trim(),
+    )
+  );
+}
 export function requestsLogging(text: string): boolean {
-  return !!request(text);
+  return continuousLogging(text) || !!request(text);
 }
 
 const soil = new Set([
@@ -147,9 +156,27 @@ const stopped = (reply: string) => ({ status: "stopped" as const, reply });
  * different tree after the first attempted break. */
 export async function runOwnerLogging(
   text: string,
-  ctx: ScoutContext,
+  ctx: ScoutContext & {
+    stillApproved?: () => Promise<boolean>;
+    notify?: (line: string) => Promise<void>;
+  },
   confirm: (blocks: readonly CutTarget[]) => Promise<CutDecision>,
 ): Promise<{ status: "completed" | "stopped"; reply: string }> {
+  if (continuousLogging(text)) {
+    let trees = 0;
+    while (
+      ctx.isCurrent() &&
+      !ctx.signal.aborted &&
+      ctx.taskController.isLeaseLive(ctx.taskLease)
+    ) {
+      const tree = await runOwnerLogging("砍一棵树", ctx, confirm);
+      if (tree.status !== "completed")
+        return stopped((trees ? "已经砍完 " + trees + " 棵。" : "") + tree.reply);
+      trees++;
+      await ctx.notify?.(tree.reply + "我会继续找下一棵。说“停止砍树”就结束。");
+    }
+    return stopped(stale);
+  }
   const command = request(text);
   const { minecraft: mc, taskController, taskLease, executor, budget } = ctx;
   const task = taskController.current();
@@ -271,6 +298,9 @@ export async function runOwnerLogging(
     const travel = corridor ? pathCharge(corridor) : 0;
     if (corridor && !sameCell(walkingCell(mc, feet), corridor[0]!)) throw new Stop(changed);
     if (action.kind === "dig_block") {
+      if (ctx.stillApproved && !(await ctx.stillApproved()))
+        throw new Stop("自动砍树已关闭，我已停下。");
+      check();
       const p = action.position;
       const target = await inspect(p);
       const gap = horizontal(root, p);

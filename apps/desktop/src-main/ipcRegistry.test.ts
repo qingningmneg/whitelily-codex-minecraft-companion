@@ -16,6 +16,7 @@ import {
 import type { OwnerIdentitySnapshot } from "../../../src/identity/ownerIdentity.js";
 import type { RuntimeSnapshot } from "../../../src/runtime/runtimeEvents.js";
 import { OrePreviewPreferences } from "../../../src/storage/orePreviewPreferences.js";
+import type { JourneyOptions } from "../../../src/storage/journeyPreferences.js";
 import {
   createPreloadTransport,
   createWhiteLilyApi,
@@ -270,7 +271,11 @@ function createRegistryHarness(
   avatarModels?: AvatarModelsPort,
   providerOptions: Pick<
     Parameters<typeof registerIpcHandlers>[0],
-    "modelProvider" | "requestApplicationRestart" | "orePreviewPreferences"
+    | "modelProvider"
+    | "requestApplicationRestart"
+    | "orePreviewPreferences"
+    | "journeyPreferences"
+    | "readHousePreview"
   > = {},
 ) {
   const loginExpiresAt = Date.now() + 60_000;
@@ -450,6 +455,132 @@ function createRegistryHarness(
 }
 
 describe("IPC registry", () => {
+  it("exposes only the fixed read-only house preview, with validation at both boundaries", async () => {
+    const plan = {
+      version: 1,
+      revision: 2,
+      title: "林边木屋",
+      status: "preview",
+      note: "",
+      width: 9,
+      depth: 7,
+      height: 8,
+      blocks: [{ x: 1, y: 0, z: 1, block: "oak_log" }],
+      built: 0,
+      references: [],
+    };
+    const read = vi.fn<() => Promise<unknown>>().mockResolvedValue(plan);
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      readHousePreview: read,
+    });
+    const invoke = vi.fn(async (channel: string, ...args: unknown[]) => h.invoke(channel, ...args));
+    const api = createWhiteLilyApi({ invoke, subscribe: () => () => undefined });
+    const channel = "whitelily:read-house-preview";
+    try {
+      await expect(h.invoke(channel, "file")).rejects.toThrow("invalid IPC input");
+      await expect(
+        (api.readHousePreview as (...args: unknown[]) => Promise<unknown>)({ path: "other" }),
+      ).rejects.toThrow();
+      expect(read).not.toHaveBeenCalled();
+      await expect(api.readHousePreview!()).resolves.toEqual(plan);
+      expect(invoke).toHaveBeenCalledWith(channel);
+      read.mockResolvedValueOnce({ ...plan, path: "secret" });
+      await expect(api.readHousePreview!()).rejects.toThrow("house preview unavailable");
+      read.mockRejectedValueOnce(new Error("private-path"));
+      await expect(api.readHousePreview!()).rejects.toThrow("house preview unavailable");
+      invoke.mockResolvedValueOnce({ ...plan, built: 2 });
+      await expect(api.readHousePreview!()).rejects.toThrow();
+      expect(h.request).not.toHaveBeenCalled();
+      expect(h.openExternal).not.toHaveBeenCalled();
+    } finally {
+      h.cleanup();
+    }
+    expect(h.handlers.has(channel)).toBe(false);
+  });
+
+  it("validates journey options and verifies the complete response at both IPC boundaries", async () => {
+    const initial: JourneyOptions = { travel: "standard", mining: "ask", logging: "ask" };
+    const low: JourneyOptions = { travel: "low", mining: "ask", logging: "ask" };
+    const preferences = {
+      read: vi.fn(async () => initial),
+      save: vi.fn(async (value: JourneyOptions) => value),
+    };
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      journeyPreferences: preferences,
+    });
+    const invoke = vi.fn(async (channel: string, ...args: unknown[]) => h.invoke(channel, ...args));
+    const api = createWhiteLilyApi({ invoke, subscribe: () => () => undefined });
+    try {
+      expect(typeof api.readJourneyOptions).toBe("function");
+      for (const bad of [
+        null,
+        {},
+        { ...low, logging: true },
+        { ...low, bypass: true },
+        { travel: "low", mining: "auto" },
+      ]) {
+        await expect(api.setJourneyOptions!(bad as never)).rejects.toThrow();
+        await expect(h.invoke("whitelily:set-journey-options", bad)).rejects.toThrow();
+      }
+      await expect(h.invoke("whitelily:set-journey-options", low, initial)).rejects.toThrow();
+      await expect(h.invoke("whitelily:read-journey-options", low)).rejects.toThrow();
+      expect(invoke).not.toHaveBeenCalled();
+      expect(preferences.save).not.toHaveBeenCalled();
+      expect(await api.readJourneyOptions!()).toEqual(initial);
+      expect(await api.setJourneyOptions!(low)).toEqual(low);
+      preferences.save.mockResolvedValueOnce({ ...low, logging: "auto" });
+      await expect(h.invoke("whitelily:set-journey-options", low)).rejects.toThrow("unavailable");
+      preferences.read.mockResolvedValueOnce({ travel: "low" } as never);
+      await expect(h.invoke("whitelily:read-journey-options")).rejects.toThrow("unavailable");
+      invoke.mockResolvedValueOnce({ ...low, extra: true });
+      await expect(api.readJourneyOptions!()).rejects.toThrow();
+      invoke.mockResolvedValueOnce({ ...low, mining: "auto" });
+      await expect(api.setJourneyOptions!(low)).rejects.toThrow();
+      expect(h.request).not.toHaveBeenCalled();
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it("keeps journey reads behind pending writes and recovers after a failed save", async () => {
+    let stored: JourneyOptions = { travel: "standard", mining: "ask", logging: "ask" };
+    const paused = Promise.withResolvers<void>();
+    const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
+      journeyPreferences: {
+        read: async () => stored,
+        save: async (value) => {
+          if (value.travel === "low") {
+            await paused.promise;
+            throw Error("private path");
+          }
+          stored = value;
+          return value;
+        },
+      },
+    });
+    const api = createWhiteLilyApi({
+      invoke: async (channel, ...args) => h.invoke(channel, ...args),
+      subscribe: () => () => undefined,
+    });
+    try {
+      expect(typeof api.setJourneyOptions).toBe("function");
+      const first = expect(api.setJourneyOptions!({ ...stored, travel: "low" })).rejects.toThrow(
+        "unavailable",
+      );
+      const second = api.setJourneyOptions!({ ...stored, travel: "high" });
+      const read = api.readJourneyOptions!();
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(stored.travel).toBe("standard");
+      paused.resolve();
+      await first;
+      expect(await second).toEqual({ travel: "high", mining: "ask", logging: "ask" });
+      expect(await read).toEqual({ travel: "high", mining: "ask", logging: "ask" });
+    } finally {
+      paused.resolve();
+      h.cleanup();
+    }
+  });
+
   it("persists the last discrete value across a new store without a running game", async () => {
     const root = await mkdtemp(join(tmpdir(), "whitelily-ore-preview-"));
     const h = createRegistryHarness(undefined, undefined, undefined, undefined, {
@@ -933,6 +1064,9 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
         WHITE_LILY_IPC_CHANNELS.readOreReview,
         WHITE_LILY_IPC_CHANNELS.setOreReview,
+        WHITE_LILY_IPC_CHANNELS.readJourneyOptions,
+        WHITE_LILY_IPC_CHANNELS.readHousePreview,
+        WHITE_LILY_IPC_CHANNELS.setJourneyOptions,
       ].sort(),
     );
     expect(handlers.has("whitelily:execute")).toBe(false);
@@ -2122,6 +2256,9 @@ describe("IPC registry", () => {
         WHITE_LILY_IPC_CHANNELS.setOrePreviewDuration,
         WHITE_LILY_IPC_CHANNELS.readOreReview,
         WHITE_LILY_IPC_CHANNELS.setOreReview,
+        WHITE_LILY_IPC_CHANNELS.readJourneyOptions,
+        WHITE_LILY_IPC_CHANNELS.setJourneyOptions,
+        WHITE_LILY_IPC_CHANNELS.readHousePreview,
       ].sort(),
     );
     expect(unsubscribeSupervisor).toHaveBeenCalledOnce();
@@ -2353,6 +2490,9 @@ describe("typed preload API", () => {
         "setOrePreviewDuration",
         "readOreReview",
         "setOreReview",
+        "readJourneyOptions",
+        "readHousePreview",
+        "setJourneyOptions",
       ].sort(),
     );
     await api.status();

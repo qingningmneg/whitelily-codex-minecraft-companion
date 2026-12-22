@@ -23,6 +23,16 @@ afterEach(() => {
 });
 
 describe("AvatarModelPage", () => {
+  it("explains how to reload a failed skin catalog", async () => {
+    const api = avatarApi(catalogWithTenImports(), {
+      listAvatarModels: vi.fn().mockRejectedValueOnce(Error("private")),
+    });
+    render(<AvatarModelPage api={api} locale="zh-CN" />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(
+      /重新打开.*模型与外观.*刷新列表/,
+    );
+  });
+
   it("keeps ten appearances in one horizontally scrollable row", async () => {
     const api = avatarApi(catalogWithNineImports());
     render(
@@ -100,7 +110,7 @@ describe("AvatarModelPage", () => {
 
     await user.click(await screen.findByRole("button", { name: "Imported 1" }));
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "The skin appearance could not be switched. Try again.",
+      "Could not confirm the skin change. Check which skin is marked “In use” before choosing another.",
     );
     act(() =>
       publish({
@@ -115,7 +125,7 @@ describe("AvatarModelPage", () => {
     await user.click(screen.getByRole("button", { name: "Import skin" }));
 
     expect(screen.getByRole("alert").textContent).toBe(
-      "The skin appearance could not be switched. Try again.",
+      "Could not confirm the skin change. Check which skin is marked “In use” before choosing another.",
     );
     expect(screen.getByTestId("avatar-model-track")).toBe(originalTrack);
     expect(screen.getByRole("status").textContent).toBe("Switching…");
@@ -125,7 +135,10 @@ describe("AvatarModelPage", () => {
     ["AVATAR_FORMAT_UNSUPPORTED", "This skin format is not supported."],
     ["AVATAR_SKIN_INVALID", "The skin is not a 64×64 RGBA PNG."],
     ["AVATAR_PORTRAIT_INVALID", "The portrait file is invalid."],
-    ["AVATAR_IMPORT_FAILED", "The skin could not be imported. Try again."],
+    [
+      "AVATAR_IMPORT_FAILED",
+      "Could not import the skin. Check that you can open the file, then select it again under “Import skin”.",
+    ],
   ])("shows the localized stable error for %s", async (code, message) => {
     const api = avatarApi(catalogWithTenImports(), {
       importAvatarModel: vi.fn(async () => {
@@ -153,7 +166,7 @@ describe("AvatarModelPage", () => {
     await user.click(await screen.findByRole("button", { name: "Imported 1" }));
 
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "The skin appearance could not be switched. Try again.",
+      "Could not confirm the skin change. Check which skin is marked “In use” before choosing another.",
     );
     expect(screen.getAllByText("In use")).toHaveLength(1);
     expect(screen.getByRole("button", { name: "WhiteLily" }).getAttribute("aria-pressed")).toBe(

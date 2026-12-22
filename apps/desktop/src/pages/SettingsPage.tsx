@@ -13,6 +13,7 @@ import { translate } from "../i18n/translator.js";
 import { DocumentConflictNotice } from "../components/DocumentConflictNotice.js";
 import { AutoConnectSetting } from "../components/AutoConnectSetting.js";
 import { OrePreviewSetting } from "../components/OrePreviewSetting.js";
+import { JourneySettings } from "../components/JourneySettings.js";
 import { ModelProviderSettings, useModelProvider } from "../components/ModelProviderSettings.js";
 
 interface SettingsPageProps {
@@ -42,6 +43,8 @@ interface SettingsPageProps {
     | "setOrePreviewDuration"
     | "readOreReview"
     | "setOreReview"
+    | "readJourneyOptions"
+    | "setJourneyOptions"
   >;
   locale: Locale;
   ownerIdentity: OwnerIdentitySnapshot | null;
@@ -579,6 +582,7 @@ export function SettingsPage({
           </section>
         ) : null}
         <OrePreviewSetting api={api} locale={locale} />
+        <JourneySettings api={api} locale={locale} />
         <section className="settings-card minecraft-component-settings">
           <h2>{translate(locale, "minecraft.components.title")}</h2>
           {componentSupported ? (

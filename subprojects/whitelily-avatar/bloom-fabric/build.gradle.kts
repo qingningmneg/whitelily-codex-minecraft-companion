@@ -3,7 +3,7 @@ plugins {
   java
 }
 
-version = "1.1.1"
+version = "1.2.0"
 group = property("maven_group").toString()
 base.archivesName.set("whitelily-bloom-fabric-" + property("minecraft_version"))
 java.toolchain.languageVersion.set(JavaLanguageVersion.of(21))

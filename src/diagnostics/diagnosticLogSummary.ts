@@ -23,7 +23,7 @@ const categories = new Map([
   [
     "status",
     words(
-      "negotiating frozen focused fallback releasing resumed unsafe population unsupported render_failed reminder attempt waiting started completed cancelled denied allowed changed timeout failed blocked ready active stopped offline stale unavailable busy unconfirmed lost send_failed confirmation_required confirmation_invalid connected disconnected pending skipped running",
+      "locate walk construction_pause construction_complete arrived action_failed action_cancelled action_denied action_confirmation_required negotiating frozen focused fallback releasing resumed unsafe population unsupported render_failed reminder attempt waiting started completed cancelled denied allowed changed timeout failed blocked ready active stopped offline stale unavailable busy unconfirmed lost send_failed confirmation_required confirmation_invalid connected disconnected pending skipped running",
     ),
   ],
   [
@@ -44,7 +44,10 @@ const categories = new Map([
   [
     "code",
     words(
-      "ACCESS_DENIED INVALID_OUTPUT OUTPUT_LIMIT PROBE_FAILED TIMED_OUT CodexInvalidStructureError AUDIT_UNAVAILABLE CONNECTED DENIED Error TypeError AbortError TimeoutError invalid_structure unknown MINECRAFT_BRIDGE_REQUIRED MINECRAFT_BRIDGE_REJECTED MINECRAFT_RECONNECT_EXHAUSTED MINECRAFT_TRANSPORT_FENCE_FAILED",
+      "ACCESS_DENIED INVALID_OUTPUT OUTPUT_LIMIT PROBE_FAILED TIMED_OUT CodexInvalidStructureError AUDIT_UNAVAILABLE CONNECTED DENIED Error TypeError AbortError TimeoutError invalid_structure unknown MINECRAFT_BRIDGE_REQUIRED MINECRAFT_BRIDGE_REJECTED MINECRAFT_RECONNECT_EXHAUSTED MINECRAFT_TRANSPORT_FENCE_FAILED " +
+        "intent_world_unavailable intent_memory_unavailable intent_context_unavailable " +
+        "execution_limits_failed execution_world_failed execution_memory_failed execution_maintenance_failed " +
+        "execution_permission_failed execution_preparation_failed execution_action_failed execution_result_failed",
     ),
   ],
   [
@@ -63,7 +66,7 @@ const limits = words(
   "maxToolCalls maxBlockChanges maxHorizontalTravel maxDurationMs maxDangerousOperations",
 );
 const measures = words(
-  "attempt index retryCount schemaVersion counter limit used expectedActionCategoryCount modelWaitMs queuedMs toolMs elapsedMs batch targets maximum protectedCount mined gained pages truncatedPages pageCandidates supplemented checked ready approach hidden unsafe unknown path tool changed far empty probes blockedProbes unknownProbes probeLimit readLimit waterAdjacent lavaAdjacent deferred",
+  "count attempt index retryCount schemaVersion counter limit used expectedActionCategoryCount modelWaitMs queuedMs toolMs elapsedMs batch targets maximum protectedCount mined gained pages truncatedPages pageCandidates supplemented checked ready approach hidden unsafe unknown path tool changed far empty probes blockedProbes unknownProbes probeLimit readLimit waterAdjacent lavaAdjacent deferred",
 );
 const flags = words("continuous deepOnly dig enabled healthProbe connected");
 const dates = words("at timestamp enqueuedAt endedAt startedAt");
@@ -204,7 +207,8 @@ export function diagnosticLog(value: string, audit: boolean) {
           "send_failed",
           "confirmation_invalid",
         ].includes(String(fields.status))) ||
-      (name === "ore_decision" && (row.status === "changed" || row.status === "timeout")) ||
+      (name === "ore_decision" &&
+        (row.status === "changed" || row.status === "timeout" || row.status === "population")) ||
       (name === "game_session" &&
         ["disconnected", "death", "hostile_close"].includes(String(row.kind))) ||
       (name === "ore_selection" && row.targets === 0)

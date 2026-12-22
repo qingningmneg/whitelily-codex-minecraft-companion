@@ -54,7 +54,9 @@ it("still tells the owner when an explicitly requested task fails", async () => 
   await h.ownerSays("帮我检查附近的地形");
   expect(h.codex.turnsFor("intent")).toHaveLength(1);
   expect(h.taskTerminalReasons).toEqual(["failed"]);
-  expect(h.minecraft.chatLog).toEqual(["这次没能完成，请再试一次。"]);
+  expect(h.minecraft.chatLog).toEqual([
+    "ChatGPT 没有返回可用的答复。请在软件的模型设置里检查连接。没有收到可核实的查询结果。请指定要查的物品或区域。",
+  ]);
   expect(h.mode.snapshot().paused).toBe(false);
 });
 

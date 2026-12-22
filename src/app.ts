@@ -4,6 +4,8 @@ import { dirname, join } from "node:path";
 import { SurvivalController } from "./autonomy/survivalController.js";
 import { PendingEffects } from "./resources/pendingEffects.js";
 import { OrePreviewPreferences } from "./storage/orePreviewPreferences.js";
+import { housePublisher } from "./companion/houseStudio.js";
+import { JourneyPreferences } from "./storage/journeyPreferences.js";
 import { PendingEffectGuard } from "./resources/pendingEffectGuard.js";
 import { ResourceLandmarkStore, type ResourceLandmarkScope } from "./memory/resourceLandmarks.js";
 import { VerifiedExperienceStore } from "./memory/verifiedExperienceStore.js";
@@ -1027,6 +1029,7 @@ export function createProductionRuntime(
   const unsubscribeRespawn = minecraft.onSaveRespawn(() => revalidateSave(false));
   const ledger = new PendingEffects(paths.dataRoot);
   const orePreviewPreferences = new OrePreviewPreferences(paths.dataRoot);
+  const journeyPreferences = new JourneyPreferences(paths.dataRoot);
   const effectScope = () => {
     const owner = context.ownerIdentity.snapshot();
     const worldId = resourceWorldId();
@@ -1260,6 +1263,8 @@ export function createProductionRuntime(
     requestedTaskLimits: effectiveWorldSafety.taskLimits,
     readOreRevealTenths: () => orePreviewPreferences.read(),
     readOreReview: () => orePreviewPreferences.readReview(),
+    publishHouse: housePublisher(paths.dataRoot),
+    readJourneyOptions: () => journeyPreferences.read(),
     ...(effectiveWorldSafety.preset === "standard" && context.readTaskLimitPreferences
       ? { readTaskLimitPreferences: context.readTaskLimitPreferences }
       : {}),

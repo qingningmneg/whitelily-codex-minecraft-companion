@@ -8,6 +8,21 @@ import { ModelPage } from "./ModelPage.js";
 describe("ModelPage", () => {
   afterEach(cleanup);
 
+  it("retries a failed catalog read without submitting a model switch", async () => {
+    const listModels = vi.fn(async () => modelCatalog()).mockRejectedValueOnce(Error("private"));
+    const selectModel = vi.fn();
+    const api = { listModels, selectModel } as unknown as WhiteLilyDesktopApi;
+    const { rerender } = render(<ModelPage api={api} locale="zh-CN" />);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/读取模型列表.*重试/);
+    rerender(<ModelPage api={api} locale="en" />);
+    expect(screen.getByRole("alert").textContent).toMatch(/load the model list.*Try again/);
+    await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+    expect(await screen.findByLabelText("Model")).toBeTruthy();
+    expect(listModels).toHaveBeenCalledTimes(2);
+    expect(selectModel).not.toHaveBeenCalled();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows the missing Qwen files notice without a failed switch or catalog request", async () => {
     const api = {
       readModelProvider: async () => ({
@@ -243,7 +258,7 @@ describe("ModelPage", () => {
     await user.click(screen.getByRole("button", { name: "Apply model" }));
 
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "The model could not be switched. Try again.",
+      "Could not confirm the model change. Select “Try again” to resend your last choice or choose another model.",
     );
     await waitFor(() => expect((model as HTMLSelectElement).value).toBe("live-model-a"));
     await user.click(screen.getByRole("button", { name: "Try again" }));
@@ -308,7 +323,7 @@ describe("ModelPage", () => {
     });
 
     expect((await screen.findByRole("alert")).textContent).toBe(
-      "The model could not be switched. Try again.",
+      "Could not confirm the model change. Select “Try again” to resend your last choice or choose another model.",
     );
     await user.click(screen.getByRole("button", { name: "Try again" }));
     expect(selectModel).toHaveBeenCalledTimes(2);

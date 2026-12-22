@@ -272,7 +272,7 @@ describe("simulated WhiteLily lifecycle", () => {
           kind: "start_task",
           naturalReply: null,
           task: {
-            goal: "造一个小房子",
+            goal: "等我回来再放一张工作台",
             allowedActions: ["get_state", "find_blocks", "wait", "place_block"],
             requestedLimits: { maxBlockChanges: 256 },
           },
@@ -282,7 +282,7 @@ describe("simulated WhiteLily lifecycle", () => {
       ],
     });
     await value.start();
-    await value.emitOwnerText("造一个小房子");
+    await value.emitOwnerText("等我回来再放一张工作台");
     await value.untilCodexTurns(1);
     const houseTask = value.taskController.current();
     if (!houseTask) throw new Error("expected an active house task");

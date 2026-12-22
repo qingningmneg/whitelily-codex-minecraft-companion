@@ -5,6 +5,7 @@ const active: Awaited<ReturnType<typeof createCompanionHarness>>[] = [];
 afterEach(async () => teardownCompanionHarnesses(active.splice(0)));
 async function setup(status: "unknown" | "allowed" | "denied" = "allowed", maxToolCalls = 64) {
   const h = await createCompanionHarness({
+    intentResponses: [JSON.stringify({ kind: "rod_fishing", recipient: "bag" })],
     safetyPresetAllows: true,
     compatibilityVerified: true,
     farmingPreferenceStatus: status,

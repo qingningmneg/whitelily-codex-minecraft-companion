@@ -81,7 +81,7 @@ final class OreReviewNetworking {
 
     if (req.op().equals("hello")) {
       // Another live review owns the renderer. A legacy fallback would be invisible.
-      if (session != null) { send(grant, req.id(), "changed"); return; }
+      if (session != null || JourneyNetworking.occupied(server)) { send(grant, req.id(), "changed"); return; }
       if (host(server, bot) == null) { send(grant, req.id(), "population"); return; }
       String id = UUID.randomUUID().toString().replace("-", "");
       offer = new Offer(server, grant, id, now);
@@ -92,6 +92,7 @@ final class OreReviewNetworking {
       if (session != null || offer == null || offer.server != server || offer.grant != grant
           || !offer.id.equals(req.id()) || now - offer.sent >= 5_000_000_000L) return;
       offer = null;
+      if (JourneyNetworking.occupied(server)) { send(grant, req.id(), "changed"); return; }
       var owner = host(server, bot);
       if (owner == null) { send(grant, req.id(), "population"); return; }
       session = new Session(server, owner, bot, grant, req, payload.received);

@@ -79,6 +79,9 @@ export interface BreakPreview {
 }
 
 export interface MinecraftPort {
+  journeyCell?(position: Vec3): import("../companion/journeyRoute.js").TerrainCell | undefined;
+  connectJourney?(signal: AbortSignal): Promise<import("./journey.js").JourneyResult>;
+  locateVillage?(signal: AbortSignal): Promise<import("./journey.js").VillageResult>;
   beginOreReview?(
     blocks: readonly BreakTarget[],
     timing: number | undefined,
@@ -156,7 +159,8 @@ export interface MinecraftPort {
     destination: "hand" | "head" | "torso" | "legs" | "feet",
     signal: AbortSignal,
   ): Promise<void>;
-  attackHostile(entityId: number, signal: AbortSignal): Promise<void>;
+  visibleHostile?(entityId: number): boolean;
+  attackHostile(entityId: number, signal: AbortSignal, guard?: () => boolean): Promise<void>;
   approachFoodFish(entityId: number, signal: AbortSignal): Promise<void>;
   attackFoodFish(entityId: number, signal: AbortSignal): Promise<void>;
   wait(milliseconds: number, signal: AbortSignal): Promise<void>;

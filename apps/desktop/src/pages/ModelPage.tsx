@@ -20,7 +20,9 @@ interface ModelPageProps {
   locale: Locale;
 }
 
-type ModelPageMessage = { kind: "success"; selection: ModelSelection } | { kind: "error" };
+type ModelPageMessage =
+  | { kind: "success"; selection: ModelSelection }
+  | { kind: "error"; key: "model.readError" | "model.switchError" };
 
 export function ModelPage({ api, locale }: ModelPageProps) {
   const provider = useModelProvider(api);
@@ -89,7 +91,7 @@ function CurrentModelSettings({
         setEffort(live.selection.reasoningEffort);
       }
     } catch {
-      setMessage({ kind: "error" });
+      setMessage({ kind: "error", key: "model.readError" });
     }
   }, [api]);
 
@@ -129,7 +131,7 @@ function CurrentModelSettings({
     } catch {
       setDraftFromSelection(previous);
       setRetrySelection(requested);
-      setMessage({ kind: "error" });
+      setMessage({ kind: "error", key: "model.switchError" });
     } finally {
       setPending(false);
     }
@@ -150,7 +152,7 @@ function CurrentModelSettings({
       {message ? (
         <p className="page-message" role={message.kind === "error" ? "alert" : "status"}>
           {message.kind === "error"
-            ? translate(locale, "model.error")
+            ? translate(locale, message.key)
             : successMessage(locale, catalog, message.selection)}
         </p>
       ) : null}

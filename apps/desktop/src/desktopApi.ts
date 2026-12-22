@@ -23,6 +23,8 @@ import {
 import type { ModelIssue } from "../../../src/codex/modelIssue.js";
 import type { Backpack } from "../../../src/runtime/backpack.js";
 import type { TaskLimits } from "../../../src/safety/taskBudget.js";
+import { parseJourneyOptions, type JourneyOptions } from "../../../src/safety/journeyOptions.js";
+import { parseHousePreview, type HousePreview } from "./housePreview.js";
 import type {
   TaskLimitOverrides,
   TaskLimitAdjustment,
@@ -103,6 +105,9 @@ export const WHITE_LILY_IPC_CHANNELS = {
   setOrePreviewDuration: "whitelily:set-ore-preview-duration",
   readOreReview: "whitelily:read-ore-review",
   setOreReview: "whitelily:set-ore-review",
+  readJourneyOptions: "whitelily:read-journey-options",
+  readHousePreview: "whitelily:read-house-preview",
+  setJourneyOptions: "whitelily:set-journey-options",
   getMinecraftComponentStatus: "whitelily:get-minecraft-component-status",
   installMinecraftComponents: "whitelily:install-minecraft-components",
   removeMinecraftComponents: "whitelily:remove-minecraft-components",
@@ -338,6 +343,9 @@ export interface WhiteLilyDesktopApi extends Partial<ModelProviderApi> {
   setOrePreviewDuration?(tenths: number): Promise<number>;
   readOreReview?(): Promise<OreReviewOptions>;
   setOreReview?(options: OreReviewOptions): Promise<OreReviewOptions>;
+  readJourneyOptions?(): Promise<JourneyOptions>;
+  readHousePreview?(): Promise<HousePreview | null>;
+  setJourneyOptions?(options: JourneyOptions): Promise<JourneyOptions>;
   getMinecraftComponentStatus(candidateId: string): Promise<MinecraftComponentStatus>;
   installMinecraftComponents(
     candidateId: string,
@@ -603,6 +611,22 @@ export function createWhiteLilyApi(transport: PreloadTransport): WhiteLilyAppApi
       });
     },
     getAccount,
+    readHousePreview: async (...args: readonly unknown[]) => {
+      validateNoDesktopApiInput(args);
+      return parseHousePreview(await transport.invoke(WHITE_LILY_IPC_CHANNELS.readHousePreview));
+    },
+    readJourneyOptions: async (...args: readonly unknown[]) => {
+      validateNoDesktopApiInput(args);
+      return parseJourneyOptions(
+        await transport.invoke(WHITE_LILY_IPC_CHANNELS.readJourneyOptions),
+      );
+    },
+    setJourneyOptions: async (...args: readonly unknown[]) => {
+      if (args.length !== 1) throw new Error("invalid journey settings");
+      const input = parseJourneyOptions(args[0]);
+      const saved = await transport.invoke(WHITE_LILY_IPC_CHANNELS.setJourneyOptions, input);
+      return parseJourneyOptions(saved, input);
+    },
     readOreReview: async (...args: readonly unknown[]) => {
       validateNoDesktopApiInput(args);
       const value = await transport.invoke(WHITE_LILY_IPC_CHANNELS.readOreReview);

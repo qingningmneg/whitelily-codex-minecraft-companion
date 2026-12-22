@@ -21,7 +21,8 @@ export const floorCell = ({ x, y, z }: Vec3): Vec3 => ({
 export function walkingCell(game: Pick<MinecraftPort, "dryFeetCell">, position: Vec3): Vec3 {
   return game.dryFeetCell?.(position) ?? floorCell(position);
 }
-export const horizontal = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.z - b.z);
+export const horizontal = (a: Pick<Vec3, "x" | "z">, b: Pick<Vec3, "x" | "z">) =>
+  Math.hypot(a.x - b.x, a.z - b.z);
 
 export function splitPath(path: readonly Vec3[]): Vec3[][] {
   if (

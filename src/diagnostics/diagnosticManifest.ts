@@ -3,7 +3,7 @@ import { z } from "zod";
 import { redactPublicTextWithCount } from "../memory/redaction.js";
 import type { RuntimeSnapshot } from "../runtime/runtimeEvents.js";
 
-export const DIAGNOSTIC_RELEASE = "R30.1";
+export const DIAGNOSTIC_RELEASE = "R32.0";
 export const diagnosticIssueSchema = z
   .object({
     area: z.enum([

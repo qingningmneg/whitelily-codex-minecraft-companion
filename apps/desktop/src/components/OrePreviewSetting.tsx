@@ -84,7 +84,12 @@ function ReviewSettings({ api, locale }: { api: OreApi; locale: Locale }) {
       ))}
       {(status === "saveError" || status === "readError") && (
         <div role="alert" className="ore-preview__error">
-          {translate(locale, "settings.ore.reviewError")}
+          {translate(
+            locale,
+            status === "readError"
+              ? "settings.ore.reviewReadError"
+              : "settings.ore.reviewSaveError",
+          )}
           <button type="button" onClick={() => setRetry((n) => n + 1)}>
             {translate(locale, "page.retry")}
           </button>

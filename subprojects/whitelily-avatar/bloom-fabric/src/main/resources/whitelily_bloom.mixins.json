@@ -3,6 +3,12 @@
   "package": "io.github.whitelily.bloom.mixin",
   "compatibilityLevel": "JAVA_21",
   "refmap": "whitelily-bloom-refmap.json",
-  "client": ["BloomSkinMixin", "BloomModelMixin"],
+  "client": [
+    "BloomSkinMixin",
+    "BloomModelMixin",
+    "GripStateMixin",
+    "GripModelMixin",
+    "GripHandMixin"
+  ],
   "injectors": { "defaultRequire": 1 }
 }

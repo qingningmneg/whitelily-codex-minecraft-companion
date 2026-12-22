@@ -67,10 +67,15 @@ it.each([
 ] as const)("preserves the scope of %s", (text, maximum) => {
   expect(miningRequest(text)).toMatchObject({ kind: "gold", continuous: maximum > 1, maximum });
 });
-async function setup(readOreRevealTenths?: () => Promise<number>, review?: OreReviewOptions) {
+async function setup(
+  readOreRevealTenths?: () => Promise<number>,
+  review?: OreReviewOptions,
+  readJourneyOptions?: () => Promise<import("../../src/safety/journeyOptions.js").JourneyOptions>,
+) {
   const info = vi.fn(async (_event: string, _fields?: Record<string, unknown>) => {});
   const h = await createCompanionHarness({
     logger: { info, error: vi.fn(async () => {}) },
+    ...(readJourneyOptions ? { readJourneyOptions } : {}),
     ...(readOreRevealTenths ? { readOreRevealTenths } : {}),
     ...(review ? { readOreReview: async () => review } : {}),
     compatibilityVerified: true,
@@ -139,6 +144,42 @@ async function setup(readOreRevealTenths?: () => Promise<number>, review?: OreRe
     },
   };
 }
+it("skips only mining questions for direct owner requests and keeps the pickaxe check", async () => {
+  const f = await setup(undefined, { freeze: true, focus: true }, async () => ({
+    travel: "high",
+    mining: "auto",
+    logging: "ask",
+  }));
+  const review = vi.fn();
+  Object.assign(f.mc, { beginOreReview: review });
+  f.tell("挖一块铜矿", "Visitor");
+  await new Promise((r) => setTimeout(r, 50));
+  expect(f.dig).not.toHaveBeenCalled();
+  f.tell("挖一块铜矿");
+  await f.wait(/3 个粗铜/);
+  expect(f.equip).toHaveBeenCalled();
+  expect(f.dig).toHaveBeenCalledOnce();
+  expect(f.preview).not.toHaveBeenCalled();
+  expect(review).not.toHaveBeenCalled();
+});
+it.each(["logging", "error", "revoked", "bad"] as const)(
+  "preserves the mining question for %s",
+  async (reason) => {
+    let n = 0;
+    const f = await setup(undefined, undefined, async () => {
+      if (reason === "error") throw Error("bad settings");
+      return {
+        travel: reason === "bad" ? ("invalid" as never) : "low",
+        mining: reason === "logging" || (reason === "revoked" && n++ > 0) ? "ask" : "auto",
+        logging: "auto",
+      };
+    });
+    f.tell("挖一块铜矿");
+    await f.wait(/挖吧/);
+    expect(f.dig).not.toHaveBeenCalled();
+    f.tell("取消");
+  },
+);
 it("switches from following for gold to an iron preview on the owner's two-clause chat request", async () => {
   const f = await setup();
   f.ore("deepslate_iron_ore");
@@ -445,8 +486,31 @@ async function reviewedOre(
     expect(f.equip).not.toHaveBeenCalled();
     expect(f.dig).not.toHaveBeenCalled();
   };
-  return { ...f, review, threat, stopped, signal, resume: () => end.resolve("resumed") };
+  return {
+    ...f,
+    review,
+    threat,
+    stopped,
+    signal,
+    resume: () => end.resolve("resumed"),
+    guestJoined: () => end.resolve("population"),
+  };
 }
+
+it.each([1, 3])(
+  "explains a guest joining during confirmation of %i ores without digging",
+  async (count) => {
+    const f = await reviewedOre("frozen", count);
+    f.guestJoined();
+    await f.wait(/其他玩家.*已取消.*重新/);
+    await vi.waitFor(() => expect(f.h.service.isBusyForAutonomy()).toBe(false));
+    expect(f.mc.chatLog.join("|")).not.toContain("矿石或标记变了");
+    expect(f.preview).not.toHaveBeenCalled();
+    expect(f.review.release).not.toHaveBeenCalled();
+    expect(f.equip).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  },
+);
 
 it.each([
   ["frozen", 1, "hostile_nearby"],
@@ -886,3 +950,18 @@ it.each(["帮我挖一块铁矿石", "帮我一直挖铁矿", "挖附近25块铁
     expect(f.dig).not.toHaveBeenCalled();
   },
 );
+
+it("stops if automatic mining is revoked while equipping", async () => {
+  let mining: "auto" | "ask" = "auto";
+  const f = await setup(undefined, undefined, async () => ({
+    travel: "low",
+    logging: "auto",
+    mining,
+  }));
+  f.equip.mockImplementationOnce(async () => {
+    mining = "ask";
+  });
+  f.tell("挖一块铜矿");
+  await f.wait(/自动挖矿已关闭/);
+  expect(f.dig).not.toHaveBeenCalled();
+});

@@ -5,11 +5,13 @@ import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
 import { isReplaceableTarget } from "../actions/blockPlanValidator.js";
 import { OwnerSighting } from "./ownerSighting.js";
 import { BreakPreviewChannel } from "./breakPreview.js";
+import { connectJourney, locateVillage } from "./journey.js";
 import { beginOreReview, type ReviewResult } from "./oreReview.js";
 import type { OreReviewOptions } from "./orePreviewTiming.js";
 import { isOreBlock, ORE_CONFIRM_REQUIRED, ORE_TOOL_REQUIRED } from "./oreGuard.js";
 import {
   corridorGoal,
+  journeyCell,
   dryFeetCell,
   probePath,
   visibleTarget,
@@ -1239,6 +1241,33 @@ export class MineflayerAdapter implements MinecraftPort {
     return block ? createInspectedBlock(block) : null;
   }
 
+  journeyCell(position: Vec3) {
+    return journeyCell(this.requireBot(), position);
+  }
+  private journeyConnection() {
+    const session = this.connection.currentSession();
+    if (!session || this.reconnectGate) return;
+    const { bot } = session;
+    const identity = this.connection.currentWorldIdentity();
+    const epoch = this.evidenceClients.get(bot);
+    if (!identity || !epoch) return;
+    return {
+      bot,
+      current: () =>
+        !this.reconnectGate &&
+        this.connection.isCurrentSession(session) &&
+        this.connection.currentWorldIdentity() === identity &&
+        this.evidenceClients.get(bot) === epoch,
+    };
+  }
+  async connectJourney(signal: AbortSignal) {
+    const c = this.journeyConnection();
+    return c ? connectJourney(c.bot, signal, c.current) : { status: "lost" as const };
+  }
+  async locateVillage(signal: AbortSignal) {
+    const c = this.journeyConnection();
+    return c ? locateVillage(c.bot, signal, c.current) : { status: "lost" as const };
+  }
   async beginOreReview(
     blocks: readonly BreakTarget[],
     timing: number | undefined,
@@ -2453,7 +2482,18 @@ export class MineflayerAdapter implements MinecraftPort {
     await this.abortable(signal, session, "fence", () => bot.equip(held, destination));
   }
 
-  async attackHostile(entityId: number, signal: AbortSignal): Promise<void> {
+  visibleHostile(entityId: number): boolean {
+    const bot = this.requireBot();
+    const mob = this.authorizedHostileEntities.get(entityId);
+    return (
+      !!mob &&
+      bot.entities[String(entityId)] === mob &&
+      isHostile(mob) &&
+      hasClearLineOfSight(bot, mob.position, Number.isFinite(mob.height) ? mob.height / 2 : 0.9)
+    );
+  }
+
+  async attackHostile(entityId: number, signal: AbortSignal, guard?: () => boolean): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
     const bot = session.bot;
@@ -2472,6 +2512,11 @@ export class MineflayerAdapter implements MinecraftPort {
       "hostile survived attack limit",
       () => {
         if (!isHostile(entity)) throw new Error("hostile is no longer available");
+        if (guard) {
+          if (!guard() || bot.health <= 8 || !this.visibleHostile(entityId))
+            throw new Error("escort guard lost contact");
+          return distanceSquared(bot.entity.position, entity.position) <= 2.95 ** 2;
+        }
       },
     );
   }
@@ -3810,7 +3855,7 @@ export class MineflayerAdapter implements MinecraftPort {
     entity: Bot["entity"],
     disappearedReason: string,
     survivedReason: string,
-    validateTarget: () => void,
+    validateTarget: () => void | boolean,
   ): Promise<void> {
     this.assertActive(session, signal);
     const bot = session.bot;
@@ -3860,10 +3905,16 @@ export class MineflayerAdapter implements MinecraftPort {
           if (bot.entities[String(entity.id)] !== entity) {
             throw new Error(disappearedReason);
           }
-          validateTarget();
-          bot.attack(entity);
+          const inReach = validateTarget();
+          if (inReach !== false) bot.attack(entity);
           if (settled) return;
-          await this.waitForHostileTick(signal, session);
+          // A pickaxe needs a full cooldown. While the target is out of
+          // reach, observe without swinging or following it off the route.
+          await this.waitForHostileTick(
+            signal,
+            session,
+            inReach === false ? 2 : inReach === true ? 17 : HOSTILE_ATTACK_COOLDOWN_TICKS,
+          );
         }
         if (!settled) throw new Error(survivedReason);
       })().then(
@@ -3873,7 +3924,11 @@ export class MineflayerAdapter implements MinecraftPort {
     });
   }
 
-  private async waitForHostileTick(signal: AbortSignal, session: MineflayerSession): Promise<void> {
+  private async waitForHostileTick(
+    signal: AbortSignal,
+    session: MineflayerSession,
+    ticks = HOSTILE_ATTACK_COOLDOWN_TICKS,
+  ): Promise<void> {
     this.assertActive(session, signal);
     await new Promise<void>((resolve, reject) => {
       let settled = false;
@@ -3893,7 +3948,7 @@ export class MineflayerAdapter implements MinecraftPort {
       Promise.resolve()
         .then(() => {
           this.assertActive(session, signal);
-          return session.bot.waitForTicks(HOSTILE_ATTACK_COOLDOWN_TICKS);
+          return session.bot.waitForTicks(ticks);
         })
         .then(
           () => {

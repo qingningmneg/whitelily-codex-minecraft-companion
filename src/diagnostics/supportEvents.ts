@@ -3,6 +3,7 @@ import type { SafeLogger } from "../logging/safeLogger.js";
 // Only measurements and closed categories from the game controller enter this stream.
 // Never pass a game event, a command, an action payload or an exception as fields.
 export const supportEvents = [
+  "journey",
   "mining_request",
   "ore_scan",
   "ore_recall",

@@ -1,6 +1,7 @@
 package io.github.whitelily.bridge.mixin;
 
 import io.github.whitelily.bridge.OreFocusClient;
+import io.github.whitelily.bridge.JourneyClient;
 import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Shadow;
@@ -25,6 +26,7 @@ abstract class OreFocusMinecraftMixin {
   @Inject(method = "setWindowActive", at = @At("HEAD"))
   private void whitelily$focusLost(boolean active, CallbackInfo ci) {
     OreFocusClient.windowActive(active);
+    if (!active) JourneyClient.focusLost();
   }
 
   // Vanilla tries to open the pause menu after 500 ms in the background.

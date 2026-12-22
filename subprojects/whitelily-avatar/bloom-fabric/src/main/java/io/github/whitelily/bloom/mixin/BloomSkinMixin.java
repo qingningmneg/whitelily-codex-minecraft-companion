@@ -1,6 +1,7 @@
 package io.github.whitelily.bloom.mixin;
 
 import io.github.whitelily.bloom.BloomRenderer;
+import io.github.whitelily.bloom.GripRenderer;
 import net.minecraft.client.player.AbstractClientPlayer;
 import net.minecraft.client.renderer.entity.player.PlayerRenderer;
 import net.minecraft.client.renderer.entity.state.PlayerRenderState;
@@ -20,5 +21,6 @@ abstract class BloomSkinMixin {
   private void whitelilyBloom$select(AbstractClientPlayer player, PlayerRenderState state,
       float partialTick, CallbackInfo ci) {
     BloomRenderer.select(state);
+    GripRenderer.prepare(player, state, partialTick);
   }
 }

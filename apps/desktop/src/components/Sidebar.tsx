@@ -3,6 +3,7 @@ import type { Locale, MessageKey } from "../i18n/messageKeys";
 import { translate } from "../i18n/translator";
 
 interface SidebarProps {
+  preview?: ReactNode;
   exitControl: ReactNode;
   locale: Locale;
   activeItem: MessageKey;
@@ -37,6 +38,7 @@ const navigationItems: readonly {
 ];
 
 export function Sidebar({
+  preview,
   locale,
   activeItem,
   blocked,
@@ -62,6 +64,7 @@ export function Sidebar({
         </div>
       </div>
 
+      {preview}
       <nav aria-label={translate(locale, "nav.label")}>
         <ul className="nav-list">
           {navigationItems.map(({ key, route }) => (

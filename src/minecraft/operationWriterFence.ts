@@ -14,6 +14,48 @@ export interface WriterCapability {
 export interface WriterClient {
   write(name: string, packet: any): unknown;
 }
+// minecraft-protocol 1.66.2 writes 1.21.5 acknowledgements oldest first,
+// but checksums its 20-slot ring in storage order. After the first wrap
+// these differ. Recompute only the outgoing checksum from the acknowledged
+// slots in wire order. Never rotate the SDK state or change what was read.
+function orderedChatReceipt(client: WriterClient, packet: unknown): unknown {
+  const sdk = client as WriterClient & {
+    version?: string;
+    _lastSeenMessages?: Array<{ signature?: unknown } | null> & {
+      capacity?: number;
+      offset?: number;
+    };
+  };
+  const seen = sdk._lastSeenMessages;
+  if (sdk.version !== "1.21.5" || seen?.capacity !== 20 || !Array.isArray(seen)) return packet;
+  const first = seen.offset;
+  if (typeof first !== "number" || !Number.isInteger(first) || first < 1 || first >= 20)
+    return packet;
+  if (
+    !packet ||
+    typeof packet !== "object" ||
+    !("checksum" in packet) ||
+    !("acknowledged" in packet)
+  )
+    return packet;
+  const bits = packet.acknowledged;
+  if (!Buffer.isBuffer(bits) || bits.length !== 3 || typeof packet.checksum !== "number")
+    return packet;
+  const acknowledged = bits.readUIntLE(0, 3);
+  let checksum = 1;
+  for (let bit = 0; bit < 20; bit++) {
+    if (!(acknowledged & (1 << bit))) continue;
+    const signature: unknown = seen[(first + bit) % 20]?.signature;
+    if (!Buffer.isBuffer(signature) || signature.length !== 256) return packet;
+    // Java LastSeenMessages.computeChecksum uses Arrays.hashCode(byte[]).
+    // Only the low byte is transmitted. Vanilla maps a zero result to one.
+    let part = 1;
+    for (const byte of signature) part = (31 * part + byte) & 0xff;
+    checksum = (31 * checksum + part) & 0xff;
+  }
+  return { ...packet, checksum: checksum || 1 };
+}
+
 export interface WriterRejection {
   operationId: string | null;
   code: "RESOURCE_WRITER_REJECTED";
@@ -111,8 +153,14 @@ export class OperationWriterFence {
           !fence.options.consumeOwnerTeleport?.(target)
         )
           return;
-        return fence.originalWrite.call(this, name, packet);
+        return fence.originalWrite.call(
+          this,
+          name,
+          name === "chat_command_signed" ? orderedChatReceipt(fence.client, packet) : packet,
+        );
       }
+      if (name === "chat_message")
+        return fence.originalWrite.call(this, name, orderedChatReceipt(fence.client, packet));
       if (typeof name === "string" && !relatedWrites.has(name))
         return fence.originalWrite.call(this, name, packet);
       const captured = writerContext.getStore();

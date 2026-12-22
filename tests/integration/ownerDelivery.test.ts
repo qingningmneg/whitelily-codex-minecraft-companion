@@ -351,6 +351,10 @@ it("stops an active cast without claiming an item was thrown or reporting late l
     return { added: [], removed: [] };
   });
   try {
+    t.h.codex.queueResponseForThread(
+      "intent",
+      JSON.stringify({ kind: "rod_fishing", recipient: "bag" }),
+    );
     t.game.emit({ kind: "chat", username: "TestOwner", message: "帮我钓鱼" });
     t.h.fireMergeTimers();
     await vi.waitFor(() => expect(cast).toHaveBeenCalledTimes(1));
@@ -538,3 +542,70 @@ it("a stop during the first dispatch never throws another item", async () => {
   await t.say("给我两条鱼");
   expect(t.drop).toHaveBeenCalledTimes(1);
 });
+
+it.each(["帮我钓条鱼回来", "记得钓条鱼给我吃,别忘啦", "给我钓鱼吃"])(
+  "checks the rod and reports actual shortages before making a promise for %s",
+  async (text) => {
+    const t = await setup();
+    t.game.world.inventorySummary = [{ name: "stick", count: 3 }];
+    t.h.codex.queueResponseForThread(
+      "intent",
+      JSON.stringify({ kind: "rod_fishing", recipient: "owner" }),
+    );
+    await t.say(text);
+    await vi.waitFor(() => expect(t.game.chatLog.length).toBeGreaterThan(0));
+    expect(t.game.chatLog.join("")).toMatch(/鱼竿.*2 根线/);
+    expect(t.game.chatLog).toHaveLength(1);
+    expect(t.h.codex.turnsFor("execution")).toHaveLength(0);
+    expect(
+      t.game.calls.some((c) =>
+        ["fish", "moveTo", "approachFoodFish", "attackFoodFish"].includes(c.method),
+      ),
+    ).toBe(false);
+  },
+);
+
+it.each(["owner", "other"] as const)(
+  "replaces the old pickup only when the new catch is verified, collector %s",
+  async (picked) => {
+    let binding = 1;
+    const t = await setup(true, () => {
+      const start = binding;
+      return () => start === binding;
+    });
+    await t.say("给我一条熟鳕鱼");
+    expect(await t.say("刚才你给了我什么？")).toMatch(/1 条熟鳕鱼/u);
+    t.drop.mockClear().mockImplementationOnce(async () => {
+      t.game.emit({ kind: "chat", username: "TestOwner", message: "刚才我捡到了什么？" });
+      t.h.fireMergeTimers();
+      return { sent: true, removed: 1, picked };
+    });
+    t.ledger.settleEffect.mockClear();
+    t.game.world.inventorySummary = [{ name: "fishing_rod", count: 1 }];
+    Object.assign(t.game, { deliveryCount: async () => 1 });
+    const cast = vi.spyOn(t.game, "fish").mockImplementation(async () => {
+      t.game.world.inventorySummary.push({ name: "cod", count: 1 });
+      return { added: [{ name: "cod", count: 1 }], removed: [] };
+    });
+    t.h.codex.queueResponseForThread(
+      "intent",
+      JSON.stringify({ kind: "rod_fishing", recipient: "owner" }),
+    );
+    await t.h.ownerSays("帮忙甩一竿，钓到的给我吃");
+    expect(cast).toHaveBeenCalledTimes(1);
+    expect(t.drop).toHaveBeenCalledTimes(1);
+    expect(t.ledger.settleEffect).toHaveBeenCalledWith("id", "verified");
+    expect(t.game.chatLog.at(-2)).toMatch(/还在核实这次鱼获/u);
+    expect(t.game.chatLog.at(-1)).toMatch(
+      picked === "owner" ? /鳕鱼.*你捡到了 1 条生鳕鱼/u : /被别人捡走/u,
+    );
+    expect(await t.say("刚才我捡到了什么？", true)).toMatch(
+      picked === "owner" ? /刚才.*1 条生鳕鱼/u : /没有能核实/u,
+    );
+    binding++;
+    expect(await t.say("我刚刚捡到了什么？")).toContain("没有能核实");
+    expect(t.drop).toHaveBeenCalledTimes(1);
+    expect(t.h.codex.turnsFor("intent")).toHaveLength(1);
+    expect(t.h.codex.turnsFor("execution")).toHaveLength(0);
+  },
+);

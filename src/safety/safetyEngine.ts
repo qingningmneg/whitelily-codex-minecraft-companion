@@ -34,12 +34,12 @@ export interface SafetyLimits {
   travelConfirmationDistance: number;
 }
 
-const defaultLimits: SafetyLimits = {
+export const defaultSafetyLimits: Readonly<SafetyLimits> = Object.freeze({
   spawnProtectionRadius: 16,
   breakConfirmationThreshold: 32,
   placeConfirmationThreshold: 128,
   travelConfirmationDistance: 256,
-};
+});
 
 function horizontalDistance(a: Vec3, b: Vec3): number {
   return Math.hypot(a.x - b.x, a.z - b.z);
@@ -48,7 +48,7 @@ function horizontalDistance(a: Vec3, b: Vec3): number {
 export class SafetyEngine {
   constructor(
     private readonly confirmations: ConfirmationStore,
-    private readonly limits: SafetyLimits = defaultLimits,
+    private readonly limits: SafetyLimits = defaultSafetyLimits,
     private readonly isTaskLeaseLive: (lease: TaskLease) => boolean = () => false,
   ) {}
 

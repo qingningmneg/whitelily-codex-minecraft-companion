@@ -65,6 +65,7 @@ function setup(options = { focus: true, freeze: true }) {
   return {
     start,
     open,
+    bot,
     writes,
     consent,
     client,
@@ -186,6 +187,23 @@ it.each(["unsupported", "unsafe", "population", "busy"])(
     await expect(p).resolves.toBe("denied");
   },
 );
+it.each([false, true])(
+  "explains a withdrawn review only with a third player (guest=%s)",
+  async (guest) => {
+    const f = setup();
+    const p = f.start();
+    await f.open();
+    Object.assign(f.bot, {
+      players: { Owner: {}, WhiteLily: {}, ...(guest ? { Visitor: {} } : {}) },
+    });
+    f.reply("changed");
+    await expect(p).resolves.toBe(guest ? "population" : "changed");
+    expect(f.legacy).not.toHaveBeenCalled();
+    expect(f.consent.answer("挖吧")).toBe(false);
+    expect(JSON.stringify(f.trace.mock.calls)).not.toContain("Visitor");
+  },
+);
+
 it("never falls back when an open may have reached the world", async () => {
   const f = setup();
   const p = f.start();

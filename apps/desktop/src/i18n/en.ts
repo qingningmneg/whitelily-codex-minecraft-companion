@@ -1,6 +1,46 @@
 import type { MessageCatalog } from "./messageKeys";
 
 export const en = {
+  "house.entry": "House preview",
+  "house.open": "View 3D plan",
+  "house.revision": "Revision {rev}",
+  "house.preview": "Awaiting approval",
+  "house.expired": "Expired",
+  "house.expiredHelp":
+    "This plan has expired. Tell WhiteLily the house style and dimensions again to get a new plan.",
+  "house.building": "Building",
+  "house.paused": "Paused",
+  "house.completed": "Completed",
+  "house.close": "Close preview",
+  "house.stage": "3D house. Use arrow keys to rotate, + or − to zoom, and 0 to reset.",
+  "house.hint": "Drag to orbit · Scroll to zoom · Right-drag to pan",
+  "house.top": "Top",
+  "house.front": "Front",
+  "house.reset": "Reset",
+  "house.zoomIn": "Zoom in",
+  "house.zoomOut": "Zoom out",
+  "house.slice": "Through layer {level}",
+  "house.all": "All {height} layers",
+  "house.layers": "Cutaway",
+  "house.width": "Width",
+  "house.depth": "Depth",
+  "house.height": "Height",
+  "house.materials": "Materials",
+  "house.total": "{count} blocks",
+  "house.progress": "{done} of {total} built",
+  "house.references": "Design references",
+  "house.chat": "In Minecraft chat",
+  "house.confirm": "Say “确认建造” to approve construction.",
+  "house.designOnly": "Design only",
+  "house.relocate": "No suitable site yet. Move to open, level ground and say “重新选址”.",
+  "house.resume":
+    "Once the site is ready, say “继续建造” to recheck progress and resume. “取消建房” discards the plan and leaves existing blocks in place.",
+  "house.modify": "Say “屋顶加烟囱” to add a chimney, or “取消建房” to cancel.",
+  "house.renderFailed":
+    "The plan loaded, but the desktop could not draw the 3D model. Redraw it and check the design before approving construction.",
+  "house.redraw": "Redraw model",
+  "house.failed":
+    "WhiteLily could not read or validate the house plan. Refreshing automatically. Wait for the preview before approving construction.",
   "legacy.title": "Legacy crop obligations",
   "legacy.explanation": "Releasing an obligation is not proof that its plot was restored.",
   "legacy.empty": "No legacy obligations need review.",
@@ -66,7 +106,8 @@ export const en = {
   "app.runtimeSubtitle": "Connection, companion, and safety boundaries at a glance.",
   "app.quit": "Quit WhiteLily",
   "app.quitting": "Quitting…",
-  "app.quitFailed": "WhiteLily could not quit. Please try again.",
+  "app.quitFailed":
+    "WhiteLily could not quit. Save any changes, then select “Quit WhiteLily” again.",
   "nav.label": "Primary navigation",
   "nav.home": "Home",
   "nav.companion": "Companion",
@@ -234,7 +275,8 @@ export const en = {
   "onboarding.error.MINECRAFT_BRIDGE_REJECTED":
     "WhiteLily Bridge rejected the connection. Check the component, then restart Minecraft.",
   "onboarding.action.retry": "Retry action component",
-  "onboarding.error.UNKNOWN": "The operation could not be completed. Please retry.",
+  "onboarding.error.UNKNOWN":
+    "WhiteLily could not confirm this setup step. Check your selections and open Logs & diagnostics if you still cannot continue.",
   "section.systemStatus": "System status",
   "section.recentActivity": "Recent activity",
   "card.connection": "Connection",
@@ -283,11 +325,14 @@ export const en = {
   "limits.stale": "The task ended or changed. Close this form and select the current task.",
   "limits.applyError":
     "Could not adjust limits. Check the task, usage and permissions. Some tasks only allow lower limits.",
-  "limits.saveError": "Could not save defaults. Try again.",
-  "limits.loadError": "Could not load defaults. Try again.",
+  "limits.saveError":
+    "WhiteLily could not confirm the saved limits. Close and reopen the default limits for new tasks to check them before editing.",
+  "limits.loadError":
+    "Could not read the default limits for new tasks. Check WhiteLily’s runtime status and reopen the defaults.",
   "task.stop": "Stop current task",
   "task.stopPending": "Stopping task",
-  "task.stopError": "Could not stop the current task. Retry or use Emergency stop if needed.",
+  "task.stopError":
+    "WhiteLily could not confirm that the task stopped. Check the game and use Emergency stop immediately if an unsafe action continues.",
   "owner.online": "Online",
   "owner.offline": "Offline",
   "owner.waitingState": "Waiting",
@@ -313,7 +358,8 @@ export const en = {
   "error.status": "Runtime status is unavailable. Emergency stop remains available.",
   "error.runtime": "Runtime reported an error: {code}",
   "error.emergency": "Emergency stop did not complete. Exit WhiteLily immediately.",
-  "error.control": "Could not update the companion runtime.",
+  "error.control":
+    "Could not update the companion runtime. Check whether WhiteLily is online in the game before starting or stopping her again.",
   "action.emergency": "Emergency stop",
   "action.emergencyPending": "Emergency stopping",
   "action.emergencyHelp":
@@ -460,7 +506,10 @@ export const en = {
   "model.successAutomatic": "Switched to Automatic",
   "model.retry": "Try again",
   "model.empty": "No live models are available.",
-  "model.error": "The model could not be switched. Try again.",
+  "model.readError":
+    "Could not load the model list. Select “Try again” to reload available models.",
+  "model.switchError":
+    "Could not confirm the model change. Select “Try again” to resend your last choice or choose another model.",
   "avatarModels.eyebrow": "Appearance library",
   "avatarModels.title": "Models & appearance",
   "avatarModels.subtitle": "Choose the Minecraft skin appearance WhiteLily uses.",
@@ -475,9 +524,12 @@ export const en = {
   "avatarModels.preview.unavailable": "3D preview unavailable",
   "avatarModels.armModel.slim": "Slim arms",
   "avatarModels.armModel.wide": "Classic arms",
-  "avatarModels.error.load": "The skin appearance library could not be loaded. Try again.",
-  "avatarModels.error.import": "The skin could not be imported. Try again.",
-  "avatarModels.error.switch": "The skin appearance could not be switched. Try again.",
+  "avatarModels.error.load":
+    "Could not load the skin library. Reopen “Models & appearance” to refresh the list.",
+  "avatarModels.error.import":
+    "Could not import the skin. Check that you can open the file, then select it again under “Import skin”.",
+  "avatarModels.error.switch":
+    "Could not confirm the skin change. Check which skin is marked “In use” before choosing another.",
   "avatarModels.error.bridgeDisconnected":
     "Minecraft is disconnected, so the skin appearance cannot be switched.",
   "avatarModels.error.worldChanged":
@@ -600,6 +652,35 @@ export const en = {
   "settings.title": "Settings",
   "settings.subtitle": "Manage your model, game, language and window settings.",
   "settings.game": "Game settings",
+  "settings.journey.title": "Guiding and gathering",
+  "settings.journey.scope":
+    "These settings apply across worlds. Only direct requests from the owner can run automatically. The world's Conservative preset and game component limits still apply.",
+  "settings.journey.travel": "Travel safety",
+  "settings.journey.high": "High",
+  "settings.journey.highHelp": "Use existing paths and detour around obstacles.",
+  "settings.journey.standard": "Standard",
+  "settings.journey.standardHelp":
+    "Bridge gaps with ordinary blocks. Highlight dirt or stone and ask before digging.",
+  "settings.journey.low": "Low",
+  "settings.journey.lowHelp": "Bridge gaps and clear natural dirt or stone without asking.",
+  "settings.journey.cave": "Cave escape route",
+  "settings.journey.fewest": "Fewest blocks mined",
+  "settings.journey.fewestHelp": "Minimize digging, then choose the faster route.",
+  "settings.journey.fastest": "Fastest estimate",
+  "settings.journey.fastestHelp": "Compare walking, jumping and mining times, including shortcuts.",
+  "settings.journey.none": "No block changes",
+  "settings.journey.noneHelp": "Use existing paths only. Stop if no safe exit is found.",
+  "settings.journey.caveHelp":
+    "Say “带我出矿洞” for your chosen route or “最快带我出矿洞” for a faster route this time. WhiteLily estimates steps and time before departure. High travel safety always prevents digging. Routes and movement run locally. Tool calls and model requests are counted separately.",
+  "settings.journey.mining": "Skip mining confirmation",
+  "settings.journey.miningHelp":
+    "WhiteLily starts mining without waiting for approval of each batch.",
+  "settings.journey.logging": "Skip tree confirmation",
+  "settings.journey.loggingHelp":
+    "WhiteLily cuts the selected tree right away. Clearing leaves still needs separate approval.",
+  "settings.journey.readError":
+    "Could not load safety settings. Select “Try again” to read the current options before changing them.",
+  "settings.journey.saveError": "Could not verify the saved settings. Try again to reload them.",
   "settings.ore.duration": "Ore highlight duration",
   "settings.ore.seconds": "{value} s",
   "settings.ore.help":
@@ -611,7 +692,10 @@ export const en = {
   "settings.ore.freeze": "Pause during mining confirmation",
   "settings.ore.freezeHelp":
     "Look around for up to 45 seconds. Requires a local LAN world with just you and WhiteLily. Terrain stays visible if pausing fails.",
-  "settings.ore.reviewError": "Could not sync mining preferences. Please retry.",
+  "settings.ore.reviewReadError":
+    "Could not read the ore review settings. Select “Try again” to load the current settings.",
+  "settings.ore.reviewSaveError":
+    "Could not verify that the ore review settings were saved. Select “Try again” to read the current settings before making changes.",
   "settings.ore.saving": "Saving…",
   "settings.ore.saved": "Saved",
   "settings.ore.readError": "Could not read the duration.",
@@ -711,7 +795,8 @@ export const en = {
   "chat.issue.busy": "{service} is busy. Try again later.",
   "chat.issue.service": "{service} reported a server error. Try again later.",
   "chat.issue.request": "{service} rejected the request. Check your model settings.",
-  "chat.issue.invalid": "{service} sent an invalid response. Try again.",
+  "chat.issue.invalid":
+    "The {service} response failed validation. WhiteLily could not confirm the result. Check which actions already ran in the game before trying the remaining steps again.",
   "chat.issue.stopped": "{service} disconnected. Check your model settings and retry.",
   "chat.issue.unavailable": "{service} is unavailable. Check your network and model settings.",
   "chat.localIssue.stopped":
@@ -738,6 +823,10 @@ export const en = {
     "Check the action and its number. Enter !allow followed by the number to approve or !deny followed by the number to decline.",
   "chat.confirmRejected":
     "Confirmation was not accepted. Check the current task and confirmation number.",
+  "chat.confirmFailed":
+    "WhiteLily could not confirm whether your decision took effect. Check the action and its number in the game before authorizing it again.",
+  "chat.transcriptUnavailable":
+    "The desktop could not refresh chat or inventory. It will retry automatically. Check Minecraft chat for the latest reply.",
   "chat.confirmSent": "Confirmation submitted. Check WhiteLily’s reply.",
   "chat.title": "Talk to WhiteLily",
   "chat.help":
@@ -747,8 +836,10 @@ export const en = {
   "chat.send": "Send",
   "chat.sending": "Sending...",
   "chat.sent": "Sent. Her reply appears in the game chat.",
-  "chat.rejected": "She cannot hear you right now. Check the connection.",
-  "chat.failed": "The message could not be delivered. Try again.",
+  "chat.rejected":
+    "WhiteLily did not accept this message. Check the game connection and whether chat is paused before sending it again.",
+  "chat.failed":
+    "WhiteLily could not confirm receipt. Check game chat and the current task before sending the same message again.",
   "chat.empty": "No messages sent from here yet.",
   "chat.owner": "You",
   "chat.companion": "WhiteLily",

@@ -170,6 +170,14 @@ export async function beginOreReview(
         return;
       }
       if (phase === "releasing" && op === "resumed") return close("resumed");
+      // Bridge 0.3.0 reports "changed" for a third player as well as changed blocks.
+      // Refine an already revoked review only. An opening failure must never turn into a fallback.
+      if (
+        op === "changed" &&
+        (phase === "active" || phase === "releasing") &&
+        Object.keys(bot.players ?? {}).length > 2
+      )
+        return close("population");
       const reason = reasons.find((r) => r === op);
       if (reason) close(reason);
     }

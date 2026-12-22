@@ -1,0 +1,154 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { runHouseConstruction } from "../../src/companion/houseConstruction.js";
+import { HouseStudio, type HouseDraft } from "../../src/companion/houseStudio.js";
+import type { Terrain } from "../../src/companion/journeyRoute.js";
+import type { ScoutContext } from "../../src/companion/resourceExploration.js";
+
+vi.mock("../../src/companion/houseConstruction.js", () => ({ runHouseConstruction: vi.fn() }));
+const construct = vi.mocked(runHouseConstruction);
+afterEach(() => {
+  construct.mockReset();
+});
+
+const owner = { x: 100.5, y: 64, z: 100.5 };
+const away = { ...owner, x: 180.5 };
+const initialLocation = "地板西北角（97，64，92），门朝南。";
+const flat: Terrain = ({ y }) => ({
+  ground: y < 64,
+  clear: y >= 64,
+  sky: 15,
+  name: y < 64 ? "grass_block" : "air",
+});
+const valid = () => true;
+const live = { isCurrent: valid, signal: new AbortController().signal } as ScoutContext;
+const starter = { style: "starter" } as const;
+
+function setup() {
+  const history: HouseDraft[] = [];
+  const studio = new HouseStudio(
+    async (draft) => {
+      if (draft) history.push(structuredClone(draft));
+    },
+    async () => ({ online: false, references: [], ideas: {} }),
+  );
+  return { studio, history, last: () => history.at(-1)! };
+}
+
+it("reports verified live progress without another approval and keeps the location through a pause and completion", async () => {
+  const { studio, history, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid);
+  expect(studio.authorize(false)).toBe(1);
+  let queried: Array<string | number> = [];
+  construct.mockImplementationOnce(async (_ctx, _origin, _blocks, progress) => {
+    await progress(8);
+    await progress(9);
+    queried = [studio.show(), studio.authorize(false), studio.authorize(true)];
+    return { status: "stopped", built: 9, reply: "请求暂停。" };
+  });
+  await studio.run(live, 1);
+  expect(queried).toHaveLength(3);
+  for (const msg of queried) {
+    expect(msg).toMatch(/9\s*\/\s*109/);
+    expect(msg).not.toMatch(/确认建造|继续建造/);
+  }
+  expect(last()).toMatchObject({ status: "paused", built: 9 });
+  expect(last().note).toContain("请求暂停");
+  expect(studio.authorize(true)).toBe(1);
+  construct.mockResolvedValueOnce({ status: "completed", built: 109, reply: "已完成。" });
+  await studio.run(live, 1);
+  expect(last()).toMatchObject({ status: "completed", built: 109 });
+  expect(construct).toHaveBeenCalledTimes(2);
+  for (const draft of history) {
+    expect(draft.note).toContain(initialLocation);
+    expect(draft.note.split(initialLocation)).toHaveLength(2);
+  }
+});
+
+it("keeps the north-west corner after walking away and resizing until asked to relocate", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid);
+  await studio.propose({ width: 9 }, true, away, flat, valid);
+  expect(last()).toMatchObject({ siteReady: true, width: 9 });
+  expect(last().note).toContain(initialLocation);
+  expect(studio.authorize(false)).toBe(2);
+  await studio.propose({}, true, away, flat, valid);
+  expect(last()).toMatchObject({ siteReady: true, width: 9 });
+  expect(last().note).toContain("地板西北角（176，64，92）");
+  expect(studio.authorize(false)).toBe(3);
+});
+
+it("refuses a blocked extension without silently relocating, and rechecks the same site on a later edit", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid);
+  const obstructed: Terrain = (p) =>
+    p.x === 105 && p.z === 92 && p.y === 69
+      ? { name: "stone", ground: true, clear: false, sky: 0 }
+      : flat(p);
+  const reply = await studio.propose({ width: 9 }, true, away, obstructed, valid);
+  expect(reply).toContain("重新选址");
+  expect(last().note).toContain(initialLocation);
+  expect(last().siteReady).toBe(false);
+  expect(studio.authorize(false)).toContain("重新选址");
+  expect((await studio.run(live, 2)).status).toBe("stopped");
+  expect(construct).not.toHaveBeenCalled();
+  await studio.propose({ width: 7 }, true, away, obstructed, valid);
+  expect(last().note).toContain(initialLocation);
+  expect(last().siteReady).toBe(true);
+  expect(studio.authorize(false)).toBe(3);
+  construct.mockResolvedValueOnce({ status: "stopped", built: 0, reply: "材料不足。" });
+  await studio.run(live, 3);
+  expect(construct).toHaveBeenCalledOnce();
+  expect(construct.mock.calls[0]![1]).toEqual({ x: 97, y: 64, z: 92 });
+});
+
+it("remembers an unloaded site but can select one if the first preview had none", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, undefined, flat, valid);
+  expect(last().siteReady).toBe(false);
+  await studio.propose({ garden: true }, true, owner, flat, valid);
+  expect(last().note).toContain(initialLocation);
+  const distantOnly: Terrain = (p) => (p.x < 150 ? undefined : flat(p));
+  await studio.propose({ garden: false }, true, away, distantOnly, valid);
+  expect(last().note).toContain(initialLocation);
+  expect(last().siteReady).toBe(false);
+  await studio.propose({}, true, away, distantOnly, valid);
+  expect(last().note).toContain("地板西北角（177，64，92）");
+  expect(last().siteReady).toBe(true);
+});
+
+it("publishes the same expiry it enforces and stops prompting for an expired approval", async () => {
+  const clock = vi.spyOn(Date, "now").mockReturnValue(100000);
+  try {
+    const { studio, last } = setup();
+    await studio.propose(starter, false, owner, flat, valid);
+    expect(last()).toMatchObject({ expiresAt: 1300000 });
+    clock.mockReturnValue(1300001);
+    expect(studio.show()).toContain("过期");
+    expect(studio.context()).toBeNull();
+  } finally {
+    clock.mockRestore();
+  }
+});
+it("revokes approval even when clearing the desktop file fails and reports the stale preview", async () => {
+  const studio = new HouseStudio(
+    async (d) => {
+      if (!d) throw Error("private");
+    },
+    async () => ({ online: false, references: [], ideas: {} }),
+  );
+  await studio.propose(starter, false, owner, flat, valid);
+  expect(studio.authorize(false)).toBe(1);
+  expect(await studio.reset()).toBe(false);
+  expect(studio.authorize(false)).toContain("没有");
+});
+it("keeps a failed revision from authorizing either an invisible design or its predecessor", async () => {
+  const studio = new HouseStudio(
+    async (d) => {
+      if (d?.revision === 2) throw Error("private");
+    },
+    async () => ({ online: false, references: [], ideas: {} }),
+  );
+  await studio.propose(starter, false, owner, flat, valid);
+  expect(await studio.propose({ height: 9 }, true, owner, flat, valid)).toMatch(/预览.*保存.*开工/);
+  expect(studio.authorize(false)).toContain("没有");
+});
