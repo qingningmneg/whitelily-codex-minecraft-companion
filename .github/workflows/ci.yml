@@ -22,7 +22,9 @@ jobs:
       - run: npm run format:check
       - run: npm run typecheck
       - run: npm run desktop:prepare
+      # The archive tests spawn Windows PowerShell and must inherit its module path.
       - run: npm test -- --no-file-parallelism
+        shell: powershell
       - run: npm run build
-      - shell: pwsh
+      - shell: powershell
         run: ./scripts/release-check.ps1 -SkipInstall
