@@ -118,6 +118,7 @@ class FakeBot extends EventEmitter {
   readonly end = vi.fn();
   readonly clearControlStates = vi.fn();
   readonly setControlState = vi.fn();
+  readonly look = vi.fn(async (_yaw: number, _pitch: number, _force: boolean) => undefined);
   readonly lookAt = vi.fn(async () => undefined);
   readonly equip = vi.fn<(...args: unknown[]) => Promise<void>>(
     async (): Promise<void> => undefined,
@@ -7505,12 +7506,14 @@ describe("MineflayerAdapter", () => {
         return undefined;
       });
       const owner = new AbortController();
+      const { yaw, pitch } = f.bot.entity;
       const pending = f.adapter.lookAt(f.ore.position, owner.signal);
       await vi.waitFor(() => expect(f.bot.lookAt).toHaveBeenCalledOnce());
       owner.abort();
       await expect(pending).rejects.toMatchObject({ name: "AbortError" });
       turn.resolve();
       await flush();
+      expect(f.bot.look).toHaveBeenCalledExactlyOnceWith(yaw, pitch, true);
       expect(f.bot.end).not.toHaveBeenCalled();
       expect(f.packets()).toEqual([]);
       expect(f.adapter.currentMainHand()).toBe("iron_pickaxe");

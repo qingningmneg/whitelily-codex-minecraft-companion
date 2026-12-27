@@ -83,7 +83,7 @@ it.each(["absent", "different", "unreadable"])(
       });
     await h.executor.execute({ kind: "move_to", position: { x: 23, y: 64, z: 41 } }, context);
     const line = await finish();
-    expect(line).toContain("“移动”这一步已经执行，但还没核实整个目标");
+    expect(line).toContain("我尝试过移动，但还没核实走到了目标位置。");
     expect(line).not.toMatch(/PRIVATE|已核实到达|23|41/u);
   },
 );

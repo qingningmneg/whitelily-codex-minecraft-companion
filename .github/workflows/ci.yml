@@ -37,7 +37,9 @@ jobs:
           .\gradlew.bat :stageMinecraftComponents --no-daemon --max-workers=1
       - run: npm run minecraft-components:prepare
       - run: npm run desktop:prepare
+      # Windows PowerShell archive tests must inherit the matching module path.
       - run: npm test -- --no-file-parallelism
+        shell: powershell
       - run: npm run build
-      - shell: pwsh
+      - shell: powershell
         run: ./scripts/release-check.ps1 -SkipInstall

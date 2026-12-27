@@ -171,9 +171,12 @@ it("scopes explicit permission to one actual owner request and still applies int
 });
 it("filters a split-boundary coordinate triple in a clarification", async () => {
   const question = "请确认".repeat(78) + " 到 -47 68 215 吗？";
-  const h = await open({ intentResponses: [JSON.stringify({ kind: "clarify", question })] });
+  const unsafe = JSON.stringify({ kind: "clarify", question });
+  const h = await open({ intentResponses: [unsafe, unsafe] });
   await h.ownerSays("去那边");
-  expect(h.minecraft.chatLog).toEqual([acknowledgement]);
+  expect(h.codex.turnsFor("intent")).toHaveLength(2);
+  expect(h.minecraft.chatLog).toEqual(["为了避免公开坐标，我们以哪个地标为参照？"]);
+  expect(h.codex.turnsFor("execution")).toHaveLength(0);
 });
 it.each([true, false])(
   "protects a live say tool using the direct owner request only, requested=%s",

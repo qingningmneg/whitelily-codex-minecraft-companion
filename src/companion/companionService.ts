@@ -8825,6 +8825,14 @@ export class CompanionService {
     // The owner's intent is unknown. Retire even late queued work for this
     // suspended lease without resuming any action or interrupting a new task.
     taskController.stop("timeout");
+    // Terminal cleanup invalidates the old turn synchronously. Only the notice
+    // may cross that single transition, and only for the same owner message.
+    if (
+      taskController.current() ||
+      (!this.isIntentCurrent(stamp) &&
+        !this.isIntentCurrent({ ...stamp, generation: stamp.generation + 1 }))
+    )
+      return "stale";
     return "stopped";
   }
 
@@ -8892,6 +8900,7 @@ export class CompanionService {
         if (role === "intent") this.activeIntentTurns.delete(active);
         this.interruptTurn(active);
         const ownerTimeout = role === "intent" ? onIntentTimeout?.() : undefined;
+        const noticeGeneration = ownerTimeout === "stopped" ? this.generation : generation;
         void this.logger
           .error("model_wait_timeout", {
             role,
@@ -8926,7 +8935,7 @@ export class CompanionService {
           void this.sendOutcomeReply(
             notice +
               (ownerTimeout === "stopped" ? "已停止原任务，请重发指令。" : "这次请求已停止。"),
-            generation,
+            noticeGeneration,
             false,
           ).catch(() => undefined);
         }

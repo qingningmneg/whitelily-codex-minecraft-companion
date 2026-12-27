@@ -281,6 +281,7 @@ describe("simulated WhiteLily lifecycle", () => {
         JSON.stringify({ kind: "stop_task", reply: "好，我停下来了。" }),
       ],
     });
+    value.minecraft.world.inventorySummary = [{ name: "crafting_table", count: 1 }];
     await value.start();
     await value.emitOwnerText("等我回来再放一张工作台");
     await value.untilCodexTurns(1);

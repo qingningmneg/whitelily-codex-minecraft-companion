@@ -88,7 +88,11 @@ it("keeps an explicit reply exactly once and does not copy the fallback to an un
   fixtures.push(h);
   await h.start();
   for (const text of ["修条路", "以后再说吧", "停下"]) await h.ownerSays(text);
-  expect(h.minecraft.chatLog).toEqual(["从哪里开始铺路？", "路的事情下次聊。"]);
+  expect(h.minecraft.chatLog).toEqual([
+    "从哪里开始铺路？",
+    "路的事情下次聊。",
+    "好，我这边没有正在执行的任务。",
+  ]);
   expect(h.codex.turnsFor("execution")).toHaveLength(0);
 });
 it("cannot carry a clarification through !stop and !resume", async () => {

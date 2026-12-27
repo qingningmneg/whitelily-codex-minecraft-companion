@@ -6,6 +6,7 @@ import {
 } from "../../src/codex/chatCompletionClient.js";
 import type { MinecraftDynamicTools } from "../../src/codex/minecraftDynamicTools.js";
 
+const deepSeekJsonPrefix = "Reply with a single JSON object.\n";
 const lease = "L".repeat(43);
 const leased =
   "walk\n本回合工具租约\n每次 minecraft_ 工具调用都必须把 turnLease 设置为 " +
@@ -138,7 +139,10 @@ describe("local follow-up inference", () => {
       expect(result.text).toBe("normal answer");
       expect(followUp).not.toHaveBeenCalled();
       expect(engine).toHaveBeenCalledOnce();
-      expect(JSON.parse(engine.mock.calls[0]![0]).messages[0].content).toBe(prompt);
+      const expected = provider === "deepseek" ? deepSeekJsonPrefix + prompt : prompt;
+      expect(JSON.parse(engine.mock.calls[0]![0]).messages).toEqual([
+        { role: "user", content: expected },
+      ]);
     },
   );
 
@@ -490,12 +494,15 @@ describe("non-account game inference", () => {
       await client.sendTurn(thread, prompt("熟鳕鱼还是面包？"));
       await client.sendTurn(thread, "Correct the previous assistant JSON response");
       await client.sendTurn(thread, prompt("鱼吧"));
+      const prefix = provider === "deepseek" ? deepSeekJsonPrefix : "";
       expect(JSON.parse(bodies[1]!).messages).toEqual([
-        { role: "user", content: prompt("熟鳕鱼还是面包？") },
+        { role: "user", content: prefix + prompt("熟鳕鱼还是面包？") },
       ]);
       expect(bodies[2]).toContain("private invalid prior");
       expect(bodies[2]).toContain("熟鳕鱼还是面包？");
-      expect(JSON.parse(bodies[3]!).messages).toEqual([{ role: "user", content: prompt("鱼吧") }]);
+      expect(JSON.parse(bodies[3]!).messages).toEqual([
+        { role: "user", content: prefix + prompt("鱼吧") },
+      ]);
       await client.stop();
     },
   );
