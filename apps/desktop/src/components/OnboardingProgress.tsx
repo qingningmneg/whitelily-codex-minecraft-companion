@@ -6,6 +6,7 @@ export type OnboardingStep = "environment" | "login" | "model" | "owner" | "pcl2
 interface OnboardingProgressProps {
   locale: Locale;
   step: OnboardingStep;
+  providerSelection?: boolean;
 }
 
 const steps: readonly OnboardingStep[] = [
@@ -18,7 +19,7 @@ const steps: readonly OnboardingStep[] = [
   "ready",
 ];
 
-export function OnboardingProgress({ locale, step }: OnboardingProgressProps) {
+export function OnboardingProgress({ locale, step, providerSelection }: OnboardingProgressProps) {
   const current = steps.indexOf(step);
 
   return (
@@ -39,7 +40,14 @@ export function OnboardingProgress({ locale, step }: OnboardingProgressProps) {
             <span className="onboarding-progress__marker" aria-hidden="true">
               {index < current ? "✓" : index + 1}
             </span>
-            <span>{translate(locale, `onboarding.step.${item}` as MessageKey)}</span>
+            <span>
+              {translate(
+                locale,
+                providerSelection && item === "login"
+                  ? "provider.step"
+                  : (`onboarding.step.${item}` as MessageKey),
+              )}
+            </span>
           </li>
         ))}
       </ol>

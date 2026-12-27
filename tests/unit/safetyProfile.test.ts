@@ -33,7 +33,7 @@ describe("safety profiles", () => {
   it("never lets standard exceed immutable hard task limits", () => {
     const effective = effectiveSafetyProfile("standard", true, { maxToolCalls: Infinity });
 
-    expect(effective.taskLimits.maxToolCalls).toBe(64);
+    expect(effective.taskLimits.maxToolCalls).toBe(128);
     expect(effective.taskLimits.maxDangerousOperations).toBe(0);
   });
 

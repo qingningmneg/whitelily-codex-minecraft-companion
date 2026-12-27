@@ -44,11 +44,12 @@ export async function exportSerializedJson(options: SafeExportOptions): Promise<
   let handle: FileHandle | undefined;
   try {
     handle = await openFile(destination, "wx", 0o600);
-    const opened = await handle.stat();
+    // Windows file IDs can differ only in bits that Number would round away.
+    const opened = await handle.stat({ bigint: true });
     if (!opened.isFile()) throw new Error("export destination is not a regular file");
     await handle.writeFile(options.serialized, { encoding: "utf8" });
     await handle.sync();
-    const selected = await lstat(destination);
+    const selected = await lstat(destination, { bigint: true });
     if (
       !selected.isFile() ||
       selected.isSymbolicLink() ||
@@ -120,8 +121,8 @@ async function assertTargetDoesNotExist(destination: string): Promise<void> {
 interface TrustedDirectoryIdentity {
   path: string;
   canonicalPath: string;
-  dev: number | bigint;
-  ino: number | bigint;
+  dev: bigint;
+  ino: bigint;
 }
 
 async function assertExistingParentsAreDirectories(
@@ -145,7 +146,7 @@ async function inspectTrustedDirectory(
   path: string,
   realpathPath: (path: string) => Promise<string>,
 ): Promise<TrustedDirectoryIdentity> {
-  const stats = await lstat(path);
+  const stats = await lstat(path, { bigint: true });
   if (!stats.isDirectory() || stats.isSymbolicLink()) {
     throw new Error("export parent is not a trusted directory");
   }

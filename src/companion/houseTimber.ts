@@ -1,0 +1,309 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type { Vec3 } from "../domain/types.js";
+import { survivalPriority } from "../autonomy/survival.js";
+import { horizontal } from "../resources/explorationRoute.js";
+import { defaultSafetyLimits } from "../safety/safetyEngine.js";
+import type { HouseVoxel } from "./houseDesign.js";
+import { planHouseMaterials, timberRadius } from "./houseMaterials.js";
+import { loggingActions, runOwnerLogging, type TimberHazard } from "./ownerLogging.js";
+import type { CutDecision, CutTarget, WorkshopSite } from "./loggingConsent.js";
+import type { ScoutContext } from "./resourceExploration.js";
+import type { HouseWoodTools } from "./houseWoodTools.js";
+import type { HouseShelter } from "./houseShelter.js";
+import { treeNearClearing } from "./timberCamp.js";
+import type { HouseNight } from "./houseNight.js";
+import type { TimberTrail } from "./timberTrail.js";
+
+export const timberActions = [...loggingActions, "craft_item", "place_block"] as const;
+export interface TimberApproval {
+  askWorkshop?: (
+    kind: WorkshopSite,
+    at: Vec3,
+    signal: AbortSignal,
+    current: () => boolean,
+    remaining?: number,
+    pickup?: boolean,
+  ) => Promise<boolean>;
+  trail?: TimberTrail;
+  onTimberDrop?: (event: Record<string, unknown>) => void;
+  woodTools?: HouseWoodTools;
+  shelter?: HouseShelter;
+  night?: HouseNight;
+  confirm: (blocks: readonly CutTarget[]) => Promise<CutDecision>;
+  stillApproved: () => Promise<boolean>;
+  onTimberHazard?: (hazard: TimberHazard) => void;
+  onTimberApproach?: (trip: {
+    from: Vec3;
+    stop: Vec3;
+    stand: Vec3;
+    steps: number;
+    legs: number;
+    total: number;
+  }) => void;
+}
+
+export async function prepareHouseTimber(
+  ctx: ScoutContext,
+  origin: Vec3,
+  blocks: readonly HouseVoxel[],
+  approval: TimberApproval,
+  progress: (message: string) => Promise<void>,
+): Promise<string | undefined> {
+  const { taskController: tasks, taskLease, minecraft: mc, budget, executor } = ctx;
+  const live = () => ctx.isCurrent() && !ctx.signal.aborted && tasks.isLeaseLive(taskLease);
+  const stopped = "备料任务已停止，现场和背包会在续建时重新检查。";
+  const limit = "本段备料额度已用完，说“继续建造”可接着备料。";
+  if (
+    !mc.journeyCell ||
+    !live() ||
+    budget.snapshot().active ||
+    executor.isBusy() ||
+    !timberActions.every(
+      (k) =>
+        tasks.current()?.disclosure.expectedActions.includes(k) &&
+        tasks.allowsTaskAction(taskLease, k),
+    )
+  )
+    return stopped;
+  const read = (p: Vec3) => mc.journeyCell?.(p);
+  const timberSite = {
+    ...origin,
+    radius: timberRadius(blocks),
+    width: blocks.reduce((max, b) => Math.max(max, b.x + 1), 0),
+    depth: blocks.reduce((max, b) => Math.max(max, b.z + 1), 0),
+  };
+  const observe = async () => {
+    const w = await mc.snapshot(ctx.ownerUsername);
+    const stock = (name: string) =>
+      w.inventorySummary.reduce(
+        (n, s) => n + (s.name.replace(/^minecraft:/u, "") === name ? s.count : 0),
+        0,
+      );
+    return {
+      world: w,
+      plan: planHouseMaterials(blocks, w.inventorySummary, origin, read),
+      logs: stock("oak_log"),
+      planks: stock("oak_planks"),
+    };
+  };
+  let phase = "读取施工现场和背包";
+  try {
+    while (live()) {
+      const { world, plan, logs, planks } = await observe();
+      if (!live()) return stopped;
+      if (!world.ownerPosition || !world.worldSpawn)
+        return "看不到主人或出生点，暂时不能安全备料。";
+      if (!(world.health > 8)) return "生命值不足，先暂停备料。等生命值恢复到 8 以上再继续建造。";
+      if (survivalPriority(world) === "nearby_threat")
+        return "8 格内有敌对生物，已暂停备料。等附近安全后再继续建造。";
+      if (
+        blocks.some(
+          (b) =>
+            horizontal(world.worldSpawn!, {
+              x: origin.x + b.x,
+              z: origin.z + b.z,
+            }) <= defaultSafetyLimits.spawnProtectionRadius,
+        )
+      )
+        return "施工区在出生点保护范围内，请重新选址。";
+      if (plan.blocked)
+        return (
+          "位置（" +
+          [plan.blocked.x, plan.blocked.y, plan.blocked.z].join(",") +
+          "）被占用或地形未加载，请检查后再继续建造。"
+        );
+      for (const block of blocks) {
+        if (block.y !== 0) continue;
+        const floor = {
+          x: origin.x + block.x,
+          y: origin.y,
+          z: origin.z + block.z,
+        };
+        if (read(floor)?.name === block.block) continue;
+        if (!read({ ...floor, y: floor.y - 1 })?.ground)
+          return "地板下缺少稳固支撑，已暂停备料。请先补好地基，再说“继续建造”。";
+      }
+      if (plan.ready) return;
+      const audit = tasks.budgetSnapshot();
+      const left = audit.limits.maxToolCalls - audit.toolCalls;
+      if (plan.gatherOakLogs > 0) {
+        const kit = approval.woodTools;
+        if (kit && (!kit.isCurrent() || !kit.active))
+          return "工作台授权失效或上次操作尚未核实，停止备料。";
+        const shelter = approval.shelter;
+        // A new segment renews remaining quota, but cannot raise a lower
+        // user limit. Check the whole workshop before gathering any wood.
+        if (kit && shelter && (!kit.ready || !shelter.ready)) {
+          const bench = kit.ready ? undefined : kit.segmentMinimum;
+          const hut = shelter.ready ? undefined : shelter.segmentMinimum;
+          const required = [
+            [
+              "操作次数",
+              audit.limits.maxToolCalls,
+              Math.max(bench?.calls ?? 0, hut?.calls ?? 0),
+              "次",
+            ],
+            [
+              "方块变更",
+              audit.limits.maxBlockChanges,
+              Math.max(bench?.changes ?? 0, hut?.changes ?? 0),
+              "次",
+            ],
+            ["水平移动", audit.limits.maxHorizontalTravel, bench?.travel ?? 1, "格"],
+          ] as const;
+          const gaps = required
+            .filter(([, cap, min]) => cap < min)
+            .map(([name, cap, min, unit]) => name + " " + cap + "→至少 " + min + unit);
+          if (gaps.length)
+            return (
+              "工作台和临时屋所需的上限不足。请在“新任务默认值”调整" +
+              gaps.join("、") +
+              "，保存后再说“继续建造”。"
+            );
+        }
+        if (kit && !kit.ready && logs >= 8) {
+          if (!shelter || !(await shelter.authorize(ctx, timberSite)))
+            return "未取得临时屋和木门的独立确认，或主人周围的空地不安全。";
+          if (!live()) return stopped;
+          await progress(
+            "已收集 " +
+              logs +
+              " 根。用其中 8 根制作临时工作台、木棍、5 把木斧和 3 扇门，随后收回工作台。",
+          );
+          const pause = await kit.prepare(ctx, { origin, ...timberSite });
+          if (!pause) continue;
+          if (pause !== "next-tree") return pause;
+        }
+        if (shelter && kit?.ready && !shelter.ready && (logs >= 6 || shelter.started)) {
+          await progress("正在步行返回，先搭带门的临时屋。木门合上前会检查你的站位和出入口。");
+          const pause = await shelter.build(ctx);
+          if (pause) return pause;
+          continue;
+        }
+        const extra = kit && !kit.ready ? 13 : shelter && !shelter.ready ? 6 : 0;
+        if (approval.night && kit?.ready && shelter?.ready) {
+          const night = await approval.night.plan(ctx, world, timberSite, plan.gatherOakLogs);
+          if (!live()) return stopped;
+          if (night) return night;
+        }
+        const message =
+          "已收集 " + logs + " 根橡木原木，还需 " + (plan.gatherOakLogs + extra) + " 根。";
+        if (audit.limits.maxToolCalls < 65)
+          return (
+            message + "请在设置中把每段操作次数上限调至至少 65 次，建议 128 次，再说“继续建造”。"
+          );
+        if (audit.limits.maxBlockChanges < 6)
+          return message + "请在设置中允许每段至少改动 6 块，再说“继续建造”。";
+        // Keep room for a second pickup check and a possible single dry
+        // step at the trunk without increasing the user's segment limit.
+        if (
+          left < Math.min(kit?.ready ? 88 : 74, audit.limits.maxToolCalls) ||
+          audit.blockChanges + 6 > audit.limits.maxBlockChanges
+        )
+          return message + limit;
+        await progress(message + "正在找附近的天然橡树。");
+        if (!live()) return stopped;
+        phase = "寻找并采集天然橡树";
+        const result = await runOwnerLogging(
+          "砍一棵橡树",
+          {
+            ...ctx,
+            stillApproved: approval.stillApproved,
+            ...(approval.onTimberHazard ? { onTimberHazard: approval.onTimberHazard } : {}),
+            ...(approval.onTimberApproach ? { onTimberApproach: approval.onTimberApproach } : {}),
+            ...(approval.trail ? { trail: approval.trail } : {}),
+            ...(approval.onTimberDrop ? { onTimberDrop: approval.onTimberDrop } : {}),
+            ...(kit?.ready ? { woodTools: kit, timberGoal: plan.gatherOakLogs } : {}),
+            ...(kit && !kit.ready && logs > 0 ? { preferWorkshop: true } : {}),
+            ...(approval.night &&
+            kit?.ready &&
+            shelter?.ready &&
+            kit.remaining >= plan.gatherOakLogs + 10
+              ? { preferTimberRoot: (w, roots) => treeNearClearing(mc, w, timberSite, roots) }
+              : {}),
+            timberSite,
+          },
+          approval.confirm,
+        );
+        if (!live()) return stopped;
+        const after = await observe();
+        if (!live()) return stopped;
+        if (result.status !== "completed")
+          return (
+            result.reply +
+            " 现有 " +
+            after.logs +
+            " 根原木，还需 " +
+            (after.plan.gatherOakLogs + extra) +
+            " 根。"
+          );
+        if (after.logs <= logs) return "砍树后没有核实新增原木，先检查掉落物。";
+        continue;
+      }
+      const count = plan.craftOakPlanks;
+      if (!count)
+        return (
+          "还缺 " +
+          Object.entries(plan.missing)
+            .map(([name, n]) => name + " × " + n)
+            .join("、") +
+          "。"
+        );
+      if (left < 1) return limit;
+      await progress(
+        "预留 " + plan.reserveOakLogs + " 根梁柱原木，正在合成 " + count + " 块橡木板。",
+      );
+      phase = "合成橡木板";
+      const safety = await ctx.safetyContextProvider();
+      if (!live() || budget.snapshot().active || executor.isBusy()) return stopped;
+      const lease = budget.begin(taskLease, { allowedActions: ["craft_item"] });
+      try {
+        if (!budget.consume("craft_item", lease).ok) return limit;
+        const valid = () => live() && budget.checkLease(lease).ok;
+        const result = await executor.execute(
+          { kind: "craft_item", itemName: "oak_planks", count },
+          {
+            ...safety,
+            taskLease,
+            worldGeneration: ctx.worldGeneration,
+            prepaidActionCosts: { toolCalls: 1, blockChanges: 0 },
+          },
+          { isLive: valid, timberInventory: true },
+        );
+        if (!valid()) return stopped;
+        if (result.status !== "completed") {
+          const after = await observe();
+          approval.woodTools?.freeze();
+          return (
+            "合成 " +
+            count +
+            " 块木板未通过核验。原木 " +
+            logs +
+            " → " +
+            after.logs +
+            "，木板 " +
+            planks +
+            " → " +
+            after.planks +
+            "。已停止补采，请先核对背包和合成栏。"
+          );
+        }
+        for (let i = 0; ; i++) {
+          const after = await observe();
+          if (!valid()) return stopped;
+          if (after.logs === logs - count / 4 && after.planks === planks + count) break;
+          if (i === 15) {
+            approval.woodTools?.freeze();
+            return "合成后木板和原木的数量不符，暂停以免重复消耗材料。";
+          }
+          await delay(80, undefined, { signal: ctx.signal });
+        }
+      } finally {
+        if (budget.checkLease(lease).ok) budget.end();
+      }
+    }
+    return stopped;
+  } catch {
+    return live() ? phase + "时无法核实当前状态，已保留进度。" : stopped;
+  }
+}

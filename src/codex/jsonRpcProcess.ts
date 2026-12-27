@@ -8,10 +8,20 @@ import { mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from "no
 import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, posix, relative, resolve, sep, win32 } from "node:path";
 
+export type JsonRpcRequestId = string | number;
+
+export type JsonRpcServerRequest = {
+  id: JsonRpcRequestId;
+  method: string;
+  params: unknown;
+};
+
+export type JsonRpcRequestHandler = (request: JsonRpcServerRequest) => Promise<unknown>;
+
 export type JsonRpcMessage =
-  | { id: number; method: string; params: unknown }
-  | { id: number; result: unknown }
-  | { id: number; error: unknown }
+  | JsonRpcServerRequest
+  | { id: JsonRpcRequestId; result: unknown }
+  | { id: JsonRpcRequestId; error: unknown }
   | { method: string; params: unknown };
 
 export interface JsonRpcLineTransport {
@@ -188,12 +198,85 @@ function codexCommandSpec(
   };
 }
 
+export type ModelProviderId = "deepseek" | "openai" | "local";
+
+export interface ModelProviderLaunch {
+  /** Provider id handed to Codex as `model_provider`. */
+  readonly id: ModelProviderId;
+  /** `-c` overrides that select and configure this provider. */
+  readonly args: readonly string[];
+  /** Cloud credential the provider reads from the child environment. */
+  readonly apiKeyVariable?: string;
+}
+
+const MODEL_PROVIDER_VARIABLE = "WHITELILY_MODEL_PROVIDER";
+
+const MODEL_PROVIDER_LAUNCHES: Readonly<Record<ModelProviderId, ModelProviderLaunch>> = {
+  local: { id: "local", args: [] },
+  deepseek: {
+    id: "deepseek",
+    apiKeyVariable: "DEEPSEEK_API_KEY",
+    args: [
+      "-c",
+      'model_provider="deepseek"',
+      "-c",
+      'model_providers.deepseek.name="DeepSeek"',
+      "-c",
+      'model_providers.deepseek.base_url="https://api.deepseek.com/v1"',
+      // The bundled Codex rejects `wire_api = "chat"` outright ("no longer
+      // supported, set wire_api = \"responses\""), and refuses to start at all,
+      // which surfaced as RUNTIME_START_FAILED. Only `responses` is accepted.
+      "-c",
+      'model_providers.deepseek.wire_api="responses"',
+      "-c",
+      'model_providers.deepseek.env_key="DEEPSEEK_API_KEY"',
+    ],
+  },
+  openai: {
+    id: "openai",
+    args: [
+      "-c",
+      'model_provider="whitelily_openai_http"',
+      "-c",
+      'model_providers.whitelily_openai_http.name="WhiteLilyHTTP"',
+      "-c",
+      'model_providers.whitelily_openai_http.base_url="https://chatgpt.com/backend-api/codex"',
+      "-c",
+      'model_providers.whitelily_openai_http.wire_api="responses"',
+      "-c",
+      "model_providers.whitelily_openai_http.requires_openai_auth=true",
+      "-c",
+      "model_providers.whitelily_openai_http.supports_websockets=false",
+    ],
+  },
+};
+
+export const DEFAULT_MODEL_PROVIDER: ModelProviderId = "deepseek";
+
+/**
+ * DeepSeek is the default so WhiteLily runs on a plain API key instead of a
+ * ChatGPT account. `WHITELILY_MODEL_PROVIDER=openai` keeps the account-bound
+ * ChatGPT transport available for an already signed-in installation.
+ */
+export function resolveModelProvider(environment: NodeJS.ProcessEnv): ModelProviderLaunch {
+  const requested = (environment[MODEL_PROVIDER_VARIABLE] ?? "").trim().toLowerCase();
+  if (requested === "") return MODEL_PROVIDER_LAUNCHES[DEFAULT_MODEL_PROVIDER];
+  if (requested === "deepseek") return MODEL_PROVIDER_LAUNCHES.deepseek;
+  if (requested === "local") return MODEL_PROVIDER_LAUNCHES.local;
+  if (requested === "openai" || requested === "chatgpt" || requested === "openai-http") {
+    return MODEL_PROVIDER_LAUNCHES.openai;
+  }
+  throw new Error(`unsupported WhiteLily model provider: ${requested}`);
+}
+
 export function createCodexAppServerSpawnSpec(
   platform: NodeJS.Platform,
   launch: string | CodexLaunchConfig,
   environment: NodeJS.ProcessEnv,
 ): CodexSpawnSpec {
   const executable = typeof launch === "string" ? launch : launch.executablePath;
+  const provider = resolveModelProvider(environment);
+  if (provider.id === "local") throw Error("Local inference cannot start a cloud server");
   const controlledEnvironment =
     typeof launch === "string"
       ? environment
@@ -201,7 +284,7 @@ export function createCodexAppServerSpawnSpec(
   return codexCommandSpec(
     platform,
     executable,
-    ["app-server", "--listen", "stdio://"],
+    [...provider.args, "app-server", "--listen", "stdio://"],
     controlledEnvironment,
   );
 }
@@ -716,6 +799,7 @@ export class JsonRpcProcess {
   private stopped = false;
   private closePromise: Promise<void> | undefined;
   private readonly requestTimeoutMs: number;
+  private requestHandler: JsonRpcRequestHandler | undefined;
 
   constructor(
     private readonly transport: JsonRpcLineTransport,
@@ -763,6 +847,14 @@ export class JsonRpcProcess {
     return () => this.notificationListeners.delete(listener);
   }
 
+  onRequest(handler: JsonRpcRequestHandler): () => void {
+    if (this.requestHandler) throw new Error("Codex app-server request handler is already set");
+    this.requestHandler = handler;
+    return () => {
+      if (this.requestHandler === handler) this.requestHandler = undefined;
+    };
+  }
+
   onExit(listener: (error: Error) => void): () => void {
     this.exitListeners.add(listener);
     return () => this.exitListeners.delete(listener);
@@ -790,6 +882,15 @@ export class JsonRpcProcess {
     } catch {
       return;
     }
+    if (
+      "id" in message &&
+      (typeof message.id === "string" || typeof message.id === "number") &&
+      "method" in message &&
+      typeof message.method === "string"
+    ) {
+      void this.answerServerRequest(message).catch(() => undefined);
+      return;
+    }
     if ("id" in message && typeof message.id === "number") {
       const pending = this.pending.get(message.id);
       if (!pending) return;
@@ -804,6 +905,33 @@ export class JsonRpcProcess {
     }
     if ("method" in message && typeof message.method === "string") {
       for (const listener of this.notificationListeners) listener(message);
+    }
+  }
+
+  private async answerServerRequest(request: JsonRpcServerRequest): Promise<void> {
+    const handler = this.requestHandler;
+    let response:
+      { id: JsonRpcRequestId; result: unknown } | { id: JsonRpcRequestId; error: unknown };
+    if (!handler) {
+      response = {
+        id: request.id,
+        error: { code: -32_601, message: "Method not found" },
+      };
+    } else {
+      try {
+        response = { id: request.id, result: await handler(request) };
+      } catch {
+        response = {
+          id: request.id,
+          error: { code: -32_603, message: "Internal error" },
+        };
+      }
+    }
+    if (this.stopped) return;
+    try {
+      this.transport.writeLine(JSON.stringify(response));
+    } catch (error) {
+      this.failAndClose(asError(error, "failed to write Codex app-server response"));
     }
   }
 

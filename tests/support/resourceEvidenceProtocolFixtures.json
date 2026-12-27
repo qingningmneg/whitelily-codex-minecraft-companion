@@ -1,0 +1,230 @@
+{
+  "requests": [
+    { "v": 1, "rid": "1", "kind": "hello" },
+    {
+      "v": 1,
+      "rid": "2",
+      "kind": "snapshot",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      }
+    },
+    {
+      "v": 1,
+      "rid": "3",
+      "kind": "begin",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "op": "1"
+    },
+    {
+      "v": 1,
+      "rid": "4",
+      "kind": "seal",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "op": "1"
+    },
+    {
+      "v": 1,
+      "rid": "9223372036854775807",
+      "kind": "cancel",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "op": "1"
+    }
+  ],
+  "responses": [
+    {
+      "v": 1,
+      "rid": "1",
+      "kind": "hello",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": "1",
+      "status": "ready",
+      "capabilities": { "inventory": true, "craftPickup": false }
+    },
+    {
+      "v": 1,
+      "rid": "2",
+      "kind": "snapshot",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": "2",
+      "status": "ready",
+      "inventory": {
+        "slots": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          { "name": "minecraft:wheat_seeds", "count": 5 },
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "menu": "inventory",
+        "grid": [null, null, null, null],
+        "cursor": null,
+        "complete": true
+      }
+    },
+    {
+      "v": 1,
+      "rid": "3",
+      "kind": "begin",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": "3",
+      "status": "ready",
+      "op": "1"
+    },
+    {
+      "v": 1,
+      "rid": "4",
+      "kind": "seal",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": "4",
+      "status": "ready",
+      "op": "1",
+      "inventory": {
+        "slots": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          { "name": "minecraft:bread", "count": 3 },
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "menu": "crafting",
+        "grid": [null, null, null, null, null, null, null, null, null],
+        "cursor": null,
+        "complete": true
+      },
+      "craft": {
+        "verified": true,
+        "takes": [{ "takeId": "1", "itemName": "minecraft:bread", "usableCount": 3 }]
+      }
+    },
+    {
+      "v": 1,
+      "rid": "5",
+      "kind": "cancel",
+      "epoch": {
+        "session": "11111111-1111-4111-8111-111111111111",
+        "world": "22222222-2222-4222-8222-222222222222"
+      },
+      "seq": "5",
+      "status": "ready",
+      "op": "2"
+    },
+    { "v": 1, "rid": "6", "kind": "hello", "status": "error", "reason": "wrong_session" }
+  ],
+  "invalidRequests": [
+    "{\"v\":0.99999999999999999,\"rid\":\"1\",\"kind\":\"hello\"}",
+    "{\"v\":1.0,\"rid\":\"1\",\"kind\":\"hello\"}",
+    "{\"v\":1e0,\"rid\":\"1\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"hello\",\"targetPlayer\":\"someone\"}",
+    "{\"v\":1,\"rid\":\"1\",\"r\\u0069d\":\"2\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"hello\"}{}",
+    "{\"v\":2,\"rid\":\"1\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"0\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"01\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"9223372036854775808\",\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":1,\"kind\":\"hello\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"seal\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"snapshot\",\"epoch\":{\"session\":\"bad\",\"world\":\"bad\"}}"
+  ],
+  "invalidNumericTokens": ["127.0000000000000001", "9007199254740990.5", "1.0", "1e0"],
+  "invalidResponses": [
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"snapshot\",\"status\":\"ready\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"hello\",\"status\":\"error\",\"reason\":\"arbitrary private data\"}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"hello\",\"status\":\"error\",\"reason\":\"wrong_session\",\"inventory\":{}}",
+    "{\"v\":1,\"rid\":\"1\",\"kind\":\"hello\",\"status\":\"error\",\"reason\":\"wrong_session\",\"seq\":\"1\"}"
+  ]
+}

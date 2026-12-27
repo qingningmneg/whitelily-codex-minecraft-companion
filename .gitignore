@@ -1,6 +1,7 @@
 node_modules/
 dist/
 build/
+.dev-child/
 apps/desktop/dist-renderer/
 coverage/
 /config.toml

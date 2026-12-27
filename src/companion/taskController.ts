@@ -1,25 +1,42 @@
 import {
+  allowedByRestrictions,
+  narrow,
+  type Restrictions,
+  type TaskConstraints,
+} from "./taskCorrections.js";
+import {
   effectiveTaskLimits,
   TaskControllerBudget,
   type TaskBudgetDecision,
+  type TaskBudgetSnapshot,
   type TaskConsumption,
   type TaskLease,
   type TaskLimits,
   type TaskStopReason,
 } from "../safety/taskBudget.js";
+import { resourceGoalSchema, type ResourceGoal } from "../resources/resourceTypes.js";
+import type { GameAction, Vec3 } from "../domain/types.js";
+import { checkWalkRoute, type WalkRouteDecision } from "../safety/walkRoute.js";
 
 export interface TaskDisclosure {
   goal: string;
+  goalMode?: "normal_harvest" | "clear_plot";
+  resourceGoal?: ResourceGoal;
   expectedActions: string[];
   limits: TaskLimits;
   stopCondition: string;
 }
 
 export interface ActiveTask {
+  constraints?: TaskConstraints;
   id: string;
   lease: TaskLease;
   disclosure: TaskDisclosure;
   startedAt: string;
+}
+
+export interface CompletedTaskHandoff {
+  readonly isCurrent: () => boolean;
 }
 
 export type TaskAuditEvent = "task_started" | "task_stopped";
@@ -36,7 +53,8 @@ export type TaskAuditData =
 export type TaskAuditCallback = (event: TaskAuditEvent, data: TaskAuditData) => void;
 
 export interface TaskControllerDependencies {
-  onTerminal?: (reason: TaskStopReason, forceCleanup: boolean) => void;
+  onLimitsChanged?: (task: ActiveTask) => void;
+  onTerminal?: (reason: TaskStopReason, forceCleanup: boolean, task: ActiveTask) => void;
   ownerIdentityRevision?: () => number;
   setTimer?: (callback: () => void, milliseconds: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
@@ -63,15 +81,20 @@ const taskStopReasons = new Set<TaskStopReason>([
   "world_changed",
   "owner_changed",
   "model_unavailable",
+  "model_changed",
   "process_exit",
 ]);
 
 export class TaskController {
+  private authorityEpoch = {};
   private activeTask: ActiveTask | undefined;
+  private completedTask:
+    { readonly lease: Readonly<TaskLease>; readonly handoff: CompletedTaskHandoff } | undefined;
   private activeOwnerIdentityRevision: number | undefined;
+  private inheritedBudget = false;
   private deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly terminalListeners = new Set<
-    (reason: TaskStopReason, forceCleanup: boolean) => void
+    (reason: TaskStopReason, forceCleanup: boolean, task: ActiveTask) => void
   >();
   private readonly setTimer: (
     callback: () => void,
@@ -98,10 +121,26 @@ export class TaskController {
     };
   }
 
-  start(disclosure: TaskDisclosure, requested?: Partial<TaskLimits>): ActiveTask {
+  start(
+    disclosure: TaskDisclosure,
+    requested?: Partial<TaskLimits>,
+    inherited?: TaskConstraints,
+  ): ActiveTask {
+    this.authorityEpoch = {};
+    this.completedTask = undefined;
     this.reconcileBudget();
     if (this.activeTask) throw new Error("a task is already active");
     const safeDisclosure = this.prepare(disclosure, requested);
+    if (inherited) {
+      const left = inherited.expiresAt - this.budget.currentTime();
+      if (left <= 0 || inherited.remaining.maxToolCalls <= 0) throw new Error("Task expired");
+      for (const key of taskLimitKeys)
+        safeDisclosure.limits[key] = Math.min(safeDisclosure.limits[key], inherited.remaining[key]);
+      safeDisclosure.limits.maxDurationMs = Math.min(safeDisclosure.limits.maxDurationMs, left);
+      safeDisclosure.expectedActions = safeDisclosure.expectedActions.filter((kind) =>
+        allowedByRestrictions(kind, inherited),
+      );
+    }
     const lease = this.budget.begin(safeDisclosure.limits);
     try {
       if (lease.id.trim().length === 0) throw new Error("task lease id is invalid");
@@ -116,7 +155,10 @@ export class TaskController {
         },
         startedAt: startedAt.toISOString(),
       };
+      if (inherited)
+        active.constraints = { ...inherited, remaining: { ...active.disclosure.limits } };
       this.activeTask = active;
+      this.inheritedBudget = inherited !== undefined;
       this.activeOwnerIdentityRevision = this.dependencies.ownerIdentityRevision?.();
       this.emitAudit("task_started", createTaskAuditData(active));
       this.scheduleDeadline(active);
@@ -125,6 +167,45 @@ export class TaskController {
       this.budget.invalidate("failed");
       throw error;
     }
+  }
+
+  /** Owner-only update to a live task. The caller has already verified the world and public ID. */
+  adjustTaskLimits(taskId: string, changes: Partial<TaskLimits>): TaskLimits {
+    this.reconcileBudget();
+    const active = this.activeTask;
+    if (!active || active.id !== taskId) throw new Error("task lease is invalid");
+    const previous = active.disclosure.limits;
+    const { limits, remainingMs } = this.budget.adjustLimits(
+      active.lease,
+      changes,
+      !this.inheritedBudget,
+    );
+    active.disclosure.limits = limits;
+    if (active.constraints) {
+      // Even an ordinary task carries a policy. Keep its action restrictions and scope;
+      // a resumed parent can only narrow the remainder inherited from the prior lease.
+      const updated = {
+        ...active.constraints,
+        expiresAt: active.lease.startedAt + limits.maxDurationMs,
+        remaining: { ...limits },
+      };
+      active.constraints = this.inheritedBudget ? narrow(active.constraints, updated) : updated;
+    }
+    if (limits.maxDurationMs !== previous.maxDurationMs) {
+      try {
+        this.clearDeadline();
+        this.scheduleDeadline(active, remainingMs);
+      } catch (error) {
+        this.finish("failed", false, true);
+        throw error;
+      }
+    }
+    try {
+      this.dependencies.onLimitsChanged?.(cloneActiveTask(active));
+    } catch {
+      // Projection and logging callbacks cannot revoke an accepted adjustment.
+    }
+    return { ...limits };
   }
 
   consume(input: Omit<TaskConsumption, "lease"> & { leaseId: string }): TaskBudgetDecision {
@@ -149,6 +230,9 @@ export class TaskController {
   }
 
   stop(reason: TaskStopReason): void {
+    this.authorityEpoch = {};
+    // Even an idle revocation must retire an earlier completion's handoff.
+    this.completedTask = undefined;
     this.reconcileBudget();
     if (!taskStopReasons.has(reason)) {
       this.finish("failed");
@@ -158,6 +242,8 @@ export class TaskController {
   }
 
   failClosed(): void {
+    this.authorityEpoch = {};
+    this.completedTask = undefined;
     this.reconcileBudget();
     this.finish("failed", false, true);
   }
@@ -165,6 +251,34 @@ export class TaskController {
   current(): ActiveTask | null {
     this.reconcileBudget();
     return this.activeTask ? cloneActiveTask(this.activeTask) : null;
+  }
+
+  /** Observes revocation even while idle; never creates a lease or resets a budget. */
+  captureAuthorityEpoch(): () => boolean {
+    this.reconcileBudget();
+    const captured = this.authorityEpoch;
+    return () => {
+      this.reconcileBudget();
+      return this.authorityEpoch === captured;
+    };
+  }
+
+  captureCompletedTaskHandoff(lease: Readonly<TaskLease>): CompletedTaskHandoff | undefined {
+    this.reconcileBudget();
+    const completed = this.completedTask;
+    if (
+      this.activeTask ||
+      !completed ||
+      completed.lease.id !== lease.id ||
+      completed.lease.startedAt !== lease.startedAt
+    ) {
+      return undefined;
+    }
+    return completed.handoff;
+  }
+
+  budgetSnapshot(): TaskBudgetSnapshot {
+    return this.budget.snapshot();
   }
 
   isLeaseLive(lease: TaskLease): boolean {
@@ -176,6 +290,44 @@ export class TaskController {
       active.lease.startedAt === lease.startedAt &&
       this.budget.isLeaseActive(lease)
     );
+  }
+
+  restrict(
+    lease: TaskLease,
+    sourceTurn: number,
+    policy: Restrictions,
+    newTotal?: number,
+  ): ActiveTask {
+    if (!this.isLeaseLive(lease)) throw new Error("Task lease is stale");
+    const active = this.activeTask!;
+    const constraints: TaskConstraints = {
+      goalId: active.constraints?.goalId ?? JSON.stringify([lease.id, lease.startedAt]),
+      sourceTurn,
+      ...policy,
+      expiresAt: lease.startedAt + active.disclosure.limits.maxDurationMs,
+      remaining: { ...active.disclosure.limits },
+    };
+    active.constraints = active.constraints ? narrow(active.constraints, constraints) : constraints;
+    active.disclosure.expectedActions = active.disclosure.expectedActions.filter((kind) =>
+      allowedByRestrictions(kind, active.constraints),
+    );
+    if (newTotal !== undefined) {
+      const original = active.disclosure.resourceGoal;
+      if (!original) throw new Error("Missing original resource goal");
+      active.disclosure.resourceGoal = resourceGoalSchema.parse({ ...original, count: newTotal });
+      active.disclosure.goal = original.itemName + " × " + newTotal;
+    }
+    return cloneActiveTask(active);
+  }
+
+  walkRoute(lease: TaskLease, action: GameAction, origin?: Vec3): WalkRouteDecision {
+    const destination = this.activeTask?.constraints?.walkDestination;
+    if (!destination) return "unrestricted";
+    return this.isLeaseLive(lease) ? checkWalkRoute(destination, action, origin) : "denied";
+  }
+
+  allowsTaskAction(lease: TaskLease, kind: string): boolean {
+    return this.isLeaseLive(lease) && allowedByRestrictions(kind, this.activeTask?.constraints);
   }
 
   reserveAdditionalTravel(lease: TaskLease, horizontalTravel: number): TaskBudgetDecision {
@@ -191,7 +343,9 @@ export class TaskController {
     return result;
   }
 
-  onTerminal(listener: (reason: TaskStopReason, forceCleanup: boolean) => void): () => void {
+  onTerminal(
+    listener: (reason: TaskStopReason, forceCleanup: boolean, task: ActiveTask) => void,
+  ): () => void {
     this.terminalListeners.add(listener);
     return () => this.terminalListeners.delete(listener);
   }
@@ -213,18 +367,31 @@ export class TaskController {
   ): void {
     const active = this.activeTask;
     if (!active) return;
+    this.authorityEpoch = {};
     this.activeTask = undefined;
     this.activeOwnerIdentityRevision = undefined;
+    this.inheritedBudget = false;
+    this.completedTask = undefined;
+    if (reason === "completed") {
+      const completed = Object.freeze({
+        lease: Object.freeze({ ...active.lease }),
+        handoff: Object.freeze({
+          isCurrent: () => this.completedTask === completed && this.activeTask === undefined,
+        }),
+      });
+      // Publish before any reentrant terminal observer; never restore it afterwards.
+      this.completedTask = completed;
+    }
     this.clearDeadline();
     if (!budgetAlreadyStopped) this.budget.invalidate(reason);
     try {
-      this.dependencies.onTerminal?.(reason, forceTerminalCleanup);
+      this.dependencies.onTerminal?.(reason, forceTerminalCleanup, cloneActiveTask(active));
     } catch {
       // Terminal observers cannot affect task lifecycle or lease invalidation.
     }
     for (const listener of this.terminalListeners) {
       try {
-        listener(reason, forceTerminalCleanup);
+        listener(reason, forceTerminalCleanup, cloneActiveTask(active));
       } catch {
         // Terminal observers cannot affect task lifecycle or lease invalidation.
       }
@@ -232,14 +399,17 @@ export class TaskController {
     this.emitAudit("task_stopped", createTaskAuditData(active, reason));
   }
 
-  private scheduleDeadline(active: ActiveTask): void {
+  private scheduleDeadline(
+    active: ActiveTask,
+    remainingMs = active.disclosure.limits.maxDurationMs,
+  ): void {
     const leaseId = active.lease.id;
     const timer = this.setTimer(() => {
       if (this.deadlineTimer !== timer) return;
       this.deadlineTimer = undefined;
       if (this.activeTask?.lease.id !== leaseId) return;
       this.finish("timeout");
-    }, active.disclosure.limits.maxDurationMs);
+    }, remainingMs);
     this.deadlineTimer = timer;
     (timer as ReturnType<typeof setTimeout> & { unref?: () => void }).unref?.();
   }
@@ -276,8 +446,26 @@ function cloneAndValidateDisclosure(input: TaskDisclosure): TaskDisclosure {
     throw new Error("task expected action labels must be non-empty strings");
   }
   const limits = cloneAndValidateLimits(candidate.limits as TaskLimits);
+  const resourceGoal =
+    candidate.resourceGoal === undefined
+      ? undefined
+      : resourceGoalSchema.parse(candidate.resourceGoal);
+  if (
+    resourceGoal &&
+    (!expectedActions.includes("get_inventory") ||
+      (resourceGoal.origin === "self_craft" && !expectedActions.includes("craft_item")))
+  )
+    throw new Error("resource goal authority is invalid");
+  if (
+    candidate.goalMode !== undefined &&
+    candidate.goalMode !== "normal_harvest" &&
+    candidate.goalMode !== "clear_plot"
+  )
+    throw new Error("task goal mode is invalid");
   return {
     goal,
+    ...(resourceGoal === undefined ? {} : { resourceGoal }),
+    ...(candidate.goalMode === undefined ? {} : { goalMode: candidate.goalMode }),
     expectedActions: expectedActions as string[],
     limits,
     stopCondition,
@@ -339,9 +527,14 @@ function isConsumptionInput(input: unknown): input is TaskControllerConsumption 
 function cloneActiveTask(task: ActiveTask): ActiveTask {
   return {
     id: task.id,
+    ...(task.constraints ? { constraints: structuredClone(task.constraints) } : {}),
     lease: { ...task.lease },
     disclosure: {
       goal: task.disclosure.goal,
+      ...(task.disclosure.resourceGoal === undefined
+        ? {}
+        : { resourceGoal: { ...task.disclosure.resourceGoal } }),
+      ...(task.disclosure.goalMode === undefined ? {} : { goalMode: task.disclosure.goalMode }),
       expectedActions: [...task.disclosure.expectedActions],
       limits: { ...task.disclosure.limits },
       stopCondition: task.disclosure.stopCondition,

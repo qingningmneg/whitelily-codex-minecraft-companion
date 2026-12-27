@@ -18,13 +18,17 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+          cache: gradle
       - run: npm ci
       - run: npm run format:check
       - run: npm run typecheck
+      - run: npm run minecraft-components:prepare
       - run: npm run desktop:prepare
-      # The archive tests spawn Windows PowerShell and must inherit its module path.
       - run: npm test -- --no-file-parallelism
-        shell: powershell
       - run: npm run build
-      - shell: powershell
+      - shell: pwsh
         run: ./scripts/release-check.ps1 -SkipInstall

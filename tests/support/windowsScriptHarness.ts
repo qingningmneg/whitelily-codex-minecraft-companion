@@ -624,6 +624,7 @@ export async function runWindowsScriptFixture(
       WHITELILY_TEST_CODEX_EXIT: String(options.codexExitCode ?? 0),
       WHITELILY_TEST_CONFIG_VALID: options.configValid === false ? "0" : "1",
       WHITELILY_TEST_DROP_OWNERSHIP_AFTER_MARKER: options.dropOwnershipAfterMarker ? "1" : "0",
+      WHITELILY_TEST_MCP_PORT: "0",
       WHITELILY_TEST_WINDOWS_BUILD:
         options.windowsBuild === undefined ? "" : String(options.windowsBuild),
     };

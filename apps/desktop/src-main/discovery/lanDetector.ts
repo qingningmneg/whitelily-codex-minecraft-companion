@@ -1,5 +1,9 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
+  FIXED_PROBE_TIMEOUT_MS,
+  isValidListenerCreatedAt,
+  runFixedJavaIdentityProbe,
+  type Pcl2ProbeDiagnosticCode,
   runFixedJavaListenerProbe,
   type FixedJavaListenerProbeResult,
   type JavaListenerProbeRecord,
@@ -33,7 +37,14 @@ export interface ConfirmedLanSession {
   readonly confirmedAt: number;
 }
 
+type MonitorDiagnostic = (
+  event: "LAN_PROBE_RETRY" | "LAN_PROBE_FAILED" | "LAN_LISTENER_CHANGED",
+  code?: Pcl2ProbeDiagnosticCode,
+) => void;
+
 export interface LanDetectorOptions {
+  readonly identityProbe?: (timeoutMs: number) => Promise<FixedJavaListenerProbeResult>;
+  readonly diagnostic?: MonitorDiagnostic;
   readonly probe?: () => Promise<FixedJavaListenerProbeResult>;
   readonly now?: () => number;
   readonly idFactory?: () => string;
@@ -44,6 +55,8 @@ const CONFIRMATION_PROOF_TTL_MS = 10_000;
 
 export class LanDetector {
   readonly #probe: () => Promise<FixedJavaListenerProbeResult>;
+  readonly #identityProbe: (timeoutMs: number) => Promise<FixedJavaListenerProbeResult>;
+  readonly #diagnostic: MonitorDiagnostic;
   readonly #now: () => number;
   readonly #nonceFactory: () => string;
   readonly #store: LanCandidateStore;
@@ -53,6 +66,14 @@ export class LanDetector {
 
   constructor(options: LanDetectorOptions = {}) {
     this.#probe = options.probe ?? runFixedJavaListenerProbe;
+    this.#identityProbe = options.identityProbe ?? options.probe ?? runFixedJavaIdentityProbe;
+    this.#diagnostic = (...args) => {
+      try {
+        options.diagnostic?.(...args);
+      } catch {
+        // Diagnostics cannot prevent revocation or prolong the verification budget.
+      }
+    };
     this.#now = options.now ?? Date.now;
     this.#nonceFactory =
       options.nonceFactory ?? (() => `proof_${randomBytes(18).toString("base64url")}`);
@@ -73,7 +94,10 @@ export class LanDetector {
 
   confirmLanCandidate(
     candidateId: string,
-    applyProof: (proof: ConfirmedConnectionProof) => Promise<ConfiguredConnectionResult>,
+    applyProof: (
+      proof: ConfirmedConnectionProof,
+      lanSessionFingerprint?: string,
+    ) => Promise<ConfiguredConnectionResult>,
   ): Promise<ConfirmedLanSession> {
     return this.#serialize(async () => {
       this.#assertRunning();
@@ -102,7 +126,9 @@ export class LanDetector {
         issuedAt,
         expiresAt: Math.min(consumed.expiresAt, issuedAt + CONFIRMATION_PROOF_TTL_MS),
       });
-      const configured = await applyProof(proof);
+      const configured = current.listenerFingerprint
+        ? await applyProof(proof, current.listenerFingerprint)
+        : await applyProof(proof);
       this.#assertRunning();
       if (
         configured.status !== "configured" ||
@@ -130,16 +156,74 @@ export class LanDetector {
       this.#assertRunning();
       const confirmed = this.#confirmedObservation;
       if (!confirmed) return false;
-      const observations = normalizeProbeRecords((await this.#probe()).records);
+      const deadline = performance.now() + FIXED_PROBE_TIMEOUT_MS;
+      let result = await this.#readIdentity(FIXED_PROBE_TIMEOUT_MS);
       this.#assertRunning();
-      const valid = observations.some((observation) =>
-        isSameLanObservation(observation, confirmed),
-      );
-      if (!valid) {
-        this.#confirmedObservation = undefined;
-        this.#store.clear();
+      const code = result?.diagnostic?.code;
+      // A successful but different observation is final. An early transport error can
+      // be retried only if the original socket had a verifiable creation time.
+      if (
+        confirmed.listenerFingerprint &&
+        result?.records.length === 0 &&
+        (code === "PROBE_FAILED" || code === "TIMED_OUT") &&
+        performance.now() < deadline
+      ) {
+        this.#diagnostic("LAN_PROBE_RETRY", code);
+        result = await this.#readIdentity(Math.floor(deadline - performance.now()));
+        this.#assertRunning();
       }
-      return valid;
+      if (
+        result &&
+        !result.diagnostic &&
+        performance.now() < deadline &&
+        normalizeProbeRecords(result.records).some((observation) =>
+          isSameLanObservation(observation, confirmed),
+        )
+      )
+        return true;
+
+      this.#confirmedObservation = undefined;
+      this.#store.clear();
+      if (!result || result.diagnostic)
+        this.#diagnostic("LAN_PROBE_FAILED", result?.diagnostic?.code ?? "PROBE_FAILED");
+      else if (performance.now() >= deadline) this.#diagnostic("LAN_PROBE_FAILED", "TIMED_OUT");
+      else this.#diagnostic("LAN_LISTENER_CHANGED");
+      return false;
+    });
+  }
+
+  async #readIdentity(timeoutMs: number): Promise<FixedJavaListenerProbeResult | undefined> {
+    const timeout = { records: [], diagnostic: { code: "TIMED_OUT" } } as const;
+    if (timeoutMs < 1) return timeout;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        new Promise<FixedJavaListenerProbeResult>((resolve) => {
+          timer = setTimeout(() => resolve(timeout), timeoutMs);
+        }),
+        this.#identityProbe(timeoutMs),
+      ]);
+    } catch {
+      // Only classified transient failures are eligible for a second probe.
+      return undefined;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Main-process-only, non-consuming authority for component inspection. */
+  inspectCandidate(candidateId: string): Promise<JavaSession> {
+    return this.#serialize(async () => {
+      this.#assertRunning();
+      const candidate = this.#store.resolve(candidateId);
+      if (!candidate) throw new Error("LAN_CANDIDATE_EXPIRED");
+      const current = normalizeProbeRecords((await this.#probe()).records).find(
+        (observation) =>
+          isSameLanObservation(observation, candidate) && observation.version === candidate.version,
+      );
+      this.#assertRunning();
+      if (!current) throw new Error("LAN_CANDIDATE_CHANGED");
+      return javaSession(current);
     });
   }
 
@@ -148,7 +232,7 @@ export class LanDetector {
     return this.#store.isCurrentConfirmedProof(proof);
   }
 
-  redeemConfirmedProof(proof: ConfirmedConnectionProof): Promise<Readonly<LanObservation>> {
+  redeemConfirmedProof(proof: ConfirmedConnectionProof): Promise<JavaSession> {
     return this.#serialize(async () => {
       this.#assertRunning();
       const retained = this.#store.currentConfirmedObservation(proof);
@@ -164,7 +248,7 @@ export class LanDetector {
       if (!this.#store.redeemCurrentConfirmedProof(proof)) {
         throw new Error("LAN_CONFIRMATION_FAILED");
       }
-      return Object.freeze({ ...current });
+      return javaSession(current);
     });
   }
 
@@ -194,6 +278,12 @@ export class LanDetector {
   }
 }
 
+type JavaSession = Omit<LanObservation, "listenerFingerprint">;
+
+function javaSession({ port, pid, processStartedAt, version }: LanObservation): JavaSession {
+  return Object.freeze({ port, pid, processStartedAt, version });
+}
+
 function normalizeProbeRecords(
   records: readonly JavaListenerProbeRecord[],
 ): readonly LanObservation[] {
@@ -217,11 +307,29 @@ function normalizeProbeRecords(
     ) {
       continue;
     }
+    // One JVM can reopen the same port for a different world. Without a
+    // listener creation time, the connection cannot authorize position reuse.
+    const listenerFingerprint = isValidListenerCreatedAt(
+      record.listenerCreatedAt,
+      record.processStartedAt,
+    )
+      ? createHash("sha256")
+          .update(
+            JSON.stringify([
+              record.pid,
+              record.processStartedAt,
+              record.localPort,
+              record.listenerCreatedAt,
+            ]),
+          )
+          .digest("base64url")
+      : undefined;
     observations.push(
       Object.freeze({
         port: record.localPort,
         pid: record.pid,
         processStartedAt: record.processStartedAt,
+        ...(listenerFingerprint ? { listenerFingerprint } : {}),
         version: record.version === "1.21.5" ? record.version : "unknown",
       }),
     );

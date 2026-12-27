@@ -5,10 +5,15 @@ import { createHash, randomUUID } from "node:crypto";
 import { Transform } from "node:stream";
 import {
   createDiagnosticEntries,
+  DIAGNOSTIC_RELEASE,
+  diagnosticIssueSchema,
+  type DiagnosticIssue,
   DIAGNOSTIC_OMISSIONS,
+  snapshotDiagnosticActionCapability,
   type DiagnosticEntry,
   type DiagnosticPreview,
 } from "./diagnosticManifest.js";
+import type { RuntimeSnapshot } from "../runtime/runtimeEvents.js";
 
 export const DIAGNOSTIC_PREVIEW_TTL_MS = 10 * 60 * 1_000;
 export const MAX_DIAGNOSTIC_ARCHIVE_BYTES = 4 * 1024 * 1024;
@@ -86,26 +91,27 @@ export class DiagnosticExporter {
     };
   }
 
-  async preview(): Promise<DiagnosticPreview> {
+  async preview(
+    actions: RuntimeSnapshot["actions"] = null,
+    lastError: RuntimeSnapshot["lastError"] = null,
+    issue?: DiagnosticIssue,
+  ): Promise<DiagnosticPreview> {
+    const reported = diagnosticIssueSchema.optional().parse(issue);
+    const actionCapability = snapshotDiagnosticActionCapability(actions, lastError);
     await this.#releaseRetained();
     const exportId = this.#createExportId();
     if (!exportIdPattern.test(exportId)) throw new Error("diagnostic export id is invalid");
     const logsIdentity = await inspectTrustedKnownDirectory(this.#dataRoot, this.#logsRoot);
     const entries = createDiagnosticEntries({
       ...this.#metadata,
+      ...(reported ? { issue: reported } : {}),
+      capturedAt: new Date(this.#now()).toISOString(),
+      actions: actionCapability,
       appLog: logsIdentity
-        ? await readKnownRegularFile(
-            join(this.#logsRoot, "companion.log"),
-            MAX_LOG_BYTES,
-            logsIdentity,
-          )
+        ? await readRecentLog(join(this.#logsRoot, "companion.log"), logsIdentity)
         : "",
       auditLog: logsIdentity
-        ? await readKnownRegularFile(
-            join(this.#logsRoot, "audit.jsonl"),
-            MAX_LOG_BYTES,
-            logsIdentity,
-          )
+        ? await readRecentLog(join(this.#logsRoot, "audit.jsonl"), logsIdentity)
         : "",
     });
     this.#active = {
@@ -114,7 +120,9 @@ export class DiagnosticExporter {
       entries,
     };
     return Object.freeze({
+      release: DIAGNOSTIC_RELEASE,
       exportId,
+      actionCapability,
       files: entries.map((entry) =>
         Object.freeze({
           logicalName: entry.logicalName,
@@ -285,6 +293,16 @@ function normalizePath(value: string): string {
   return resolve(value).toLocaleLowerCase("en-US");
 }
 
+async function readRecentLog(path: string, parent: TrustedKnownDirectoryIdentity): Promise<string> {
+  const current = await readKnownRegularFile(path, MAX_LOG_BYTES, parent);
+  // Include the preceding generation after rotation without expanding the
+  // byte budget. Never traverse the directory or accept a user-supplied path.
+  const remaining = MAX_LOG_BYTES - Buffer.byteLength(current);
+  if (remaining <= 0 || current.startsWith('{"truncated":true}\n')) return current;
+  const previous = await readKnownRegularFile(path + ".1", remaining, parent);
+  return previous && !previous.endsWith("\n") ? previous + "\n" + current : previous + current;
+}
+
 async function readKnownRegularFile(
   path: string,
   maxBytes: number,
@@ -318,9 +336,21 @@ async function readKnownRegularFile(
     ) {
       return "";
     }
-    const length = Math.min(opened.size, maxBytes);
+    // Read one extra byte so an exact newline boundary retains its first full
+    // record. Drop any leading UTF-8 fragment before decoding or parsing it.
+    const length = Math.min(opened.size, maxBytes + 1);
     const buffer = Buffer.alloc(length);
-    const { bytesRead } = await handle.read(buffer, 0, length, 0);
+    let bytesRead = 0;
+    while (bytesRead < length) {
+      const part = await handle.read(
+        buffer,
+        bytesRead,
+        length - bytesRead,
+        opened.size - length + bytesRead,
+      );
+      if (!part.bytesRead) return "";
+      bytesRead += part.bytesRead;
+    }
     const after = await lstat(path);
     if (
       !after.isFile() ||
@@ -338,8 +368,11 @@ async function readKnownRegularFile(
     ) {
       return "";
     }
-    const value = buffer.subarray(0, bytesRead).toString("utf8");
-    return opened.size > maxBytes ? `${value}\n{"truncated":true}\n` : value;
+    if (opened.size <= maxBytes) return buffer.toString("utf8");
+    const newline = buffer.indexOf(10);
+    return (
+      '{"truncated":true}\n' + (newline < 0 ? "" : buffer.subarray(newline + 1).toString("utf8"))
+    );
   } finally {
     await handle.close();
   }

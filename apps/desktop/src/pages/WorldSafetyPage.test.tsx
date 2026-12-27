@@ -48,16 +48,31 @@ function api(overrides: Partial<WhiteLilyAppApi> = {}): WhiteLilyAppApi {
 describe("WorldSafetyPage", () => {
   afterEach(cleanup);
 
+  it("places private legacy review inside world and safety without changing its world or safety settings", async () => {
+    const value = api({
+      previewLegacyMaintenance: vi.fn(async () => ({ status: "empty" as const })),
+      commitLegacyMaintenance: vi.fn(),
+      cancelLegacyMaintenance: vi.fn(async () => ({ cancelled: true as const })),
+      subscribeRuntime: () => () => undefined,
+    });
+    render(<WorldSafetyPage api={value} locale="en" ownerIdentity={liveOwner} />);
+    expect(await screen.findByRole("heading", { name: "Legacy crop obligations" })).toBeTruthy();
+    expect(await screen.findByText("No legacy obligations need review.")).toBeTruthy();
+    expect(value.commitLegacyMaintenance).not.toHaveBeenCalled();
+    expect(value.updateSafetyProfile).not.toHaveBeenCalled();
+    expect(value.bindConfirmedWorld).not.toHaveBeenCalled();
+  });
+
   it("shows only the confirmed bound world, immutable hard caps, and permanent denies", async () => {
     render(<WorldSafetyPage api={api()} locale="en" ownerIdentity={liveOwner} />);
 
     expect(await screen.findByText("Creative test world")).toBeTruthy();
     expect(screen.getByText("Owner: LiveExactOwner")).toBeTruthy();
     expect(screen.queryByText("Owner: Owner")).toBeNull();
-    expect(screen.getByText("64 tool calls")).toBeTruthy();
+    expect(screen.getByText("128 tool calls")).toBeTruthy();
     expect(screen.getByText("256 block changes")).toBeTruthy();
     expect(screen.getByText("1,024 blocks travel")).toBeTruthy();
-    expect(screen.getByText("10 minutes")).toBeTruthy();
+    expect(screen.getByText("20 minutes")).toBeTruthy();
     expect(
       screen.getByText(/TNT, lava, and destructive fire are permanently denied/i),
     ).toBeTruthy();
@@ -109,7 +124,7 @@ describe("WorldSafetyPage", () => {
 
     await userEvent.click(
       await screen.findByRole("button", {
-        name: /Confirm and connect: port 25565, Minecraft 1\.21\.5/,
+        name: "Confirm and connect to this candidate",
       }),
     );
     expect(confirmLanCandidate).toHaveBeenCalledWith("lan_candidate_1234");

@@ -3,6 +3,9 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import type { AtomicJsonFileIo } from "../storage/atomicJsonFile.js";
 import { DocumentStore, type DocumentEnvelope } from "../storage/documentStore.js";
+import type { TrustedSaveIdentity } from "../minecraft/resourceEvidenceClient.js";
+import { assertTrustedSaveIdentity } from "../minecraft/resourceEvidenceClient.js";
+import { deriveSaveProfileId } from "./saveIdentity.js";
 import {
   safetyPresetSchema,
   worldProfileSchema,
@@ -72,6 +75,7 @@ export function fingerprintConfirmedWorld(
 }
 
 export class WorldProfileStore {
+  readonly #usedIdentities = new WeakSet<object>();
   readonly #documents: DocumentStore<WorldProfile | null>;
   readonly #now: () => number;
   readonly #createId: () => string;
@@ -128,6 +132,33 @@ export class WorldProfileStore {
     if (!candidateFingerprint.success) return false;
     const profile = (await this.read()).value;
     return profile !== null && profile.instanceFingerprint === candidateFingerprint.data;
+  }
+
+  /** Private authenticated startup handoff. Persisted identity alone is never live authority. */
+  async activateSaveIdentity(
+    expectedRevision: number,
+    expectedProfileId: string,
+    identity: TrustedSaveIdentity,
+    assertCurrent: () => void,
+  ): Promise<DocumentEnvelope<WorldProfile>> {
+    const assertAdmission = () => {
+      assertTrustedSaveIdentity(identity);
+      assertCurrent();
+    };
+    const envelope = await this.#documents.update(
+      expectedRevision,
+      (current) => {
+        assertAdmission();
+        if (!current || current.id !== expectedProfileId || this.#usedIdentities.has(identity))
+          throw new Error("SAVE_IDENTITY_STALE");
+        this.#usedIdentities.add(identity);
+        return { ...current, id: deriveSaveProfileId(identity) };
+      },
+      { beforeCommit: assertAdmission },
+    );
+    assertAdmission();
+    if (!envelope.value) throw new Error("SAVE_IDENTITY_STALE");
+    return { ...envelope, value: envelope.value };
   }
 
   async #createBoundProfile(binding: ConfirmedWorldBinding, label: string): Promise<WorldProfile> {

@@ -1,11 +1,17 @@
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { execFile } from "node:child_process";
+import type { ExecFileException } from "node:child_process";
 import { request } from "node:http";
 import { connect } from "node:net";
 import type { Socket } from "node:net";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import type { WorldSnapshot } from "../../src/domain/types.js";
+import { verifyMinecraftMcp } from "../../src/mcp/mcpReadiness.js";
 import { startMcpServer, type RunningMcpServer } from "../../src/mcp/mcpServer.js";
+import { MINECRAFT_TOOL_NAMES } from "../../src/mcp/toolRegistry.js";
 import { createToolRegistryHarness } from "../support/toolRegistryHarness.js";
 
 interface RawResponse {
@@ -92,6 +98,61 @@ describe("loopback MCP server", () => {
 
   afterEach(async () => {
     await Promise.all(running.splice(0).map((server) => server.stop()));
+  });
+
+  it("keeps serving after trailing bytes reach a completed compressed JSON frame", async () => {
+    const result = await promisify(execFile)(
+      process.execPath,
+      [
+        "--import",
+        "tsx",
+        fileURLToPath(new URL("../support/mcpCompressionProbe.ts", import.meta.url)),
+      ],
+      {
+        cwd: fileURLToPath(new URL("../../", import.meta.url)),
+        windowsHide: true,
+        timeout: 10_000,
+        maxBuffer: 64 * 1024,
+      },
+    ).catch((error: ExecFileException & { stdout?: string; stderr?: string }) => {
+      throw new Error(
+        `MCP compression probe failed: ${JSON.stringify({
+          code: error.code,
+          signal: error.signal,
+          killed: error.killed,
+          stdout: error.stdout,
+          stderr: error.stderr,
+        })}`,
+        { cause: error },
+      );
+    });
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toEqual({ status: 200, ready: true, physicalCalls: 0 });
+  }, 15_000);
+
+  it("passes an independent exact-catalog readiness probe without executing tools", async () => {
+    const harness = createToolRegistryHarness();
+    const server = await startMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      dependencies: harness.dependencies,
+    });
+    running.push(server);
+
+    await expect(
+      verifyMinecraftMcp({
+        url: server.url,
+        expectedToolNames: MINECRAFT_TOOL_NAMES,
+        timeoutMs: 1_000,
+      }),
+    ).resolves.toEqual({
+      state: "ready",
+      listening: true,
+      discoveredToolCount: MINECRAFT_TOOL_NAMES.length,
+      errorCode: null,
+    });
+    expect(harness.minecraft.calls).toEqual([]);
+    expect(harness.budget.snapshot().totalCalls).toBe(0);
   });
 
   it("serves the reviewed registry over a real stateless MCP client", async () => {
@@ -247,6 +308,26 @@ describe("loopback MCP server", () => {
       dependencies: harness.dependencies,
     });
     await replacement.stop();
+  });
+
+  it("publishes a closed signal only after the listening server closes", async () => {
+    const harness = createToolRegistryHarness();
+    const server = await startMcpServer({
+      host: "127.0.0.1",
+      port: 0,
+      dependencies: harness.dependencies,
+    });
+    let closed = false;
+    void server.closed.then(() => {
+      closed = true;
+    });
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(closed).toBe(false);
+
+    await server.stop();
+    await server.closed;
+    expect(closed).toBe(true);
   });
 
   it("waits for an active stateless transport to close during stop", async () => {

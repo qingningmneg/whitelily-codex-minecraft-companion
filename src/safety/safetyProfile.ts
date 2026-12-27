@@ -1,5 +1,6 @@
 import { HARD_TASK_LIMITS, effectiveTaskLimits, type TaskLimits } from "./taskBudget.js";
 import { safetyPresetSchema, type SafetyPreset } from "./safetyPreset.js";
+import type { SaveIdentityAuthority } from "../minecraft/resourceEvidenceClient.js";
 
 export { safetyPresetSchema } from "./safetyPreset.js";
 export type { SafetyPreset } from "./safetyPreset.js";
@@ -10,6 +11,10 @@ export interface EffectiveSafetyProfile {
 }
 
 export interface RuntimeSafetyConfiguration {
+  /** Private callback from child ownership, never serialized to renderer or model. */
+  readonly activateSaveIdentity?: (authority: SaveIdentityAuthority) => Promise<string>;
+  /** Carried only by the existing confirmed child-world binding, never renderer/model input. */
+  readonly resourceWorldId?: string;
   readonly requestedPreset?: SafetyPreset;
   readonly compatibilityVerified: boolean;
 }

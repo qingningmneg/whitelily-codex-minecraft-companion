@@ -1,11 +1,16 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   TaskController,
+  type ActiveTask,
   type TaskAuditCallback,
   type TaskDisclosure,
 } from "../../src/companion/taskController.js";
 import { TurnToolBudget } from "../../src/mcp/toolBudget.js";
-import { HARD_TASK_LIMITS, TaskControllerBudget } from "../../src/safety/taskBudget.js";
+import {
+  HARD_TASK_LIMITS,
+  TaskControllerBudget,
+  type TaskStopReason,
+} from "../../src/safety/taskBudget.js";
 
 const disclosure: TaskDisclosure = {
   goal: "collect four oak logs",
@@ -40,8 +45,273 @@ function fixedController(audit?: TaskAuditCallback): TaskController {
 }
 
 describe("TaskController", () => {
+  it("idle→task→idle cannot revive a captured epoch even when lease strings and time repeat", () => {
+    const controller = fixedController();
+    const before = controller.budgetSnapshot();
+    const current = controller.captureAuthorityEpoch();
+    expect(current()).toBe(true);
+    expect(controller.budgetSnapshot()).toEqual(before);
+    controller.start(disclosure);
+    controller.stop("completed");
+    expect(controller.current()).toBeNull();
+    expect(current()).toBe(false);
+    const after = controller.captureAuthorityEpoch();
+    controller.start(disclosure);
+    controller.stop("completed");
+    expect(after()).toBe(false);
+  });
+
+  it.each(["stop", "failClosed"])(
+    "idle %s revokes an epoch without beginning a lease or resetting any budget",
+    (operation) => {
+      const controller = fixedController();
+      const before = controller.budgetSnapshot();
+      const current = controller.captureAuthorityEpoch();
+      if (operation === "stop") controller.stop("owner_stop");
+      else controller.failClosed();
+      expect(current()).toBe(false);
+      expect(controller.current()).toBeNull();
+      expect(controller.budgetSnapshot()).toEqual(before);
+    },
+  );
+  describe("completed task handoff", () => {
+    it("captures only the exact completed lease and retires its guard on a fresh start", () => {
+      const controller = fixedController();
+      const task = controller.start(disclosure);
+      expect(controller.captureCompletedTaskHandoff(task.lease)).toBeUndefined();
+      controller.stop("completed");
+      expect(
+        controller.captureCompletedTaskHandoff({ ...task.lease, id: "other-task" }),
+      ).toBeUndefined();
+      expect(
+        controller.captureCompletedTaskHandoff({ ...task.lease, startedAt: 1 }),
+      ).toBeUndefined();
+      const handoff = controller.captureCompletedTaskHandoff(task.lease);
+      expect(handoff?.isCurrent()).toBe(true);
+      expect(controller.captureCompletedTaskHandoff(task.lease)).toBe(handoff);
+      controller.start(disclosure);
+      expect(handoff?.isCurrent()).toBe(false);
+      controller.stop("completed");
+      // Equal timestamp/id fixtures must not revive the old completion object.
+      expect(handoff?.isCurrent()).toBe(false);
+      expect(controller.captureCompletedTaskHandoff(task.lease)).not.toBe(handoff);
+    });
+
+    it.each<TaskStopReason>([
+      "failed",
+      "timeout",
+      "budget_exhausted",
+      "owner_stop",
+      "emergency_stop",
+      "disconnect",
+      "world_changed",
+      "owner_changed",
+      "model_unavailable",
+      "model_changed",
+      "process_exit",
+    ])("never offers a fresh handoff after %s", (reason) => {
+      const controller = fixedController();
+      const task = controller.start(disclosure);
+      controller.stop(reason);
+      expect(controller.captureCompletedTaskHandoff(task.lease)).toBeUndefined();
+    });
+
+    it.each(["stop", "failClosed", "invalid stop", "invalid start"])(
+      "retires completion on an idle %s without emitting a fictitious terminal event",
+      (operation) => {
+        const audit = vi.fn();
+        const controller = fixedController(audit);
+        const task = controller.start(disclosure);
+        controller.stop("completed");
+        const handoff = controller.captureCompletedTaskHandoff(task.lease);
+        if (operation === "stop") controller.stop("owner_stop");
+        else if (operation === "failClosed") controller.failClosed();
+        else if (operation === "invalid stop") {
+          expect(() => controller.stop("unknown" as TaskStopReason)).toThrow();
+        } else {
+          expect(() => controller.start({ ...disclosure, goal: "" })).toThrow();
+        }
+        expect(handoff?.isCurrent()).toBe(false);
+        expect(controller.captureCompletedTaskHandoff(task.lease)).toBeUndefined();
+        expect(audit.mock.calls.map(([event]) => event)).toEqual(["task_started", "task_stopped"]);
+      },
+    );
+
+    it("cannot resurrect completion after a synchronous terminal listener revokes it", () => {
+      const controller = fixedController();
+      controller.onTerminal(() => controller.stop("owner_stop"));
+      const task = controller.start(disclosure);
+      controller.stop("completed");
+      expect(controller.captureCompletedTaskHandoff(task.lease)).toBeUndefined();
+    });
+  });
+
+  it("retains only a validated high-level resource goal across disclosure clones", () => {
+    const controller = fixedController();
+    const resourceGoal = {
+      itemName: "bread",
+      count: 3,
+      origin: "self_craft",
+      maintenance: "restore_crop",
+    } as const;
+    const task = controller.start({
+      ...disclosure,
+      resourceGoal,
+      expectedActions: ["get_inventory", "craft_item"],
+    } as TaskDisclosure);
+    expect(task.disclosure).toMatchObject({ resourceGoal });
+    Object.assign(task.disclosure.resourceGoal!, { count: 4 });
+    expect(controller.current()?.disclosure).toMatchObject({ resourceGoal: { count: 3 } });
+    controller.stop("owner_stop");
+    expect(() =>
+      controller.start({
+        ...disclosure,
+        resourceGoal: { ...resourceGoal, action: "craft_item" },
+      } as unknown as TaskDisclosure),
+    ).toThrow();
+  });
+  it("preserves an internal clear_plot mode through validated disclosure clones", () => {
+    const controller = fixedController();
+    const active = controller.start({
+      ...disclosure,
+      expectedActions: ["harvest_crop"],
+      goalMode: "clear_plot",
+    } as TaskDisclosure);
+    expect(active.disclosure).toMatchObject({ goalMode: "clear_plot" });
+    expect(controller.current()?.disclosure).toMatchObject({ goalMode: "clear_plot" });
+    controller.stop("owner_stop");
+    expect(() =>
+      controller.start({ ...disclosure, goalMode: "made-up" } as unknown as TaskDisclosure),
+    ).toThrow();
+  });
   afterEach(() => {
     vi.useRealTimers();
+  });
+
+  describe("adjustTaskLimits", () => {
+    it("updates an open tool turn and both projections without broadening the allowed actions", () => {
+      const audit = vi.fn<TaskAuditCallback>();
+      const budget = new TaskControllerBudget({ now: () => 100 });
+      const observed = vi.fn();
+      const onLimitsChanged = (task: ActiveTask) => {
+        observed({ ...task.disclosure.limits }, budget.snapshot().limits);
+        task.disclosure.limits.maxToolCalls = 88;
+        throw new Error("observer failure");
+      };
+      const controller = new TaskController(budget, audit, { onLimitsChanged });
+      const task = controller.start(disclosure, { maxToolCalls: 1, maxDurationMs: 3_000 });
+      const policy = { noHarvest: true, walkOnly: true, walkDestination: { x: 1, y: 2, z: 3 } };
+      const restricted = controller.restrict(task.lease, 7, policy);
+      const turn = new TurnToolBudget(budget);
+      const turnId = turn.begin(task.lease, { allowedActions: ["get_state"] });
+      expect(turn.consume("get_state", turnId).ok).toBe(true);
+      const limits = controller.adjustTaskLimits(task.id, {
+        maxToolCalls: 2,
+        maxDurationMs: 6_000,
+      });
+      const expected = { ...limits };
+      limits.maxToolCalls = 99;
+      expect(observed.mock.calls).toEqual([[expected, expected]]);
+      expect(controller.current()).toEqual({
+        ...restricted,
+        disclosure: { ...restricted.disclosure, limits: expected },
+        constraints: { ...restricted.constraints, expiresAt: 6_100, remaining: expected },
+      });
+      expect(controller.allowsTaskAction(task.lease, "dig_block")).toBe(false);
+      expect(turn.consume("dig_block", turnId)).toEqual({
+        ok: false,
+        reason: "tool action is not allowed",
+      });
+      expect(turn.consume("get_state", turnId).ok).toBe(true);
+      expect(turn.consume("get_state", turnId).ok).toBe(false);
+      turn.end();
+      expect(controller.current()).toBeNull();
+      expect(audit.mock.calls.map(([event]) => event)).toEqual(["task_started", "task_stopped"]);
+      expect(audit.mock.calls[1]?.[1]).toMatchObject({
+        reason: "budget_exhausted",
+        limits: expected,
+      });
+    });
+
+    it("computes extended and shortened deadlines from the original start", () => {
+      vi.useFakeTimers();
+      const controller = new TaskController();
+      const task = controller.start(disclosure, { maxDurationMs: 2000 });
+      vi.advanceTimersByTime(1250);
+      controller.adjustTaskLimits(task.id, { maxDurationMs: 4000 });
+      vi.advanceTimersByTime(1000);
+      expect(controller.isLeaseLive(task.lease)).toBe(true);
+      controller.adjustTaskLimits(task.id, { maxDurationMs: 3000 });
+      vi.advanceTimersByTime(749);
+      expect(controller.isLeaseLive(task.lease)).toBe(true);
+      vi.advanceTimersByTime(1);
+      expect(controller.current()).toBeNull();
+      expect(controller.budgetSnapshot().stopReason).toBe("timeout");
+    });
+
+    it("refuses stale, changed-owner or terminated tasks without adjusting another lease", () => {
+      let owner = 7;
+      const onLimitsChanged = vi.fn();
+      const controller = new TaskController(new TaskControllerBudget(), undefined, {
+        ownerIdentityRevision: () => owner,
+        onLimitsChanged,
+      });
+      const first = controller.start(disclosure);
+      controller.stop("emergency_stop");
+      expect(() => controller.adjustTaskLimits(first.id, { maxToolCalls: 20 })).toThrow();
+      const next = controller.start(disclosure);
+      expect(() => controller.adjustTaskLimits(first.id, { maxToolCalls: 20 })).toThrow();
+      expect(controller.current()).toEqual(next);
+      owner = 8;
+      expect(() => controller.adjustTaskLimits(next.id, { maxToolCalls: 20 })).toThrow();
+      expect(controller.budgetSnapshot().stopReason).toBe("owner_changed");
+      expect(onLimitsChanged).not.toHaveBeenCalled();
+    });
+
+    it("cannot revive a task before a delayed timeout callback runs", () => {
+      let now = 0;
+      const onTerminal = vi.fn();
+      const controller = new TaskController(
+        new TaskControllerBudget({ now: () => now }),
+        undefined,
+        { onTerminal },
+      );
+      const task = controller.start(disclosure, { maxDurationMs: 1000 });
+      now = 1000;
+      expect(() => controller.adjustTaskLimits(task.id, { maxDurationMs: 2000 })).toThrow();
+      expect(controller.current()).toBeNull();
+      expect(onTerminal).toHaveBeenCalledTimes(1);
+      expect(onTerminal).toHaveBeenCalledWith("timeout", false, task);
+    });
+
+    it("only narrows a resumed parent and never changes its original restrictions", () => {
+      const controller = fixedController();
+      const startedAt = Date.parse("2026-07-27T08:00:00.000Z");
+      const inherited = {
+        goalId: "transaction",
+        sourceTurn: 3,
+        noHarvest: true,
+        walkOnly: true,
+        remaining: { ...HARD_TASK_LIMITS, maxToolCalls: 3, maxDurationMs: 6000 },
+        expiresAt: startedAt + 6000,
+      };
+      const task = controller.start(disclosure, undefined, inherited);
+      for (const patch of [{ maxToolCalls: 4 }, { maxDurationMs: 7000 }]) {
+        expect(() => controller.adjustTaskLimits(task.id, patch)).toThrow();
+        expect(controller.current()).toEqual(task);
+      }
+      const remaining = controller.adjustTaskLimits(task.id, {
+        maxToolCalls: 2,
+        maxDurationMs: 4000,
+      });
+      expect(controller.current()?.constraints).toEqual({
+        ...inherited,
+        remaining,
+        expiresAt: startedAt + 4000,
+      });
+      expect(controller.allowsTaskAction(task.lease, "dig_block")).toBe(false);
+      controller.stop("owner_stop");
+    });
   });
 
   it("allows only one active task", () => {
@@ -74,24 +344,42 @@ describe("TaskController", () => {
     );
   });
 
-  it.each(["emergency_stop", "disconnect", "world_changed", "model_unavailable"] as const)(
-    "invalidates tool work on %s",
-    (reason) => {
-      const controller = fixedController();
-      const task = controller.start(disclosure);
+  it.each([
+    "emergency_stop",
+    "disconnect",
+    "world_changed",
+    "model_unavailable",
+    "model_changed",
+  ] as const)("invalidates tool work on %s", (reason) => {
+    const controller = fixedController();
+    const task = controller.start(disclosure);
 
-      controller.stop(reason);
+    controller.stop(reason);
 
-      expect(
-        controller.consume({
-          leaseId: task.lease.id,
-          kind: "say",
-          now: Date.parse("2026-07-27T08:00:01.000Z"),
-        }),
-      ).toEqual({ ok: false, reason: "task lease is invalid" });
-      expect(controller.current()).toBeNull();
-    },
-  );
+    expect(
+      controller.consume({
+        leaseId: task.lease.id,
+        kind: "say",
+        now: Date.parse("2026-07-27T08:00:01.000Z"),
+      }),
+    ).toEqual({ ok: false, reason: "task lease is invalid" });
+    expect(controller.current()).toBeNull();
+  });
+
+  it("records model_changed as the final audit while revoking the active lease", () => {
+    const audit = vi.fn<TaskAuditCallback>();
+    const controller = fixedController(audit);
+    const task = controller.start(disclosure);
+
+    controller.stop("model_changed");
+
+    expect(controller.isLeaseLive(task.lease)).toBe(false);
+    expect(controller.current()).toBeNull();
+    expect(audit).toHaveBeenLastCalledWith(
+      "task_stopped",
+      expect.objectContaining({ reason: "model_changed" }),
+    );
+  });
 
   it("matches only the complete currently live task capability", () => {
     const controller = fixedController();
@@ -272,7 +560,7 @@ describe("TaskController", () => {
       lease: { id: "task-lease-1" },
       disclosure: { goal: disclosure.goal },
     });
-    expect(observedLimits).toEqual([64, 64]);
+    expect(observedLimits).toEqual([128, 128]);
   });
 
   it("keeps audit callback payloads free of task authority and private task text", () => {

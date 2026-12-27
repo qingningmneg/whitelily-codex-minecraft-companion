@@ -61,6 +61,8 @@ describe("FakeMinecraftPort", () => {
     await port.collectDropped(5, signal);
     await port.equipItem("stick", "hand", signal);
     await port.attackHostile(6, signal);
+    await port.approachFoodFish(7, signal);
+    await port.attackFoodFish(7, signal);
     await port.wait(60_000, signal);
 
     expect(port.calls.map((call) => call.method)).toEqual([
@@ -78,6 +80,8 @@ describe("FakeMinecraftPort", () => {
       "collectDropped",
       "equipItem",
       "attackHostile",
+      "approachFoodFish",
+      "attackFoodFish",
       "wait",
     ]);
   });

@@ -1,0 +1,35 @@
+{
+  "required": true,
+  "package": "io.github.whitelily.bridge.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "refmap": "whitelily-bridge-fabric-refmap.json",
+  "client": [
+    "AbstractContainerMenuMixin",
+    "BlockOreLootMixin",
+    "ResultSlotMixin",
+    "ConnectionMixin",
+    "RegistrySyncManagerMixin",
+    "ServerHandshakePacketListenerImplMixin",
+    "ServerLoginPacketListenerImplMixin",
+    "ServerCommonPacketListenerImplAccessor",
+    "ServerGamePacketListenerImplMixin",
+    "ServerPlayerMixin",
+    "MinecraftServerMixin",
+    "JourneyInputMixin",
+    "JourneyPushMixin",
+    "OreFreezeTickRateMixin",
+    "OreFreezeEntityMixin",
+    "OreFreezePlayerMixin",
+    "OreFreezeListenerMixin",
+    "OreFreezeGameModeMixin",
+    "OreFocusGuiMixin",
+    "OreFocusKeyboardMixin",
+    "OreFocusMouseMixin",
+    "OreFocusMinecraftMixin",
+    "OreFocusLocalPlayerMixin",
+    "PlayerListMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

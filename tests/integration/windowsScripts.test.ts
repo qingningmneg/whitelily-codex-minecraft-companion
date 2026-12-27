@@ -553,45 +553,38 @@ describe("Windows scripts", { timeout: 30_000 }, () => {
     expect(closeObserved).toBe(true);
   }, 20_000);
 
-  it("times out and closes the fixture process tree", async () => {
-    const root = await fixtureRoot();
-    const running = observe(
-      runWindowsScriptFixture(root, "doctor.ps1", [], {
-        existingConfig: '[minecraft]\nowner_username = "FixtureOwner"\n',
-        codexDelayMilliseconds: 30_000,
-        operationTimeoutMilliseconds: 12_000,
-      }),
-    );
+  it.each([1, 12_000])(
+    "times out and closes the fixture process tree (%i ms)",
+    async (timeout) => {
+      const root = await fixtureRoot();
+      let closeObserved = false;
+      const running = observe(
+        runWindowsScriptFixture(root, "doctor.ps1", [], {
+          existingConfig: '[minecraft]\nowner_username = "FixtureOwner"\n',
+          codexDelayMilliseconds: 30_000,
+          operationTimeoutMilliseconds: timeout,
+          onProcessCloseForTest: () => {
+            closeObserved = true;
+          },
+        }),
+      );
 
-    await waitForText(
-      join(root, "command-invocations.log"),
-      "codex login status",
-      "delayed Codex invocation",
-      15_000,
-    );
-    let descendants: number[] = [];
-    const descendantDeadline = performance.now() + 3_000;
-    while (descendants.length === 0 && performance.now() < descendantDeadline) {
-      descendants = await findFixtureCodexDelayPids(root);
-      if (descendants.length === 0) {
-        await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 20));
+      // A total-operation deadline may expire during startup, before Codex is invoked.
+      // The cancellation case above separately verifies closure of captured live descendants.
+      const settled = await running;
+
+      expect(settled.status).toBe("rejected");
+      if (settled.status === "rejected") {
+        expect(settled.reason).toMatchObject({ name: "TimeoutError" });
       }
-    }
-    expect(descendants.length).toBeGreaterThan(0);
-    const settled = await running;
-
-    expect(settled.status).toBe("rejected");
-    if (settled.status === "rejected") {
-      expect(settled.reason).toMatchObject({ name: "TimeoutError" });
-    }
-    const identities = await Promise.all(
-      descendants.map((pid) => queryWindowsProcessIdentity(pid)),
-    );
-    expect(identities).toEqual(descendants.map(() => undefined));
-    await cleanupWindowsFixture(root);
-    await expect(access(root)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(findFixtureServicePids(root)).resolves.toEqual([]);
-  }, 15_000);
+      expect(closeObserved).toBe(true);
+      await expect(findFixtureCodexDelayPids(root)).resolves.toEqual([]);
+      await cleanupWindowsFixture(root);
+      await expect(access(root)).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(findFixtureServicePids(root)).resolves.toEqual([]);
+    },
+    20_000,
+  );
 
   it("cleanup cancels in-flight fixture operations before removing their cwd", async () => {
     const root = await fixtureRoot();

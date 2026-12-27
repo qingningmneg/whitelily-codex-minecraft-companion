@@ -1,5 +1,6 @@
 import type { ConfirmableOperation, GameAction } from "../domain/types.js";
 import type { TaskLease } from "./taskBudget.js";
+import type { ActionPrepaidCosts } from "../actions/actionCosts.js";
 
 interface PendingConfirmation {
   id: number;
@@ -11,6 +12,7 @@ interface PendingConfirmation {
 interface StoredConfirmation extends PendingConfirmation {
   taskLease?: TaskLease;
   reservedHorizontalTravel?: number;
+  prepaidActionCosts?: ActionPrepaidCosts;
 }
 
 export interface GameConfirmationExpiry {
@@ -51,6 +53,7 @@ export class ConfirmationStore {
     action: GameAction,
     taskLease: TaskLease,
     reservedHorizontalTravel = 0,
+    prepaidActionCosts?: ActionPrepaidCosts,
   ): PendingConfirmation {
     if (
       typeof taskLease.id !== "string" ||
@@ -62,11 +65,19 @@ export class ConfirmationStore {
     if (!Number.isFinite(reservedHorizontalTravel) || reservedHorizontalTravel < 0) {
       throw new Error("reserved horizontal travel is invalid");
     }
+    if (
+      prepaidActionCosts &&
+      ![prepaidActionCosts.toolCalls, prepaidActionCosts.blockChanges].every(
+        (value) => Number.isInteger(value) && value >= 0 && value <= 1,
+      )
+    )
+      throw new Error("prepaid action costs are invalid");
     const created = this.createStored(
       reason,
       { kind: "game_action", action },
       { ...taskLease },
       reservedHorizontalTravel,
+      prepaidActionCosts,
     );
     this.notifyGameActionsChanged();
     return created;
@@ -77,6 +88,7 @@ export class ConfirmationStore {
     operation: ConfirmableOperation,
     taskLease?: TaskLease,
     reservedHorizontalTravel?: number,
+    prepaidActionCosts?: ActionPrepaidCosts,
   ): PendingConfirmation {
     const now = this.now();
     this.removeExpiredLocalConfirmations(now);
@@ -90,6 +102,14 @@ export class ConfirmationStore {
       expiresAt: new Date(now.getTime() + 120_000),
       ...(taskLease === undefined ? {} : { taskLease: { ...taskLease } }),
       ...(reservedHorizontalTravel === undefined ? {} : { reservedHorizontalTravel }),
+      ...(prepaidActionCosts === undefined
+        ? {}
+        : {
+            prepaidActionCosts: {
+              toolCalls: prepaidActionCosts.toolCalls,
+              blockChanges: prepaidActionCosts.blockChanges,
+            },
+          }),
     };
     this.pending.set(item.id, item);
     return cloneConfirmation(item);
@@ -127,7 +147,12 @@ export class ConfirmationStore {
     id: number,
     taskLease: TaskLease,
   ):
-    | { ok: true; action: GameAction; reservedHorizontalTravel: number }
+    | {
+        ok: true;
+        action: GameAction;
+        reservedHorizontalTravel: number;
+        prepaidActionCosts?: ActionPrepaidCosts;
+      }
     | { ok: false; reason: "missing" | "expired" | "wrong_operation" | "wrong_task" } {
     const item = this.pending.get(id);
     if (!item) return { ok: false, reason: "missing" };
@@ -145,6 +170,9 @@ export class ConfirmationStore {
       ok: true,
       action: structuredClone(item.operation.action),
       reservedHorizontalTravel: item.reservedHorizontalTravel ?? 0,
+      ...(item.prepaidActionCosts === undefined
+        ? {}
+        : { prepaidActionCosts: { ...item.prepaidActionCosts } }),
     };
   }
 
@@ -220,6 +248,15 @@ export class ConfirmationStore {
     if (changed) this.notifyGameActionsChanged();
   }
 
+  // Expiry and its notifications belong to the original confirmation handlers.
+  hasPending(): boolean {
+    const now = this.now();
+    for (const item of this.pending.values()) {
+      if (item.expiresAt > now) return true;
+    }
+    return false;
+  }
+
   hasGameActions(taskLease: TaskLease): boolean {
     for (const item of this.pending.values()) {
       if (
@@ -231,6 +268,29 @@ export class ConfirmationStore {
       }
     }
     return false;
+  }
+
+  /** Read-only display snapshot. Never expire items or disclose approval capabilities here. */
+  pendingBreakTargets(lease: TaskLease) {
+    const now = this.now();
+    const targets = [];
+    for (const item of this.pending.values()) {
+      if (
+        item.operation.kind !== "game_action" ||
+        !item.taskLease ||
+        !sameTaskLease(item.taskLease, lease) ||
+        item.expiresAt <= now
+      )
+        continue;
+      const action = item.operation.action;
+      if (action.kind !== "dig_block" && action.kind !== "harvest_crop") continue;
+      targets.push({
+        id: item.id,
+        position: { ...action.position },
+        blockName: action.kind === "dig_block" ? action.blockName : action.cropName,
+      });
+    }
+    return targets;
   }
 
   onGameActionsChanged(listener: () => void): () => void {

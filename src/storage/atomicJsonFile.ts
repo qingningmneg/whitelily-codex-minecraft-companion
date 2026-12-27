@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Stats } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm, type FileHandle } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export type AtomicJsonFileErrorCode =
@@ -19,12 +19,14 @@ export class AtomicJsonFileError extends Error {
 
 export interface AtomicJsonReadable {
   read(): Promise<string>;
+  readBytes?(maxBytes: number): Promise<Uint8Array>;
   stat(): Promise<Stats>;
   close(): Promise<void>;
 }
 
 export interface AtomicJsonWritable {
   write(contents: string): Promise<void>;
+  writeBytes?(contents: Uint8Array): Promise<void>;
   flush(): Promise<void>;
   stat(): Promise<Stats>;
   close(): Promise<void>;
@@ -36,6 +38,7 @@ export interface AtomicJsonFileIo {
   mkdir(path: string): Promise<void>;
   openRead(path: string): Promise<AtomicJsonReadable>;
   open(path: string, flags: "wx"): Promise<AtomicJsonWritable>;
+  link?(source: string, destination: string): Promise<void>;
   rename(source: string, destination: string): Promise<void>;
   rm(path: string): Promise<void>;
 }
@@ -43,6 +46,18 @@ export interface AtomicJsonFileIo {
 function wrapReadableHandle(handle: FileHandle): AtomicJsonReadable {
   return {
     read: () => handle.readFile({ encoding: "utf8" }),
+    readBytes: async (maxBytes) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+      while (total <= maxBytes) {
+        const chunk = Buffer.alloc(Math.min(65536, maxBytes + 1 - total));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+        if (bytesRead === 0) break;
+        chunks.push(chunk.subarray(0, bytesRead));
+        total += bytesRead;
+      }
+      return new Uint8Array(Buffer.concat(chunks, total));
+    },
     stat: () => handle.stat(),
     close: () => handle.close(),
   };
@@ -52,6 +67,9 @@ function wrapWritableHandle(handle: FileHandle): AtomicJsonWritable {
   return {
     write: async (contents) => {
       await handle.writeFile(contents, { encoding: "utf8" });
+    },
+    writeBytes: async (contents) => {
+      await handle.writeFile(contents);
     },
     flush: async () => {
       await handle.sync();
@@ -69,6 +87,7 @@ export const nodeAtomicJsonFileIo: AtomicJsonFileIo = {
   },
   openRead: async (path) => wrapReadableHandle(await open(path, "r")),
   open: async (path, flags) => wrapWritableHandle(await open(path, flags, 0o600)),
+  link,
   rename,
   rm: async (path) => {
     await rm(path, { force: true });
@@ -78,6 +97,7 @@ export const nodeAtomicJsonFileIo: AtomicJsonFileIo = {
 export type AtomicJsonBoundaryContext =
   | { operation: "open-read"; path: string }
   | { operation: "open-temp"; path: string }
+  | { operation: "link"; source: string; destination: string }
   | { operation: "rename"; source: string; destination: string };
 
 export interface AtomicJsonFileOptions<T> {
@@ -86,8 +106,10 @@ export interface AtomicJsonFileOptions<T> {
   validate(value: unknown): T;
   io?: AtomicJsonFileIo;
   randomId?: () => string;
+  recoverFromBackup?: boolean;
   recoverFrom?: (error: AtomicJsonFileError) => boolean;
   beforeBoundary?: (context: AtomicJsonBoundaryContext) => void | Promise<void>;
+  maxBytes?: number;
 }
 
 interface AtomicJsonRead<T> {
@@ -154,8 +176,10 @@ export class AtomicJsonFile<T> {
   readonly #validate: (value: unknown) => T;
   readonly #io: AtomicJsonFileIo;
   readonly #randomId: () => string;
+  readonly #recoverFromBackup: boolean;
   readonly #recoverFrom: (error: AtomicJsonFileError) => boolean;
   readonly #beforeBoundary: (context: AtomicJsonBoundaryContext) => Promise<void>;
+  readonly #maxBytes: number | undefined;
 
   constructor(options: AtomicJsonFileOptions<T>) {
     const rootDirectory = resolve(options.rootDirectory);
@@ -178,8 +202,11 @@ export class AtomicJsonFile<T> {
     this.#backupPath = `${path}.backup`;
     this.#directory = directory;
     this.#validate = options.validate;
+    this.#maxBytes = options.maxBytes;
+    if (this.#maxBytes !== undefined) this.#assertByteLimit(this.#maxBytes);
     this.#io = options.io ?? nodeAtomicJsonFileIo;
     this.#randomId = options.randomId ?? randomUUID;
+    this.#recoverFromBackup = options.recoverFromBackup ?? true;
     this.#recoverFrom = options.recoverFrom ?? (() => true);
     this.#beforeBoundary = async (context) => {
       await options.beforeBoundary?.(context);
@@ -209,11 +236,23 @@ export class AtomicJsonFile<T> {
       if (
         !(error instanceof AtomicJsonFileError) ||
         error.code !== "ATOMIC_JSON_INVALID" ||
+        !this.#recoverFromBackup ||
         !this.#recoverFrom(error)
       ) {
         throw error;
       }
       primaryError = error;
+    }
+
+    if (!this.#recoverFromBackup) {
+      const backup = await this.#resolveFile(this.#backupPath, true);
+      if (backup !== undefined) {
+        throw new AtomicJsonFileError(
+          "ATOMIC_JSON_RECOVERY_FAILED",
+          "atomic JSON backup recovery is disabled",
+        );
+      }
+      return undefined;
     }
 
     let backup: T;
@@ -242,20 +281,21 @@ export class AtomicJsonFile<T> {
     return this.#clone(backup);
   }
 
-  async write(value: T): Promise<T> {
+  async write(value: T, beforeCommit?: () => void): Promise<T> {
     const normalized = this.#normalize(value);
+    const contents = this.#serialize(normalized);
     const directory = await this.#trustedDirectory(true);
     let targetTemp: PreparedTemp | undefined;
     let backupTemp: PreparedTemp | undefined;
     try {
-      targetTemp = await this.#prepareTemp(this.#serialize(normalized), directory);
+      targetTemp = await this.#prepareTemp(contents, directory);
       const current = await this.#readPrimary();
       if (current !== undefined) {
         backupTemp = await this.#prepareTemp(this.#serialize(current), directory);
         await this.#renameTemp(backupTemp, this.#backupPath, directory);
         backupTemp = undefined;
       }
-      await this.#renameTemp(targetTemp, this.#path, directory);
+      await this.#renameTemp(targetTemp, this.#path, directory, beforeCommit);
       targetTemp = undefined;
       return this.#clone(normalized);
     } finally {
@@ -265,6 +305,56 @@ export class AtomicJsonFile<T> {
           .map((temp) => this.#removeTemp(temp)),
       );
     }
+  }
+
+  /** For replaceable caches only. Publish a verified value without retaining stale data. */
+  async replaceCache(value: T): Promise<void> {
+    if (this.#recoverFromBackup)
+      throw new Error("cache replacement requires backup recovery disabled");
+    await this.#publish(this.#serialize(this.#normalize(value)), this.#path);
+  }
+
+  async writeIfAbsent(value: T, beforeCommit?: () => void): Promise<T> {
+    const normalized = this.#normalize(value);
+    const contents = this.#serialize(normalized);
+    const directory = await this.#trustedDirectory(true);
+    let targetTemp: PreparedTemp | undefined;
+    try {
+      targetTemp = await this.#prepareTemp(contents, directory);
+      await this.#linkTempIfMissing(targetTemp, this.#path, directory, beforeCommit);
+    } finally {
+      if (targetTemp !== undefined) await this.#removeTemp(targetTemp).catch(() => undefined);
+    }
+    const winner = await this.read();
+    if (winner === undefined) {
+      throw this.#pathError("atomic JSON create-if-absent winner is missing");
+    }
+    return winner;
+  }
+
+  /** Exact bounded bytes, without JSON parsing or backup recovery. */
+  async readVerifiedBytes(maxBytes: number): Promise<Uint8Array | undefined> {
+    this.#assertByteLimit(maxBytes);
+    const limit = Math.min(maxBytes, this.#maxBytes ?? maxBytes);
+    const contents = await this.#readContents(this.#path, limit);
+    return contents === undefined ? undefined : new Uint8Array(contents as Uint8Array);
+  }
+
+  /** Immutable raw-byte publication using the same verified no-clobber boundary. */
+  async writeBytesIfAbsent(bytes: Uint8Array, beforeCommit?: () => void): Promise<Uint8Array> {
+    const contents = new Uint8Array(bytes);
+    this.#checkSize(contents.byteLength);
+    const directory = await this.#trustedDirectory(true);
+    let targetTemp: PreparedTemp | undefined;
+    try {
+      targetTemp = await this.#prepareTemp(contents, directory);
+      await this.#linkTempIfMissing(targetTemp, this.#path, directory, beforeCommit);
+    } finally {
+      if (targetTemp !== undefined) await this.#removeTemp(targetTemp).catch(() => undefined);
+    }
+    const winner = await this.readVerifiedBytes(this.#maxBytes ?? Math.max(1, contents.byteLength));
+    if (winner === undefined) throw this.#pathError("atomic byte create winner is missing");
+    return winner;
   }
 
   async #readPrimary(): Promise<T | undefined> {
@@ -284,7 +374,10 @@ export class AtomicJsonFile<T> {
     }
   }
 
-  async #prepareTemp(contents: string, directory: TrustedDirectory): Promise<PreparedTemp> {
+  async #prepareTemp(
+    contents: string | Uint8Array,
+    directory: TrustedDirectory,
+  ): Promise<PreparedTemp> {
     const randomId = this.#randomId();
     if (!/^[A-Za-z0-9-]{1,128}$/u.test(randomId)) {
       throw new AtomicJsonFileError("ATOMIC_JSON_PATH", "atomic JSON random id is invalid");
@@ -316,7 +409,12 @@ export class AtomicJsonFile<T> {
         opened.parent,
         "atomic JSON parent changed during temp open",
       );
-      await handle.write(contents);
+      if (typeof contents === "string") await handle.write(contents);
+      else {
+        if (handle.writeBytes === undefined)
+          throw this.#pathError("bounded byte writer unavailable");
+        await handle.writeBytes(contents);
+      }
       await handle.flush();
     } catch (error) {
       failure = error;
@@ -365,6 +463,7 @@ export class AtomicJsonFile<T> {
     temp: PreparedTemp,
     destination: string,
     directory: TrustedDirectory,
+    beforeCommit?: () => void,
   ): Promise<void> {
     await this.#beforeBoundary({
       operation: "rename",
@@ -389,10 +488,56 @@ export class AtomicJsonFile<T> {
       );
     }
     const trustedDestination = join(directory.operationPath, basename(destination));
+    beforeCommit?.();
     await this.#io.rename(source.operationPath, trustedDestination);
     const published = await this.#requireFile(trustedDestination);
     this.#assertSameIdentity(directory, published.parent, "atomic JSON publish escaped its parent");
     this.#assertFileIdentity(temp, published, "atomic JSON published file changed after rename");
+  }
+
+  async #linkTempIfMissing(
+    temp: PreparedTemp,
+    destination: string,
+    directory: TrustedDirectory,
+    beforeCommit?: () => void,
+  ): Promise<void> {
+    const linkFile = this.#io.link;
+    if (linkFile === undefined) {
+      throw this.#pathError("atomic JSON no-clobber publication is unavailable");
+    }
+    await this.#beforeBoundary({
+      operation: "link",
+      source: temp.operationPath,
+      destination,
+    });
+    const source = await this.#requireFile(temp.operationPath);
+    this.#assertSameIdentity(temp, source, "atomic JSON temp changed at no-clobber publish");
+    this.#assertSameIdentity(
+      directory,
+      source.parent,
+      "atomic JSON parent changed at no-clobber publish",
+    );
+    const destinationParent = await this.#trustedDirectory(false);
+    this.#assertSameIdentity(
+      directory,
+      destinationParent,
+      "atomic JSON destination parent changed at no-clobber publish",
+    );
+    const trustedDestination = join(directory.operationPath, basename(destination));
+    beforeCommit?.();
+    try {
+      await linkFile(source.operationPath, trustedDestination);
+    } catch (error) {
+      if (isAlreadyExists(error)) return;
+      throw error;
+    }
+    const published = await this.#requireFile(trustedDestination);
+    this.#assertSameIdentity(
+      directory,
+      published.parent,
+      "atomic JSON no-clobber publish escaped its parent",
+    );
+    this.#assertFileIdentity(temp, published, "atomic JSON no-clobber target changed after link");
   }
 
   async #removeCreatedTemp(
@@ -428,14 +573,26 @@ export class AtomicJsonFile<T> {
   }
 
   async #readPath(path: string): Promise<AtomicJsonRead<T>> {
+    const contents = await this.#readContents(path, this.#maxBytes);
+    return contents === undefined
+      ? { found: false }
+      : {
+          found: true,
+          value: this.#parse(
+            typeof contents === "string" ? contents : Buffer.from(contents).toString("utf8"),
+          ),
+        };
+  }
+
+  async #readContents(path: string, maxBytes?: number): Promise<string | Uint8Array | undefined> {
     const initial = await this.#resolveFile(path, true);
-    if (initial === undefined) return { found: false };
+    if (initial === undefined) return undefined;
     await this.#beforeBoundary({ operation: "open-read", path: initial.operationPath });
     const rechecked = await this.#requireFile(path);
     this.#assertSameIdentity(initial, rechecked, "atomic JSON document changed before read");
 
     let handle: AtomicJsonReadable | undefined;
-    let contents: string;
+    let contents: string | Uint8Array;
     try {
       handle = await this.#io.openRead(rechecked.operationPath);
       const handleStat = await handle.stat();
@@ -447,13 +604,37 @@ export class AtomicJsonFile<T> {
         opened.parent,
         "atomic JSON parent changed during read",
       );
-      contents = await handle.read();
+      if (maxBytes === undefined) contents = await handle.read();
+      else {
+        this.#checkSize(handleStat.size, maxBytes);
+        if (handle.readBytes === undefined)
+          throw this.#pathError("bounded byte reader unavailable");
+        contents = await handle.readBytes(maxBytes);
+        this.#checkSize(contents.byteLength, maxBytes);
+      }
       const finalStat = await handle.stat();
       this.#assertHandleIdentity(finalStat, opened, "atomic JSON document changed during read");
+      if (maxBytes !== undefined) {
+        const named = await this.#requireFile(path);
+        this.#assertSameIdentity(opened, named, "atomic byte document replaced during read");
+        this.#assertSameIdentity(
+          opened.parent,
+          named.parent,
+          "atomic byte parent replaced during read",
+        );
+        if (
+          handleStat.size !== finalStat.size ||
+          handleStat.mtimeMs !== finalStat.mtimeMs ||
+          handleStat.ctimeMs !== finalStat.ctimeMs ||
+          finalStat.size !==
+            (typeof contents === "string" ? Buffer.byteLength(contents) : contents.byteLength)
+        )
+          throw this.#pathError("atomic byte document modified during read");
+      }
     } finally {
       await handle?.close();
     }
-    return { found: true, value: this.#parse(contents) };
+    return contents;
   }
 
   async #resolveFile(path: string, allowMissing: boolean): Promise<TrustedFile | undefined> {
@@ -669,7 +850,19 @@ export class AtomicJsonFile<T> {
       throw new AtomicJsonFileError("ATOMIC_JSON_INVALID", "atomic JSON value is not serializable");
     }
     this.#parse(serialized);
-    return `${serialized}\n`;
+    const contents = `${serialized}\n`;
+    this.#checkSize(Buffer.byteLength(contents));
+    return contents;
+  }
+
+  #assertByteLimit(limit: number): void {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit === Number.MAX_SAFE_INTEGER)
+      throw new AtomicJsonFileError("ATOMIC_JSON_INVALID", "atomic byte limit is invalid");
+  }
+
+  #checkSize(size: number, limit = this.#maxBytes): void {
+    if (limit !== undefined && size > limit)
+      throw new AtomicJsonFileError("ATOMIC_JSON_INVALID", "atomic document exceeds byte limit");
   }
 
   #clone(value: T): T {
