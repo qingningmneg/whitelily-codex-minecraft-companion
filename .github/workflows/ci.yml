@@ -26,6 +26,15 @@ jobs:
       - run: npm ci
       - run: npm run format:check
       - run: npm run typecheck
+      # Fresh runners lack Loom and the pinned Minecraft artifacts required offline.
+      - name: Prime the Gradle cache for offline component verification
+        working-directory: subprojects/whitelily-avatar
+        shell: pwsh
+        timeout-minutes: 15
+        run: |
+          .\gradlew.bat --configure-on-demand :bridge-fabric:jar --no-daemon --max-workers=1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\gradlew.bat :stageMinecraftComponents --no-daemon --max-workers=1
       - run: npm run minecraft-components:prepare
       - run: npm run desktop:prepare
       - run: npm test -- --no-file-parallelism
