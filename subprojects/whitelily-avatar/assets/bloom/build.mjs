@@ -33,8 +33,7 @@ export function part(name, bone, pivot, rotation = [0, 0, 0]) {
       h = y + z;
     // Reuse one UV island for matching pieces, including mirrored sleeves.
     const key = [mat, x, y, z].join("|");
-    if (!materialMap.has(key))
-      materialMap.set(key, { mat, w, h, texels, uv: [0, 0] });
+    if (!materialMap.has(key)) materialMap.set(key, { mat, w, h, texels, uv: [0, 0] });
     const uv = materialMap.get(key).uv;
     const actual = texels.map((v) => v / 8);
     group.boxes.push({
@@ -52,8 +51,7 @@ function place(list) {
       best = Infinity;
     for (const s of spaces) {
       if (s.w < w || s.h < h) continue;
-      let score =
-        Math.min(s.w - w, s.h - h) * 1024 + Math.max(s.w - w, s.h - h);
+      let score = Math.min(s.w - w, s.h - h) * 1024 + Math.max(s.w - w, s.h - h);
       if (score < best) {
         chosen = s;
         best = score;
@@ -122,21 +120,12 @@ if (!orders.some((score) => place(tiles.sort((a, b) => score(b) - score(a))))) {
 }
 const sheet = new Canvas(1024, 512);
 for (const tile of tiles) {
-  for (const [side, [u, v, w, h]] of Object.entries(
-    sides(tile.uv, tile.texels),
-  )) {
+  for (const [side, [u, v, w, h]] of Object.entries(sides(tile.uv, tile.texels))) {
     for (let y = 0; y < h; y++)
       for (let x = 0; x < w; x++)
-        sheet.pixel(
-          u + x,
-          v + y,
-          paint(tile.mat, x + 0.5, y + 0.5, w, h, side),
-        );
+        sheet.pixel(u + x, v + y, paint(tile.mat, x + 0.5, y + 0.5, w, h, side));
   }
 }
-writeFileSync(
-  "bloom.json",
-  JSON.stringify({ width: 1024, height: 512, parts }) + "\n",
-);
+writeFileSync("bloom.json", JSON.stringify({ width: 1024, height: 512, parts }) + "\n");
 sheet.save("bloom.png");
 drawSkin();

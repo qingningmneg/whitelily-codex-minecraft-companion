@@ -4,14 +4,7 @@ import { inflateSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 process.chdir(fileURLToPath(new URL(".", import.meta.url)));
 const model = JSON.parse(read("bloom.json", "utf8"));
-const rigs = new Set([
-  "body",
-  "head",
-  "left_arm",
-  "right_arm",
-  "left_leg",
-  "right_leg",
-]);
+const rigs = new Set(["body", "head", "left_arm", "right_arm", "left_leg", "right_leg"]);
 const names = new Set(),
   bones = new Set();
 let count = 0;
@@ -43,8 +36,7 @@ for (const p of model.parts) {
   names.add(p.name);
   assert(rigs.has(p.bone));
   bones.add(p.bone);
-  for (const v of [p.pivot, p.rotation])
-    assert(v.length === 3 && v.every(Number.isFinite));
+  for (const v of [p.pivot, p.rotation]) assert(v.length === 3 && v.every(Number.isFinite));
   assert(p.boxes.length);
   for (const box of p.boxes) {
     assert.equal(box.size.length, 3);
@@ -102,7 +94,7 @@ const faceColor = (x, up) =>
 for (const x of [-11, 10]) {
   const eye = faceColor(x, 12);
   const green = (eye >> 8) & 255;
-  assert(green > (eye >> 16) && green > (eye & 255), "missing green iris");
+  assert(green > eye >> 16 && green > (eye & 255), "missing green iris");
 }
 for (let up = 1; up <= 8; up++) {
   for (let x = -6; x < 6; x++)

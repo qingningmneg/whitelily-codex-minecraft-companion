@@ -207,7 +207,7 @@ npm run build
 | [Electron 02 引导与连接](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-02-onboarding-connection.md)        | Beta 已实现 | ChatGPT 登录、实时模型选择、只读 PCL2 发现和 LAN 确认     |
 | [Electron 03 配置、记忆与安全](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-03-profiles-memory-safety.md) | 开发中      | 可编辑伙伴配置、分层记忆、世界绑定、安全预设与本地诊断    |
 | [Electron 04 安装包与发布](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/plans/2026-07-27-whitelily-electron-04-installer-release.md)          | Beta 已发布 | 内置运行时的 NSIS 安装器、升级/卸载保护、校验和与发布门禁 |
-| [本机 LAN Bridge](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/specs/2026-08-10-local-lan-bridge-design.md)                                   | beta.3 | 官方认证 LAN 证明、当前实例组件管理与 Bridge 约束 Avatar  |
+| [本机 LAN Bridge](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/superpowers/specs/2026-08-10-local-lan-bridge-design.md)                                   | beta.3      | 官方认证 LAN 证明、当前实例组件管理与 Bridge 约束 Avatar  |
 
 旧版 v0.1.1 CLI ZIP 没有桌面端、PCL2/LAN 检测或模型选择 UI；这些能力从 `v0.2.0-beta.1` Windows 桌面安装包开始提供。
 

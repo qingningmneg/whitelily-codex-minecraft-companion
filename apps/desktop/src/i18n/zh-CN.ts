@@ -275,7 +275,8 @@ export const zhCN = {
   "limits.editDefaults": "新任务默认值",
   "limits.loading": "正在读取…",
   "limits.currentHelp": "填写总上限。已用次数和时间会保留，时长从任务开始算起。",
-  "limits.defaultsHelp": "查询、移动和放置等都会计入操作次数。留空由白百合自动安排，保存后从下一项任务生效。",
+  "limits.defaultsHelp":
+    "查询、移动和放置等都会计入操作次数。留空由白百合自动安排，保存后从下一项任务生效。",
   "limits.scope":
     "仅限已验证世界中的标准权限任务。调整上限不会授予新权限。自动行为和物品交付等固定流程仍按原限额执行。",
   "limits.reset": "全部改为自动",
