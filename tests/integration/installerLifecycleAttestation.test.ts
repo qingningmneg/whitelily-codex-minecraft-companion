@@ -23,15 +23,15 @@ const verifier = resolve(
 );
 const roots: string[] = [];
 const productVersion = "0.2.0-beta.3";
-const packageSourceCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
-const lifecycleValidationCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
-const productionCandidateBytes = 235_513_345;
+const packageSourceCommit = "d9d04698dd21dc6f11915869a887c88bf7cf02ec";
+const lifecycleValidationCommit = "d9d04698dd21dc6f11915869a887c88bf7cf02ec";
+const productionCandidateBytes = 249_594_299;
 const productionCandidateSha256 =
-  "60cc9aace8df1ddebf7a08c8f4c4601ba8a60a4909e4b87b1f13a124f391d88c";
-const productionLifecycleBytes = 1_129;
+  "9c58d2f47cb026ff8ee577a296441a3c16da33d310570dda403bb8c73dc16e27";
+const productionLifecycleBytes = 1_328;
 const productionLifecycleSha256 =
-  "27ef64076d005fbdac37b784e4ad3a0329d3ff3d8c40d93167841631ca2dbcf2";
-const productionLifecycleTimestamp = "2026-08-26T08:04:35.1300993Z";
+  "98431065687061e698c8ba3e3e24a331174eb3ffcaf07238107184d309d55cec";
+const productionLifecycleTimestamp = "2026-12-27T02:28:39.7682555Z";
 const maxAttestationBytes = 32_768;
 const candidateName = `WhiteLily-${productVersion}-windows-x64-setup.exe`;
 const lifecycleName = `WhiteLily-${productVersion}-windows-x64-installer-lifecycle.json`;

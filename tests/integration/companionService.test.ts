@@ -2843,6 +2843,8 @@ describe("CompanionService lifecycle", () => {
           });
           return begin(taskLease, authorization);
         };
+        if (allowedActions.includes("dig_block"))
+          value.minecraft.world.nearbyBlocks = [{ name: "stone", position: { x: 1, y: 64, z: 0 } }];
         await value.start();
 
         await startPlayerTurn(value, ownerText);
@@ -3110,6 +3112,13 @@ describe("CompanionService lifecycle", () => {
     it("packs several short query facts into the stopped report packet without losing its failure notice", async () => {
       const value = await beginReport(
         {
+          intentResponses: [
+            taskDecision({
+              naturalReply: null,
+              goal: "只读检查背包与附近的鱼",
+              allowedActions: ["get_inventory", "get_state"],
+            }),
+          ],
           executionResponses: [taskExecutionOutcome("private", "stopped")],
         },
         ["get_inventory", "get_state"],
@@ -4270,6 +4279,7 @@ describe("CompanionService lifecycle", () => {
       ],
       executionResponses: [taskExecutionOutcome("dangerous checks complete", "active")],
     });
+    value.minecraft.world.inventorySummary = [{ name: "stone", count: 1 }];
     await value.start();
     await startPlayerTurn(value, "perform bounded dangerous checks");
     const task = value.taskController.current();
@@ -10083,7 +10093,7 @@ describe("CompanionService task state", () => {
         taskDecision({
           naturalReply: null,
           goal: "collect oak",
-          allowedActions: ["move_to", "dig_block"],
+          allowedActions: ["find_blocks", "move_to", "dig_block"],
         }),
       ],
       codexResponses: [taskExecutionOutcome("", "active")],

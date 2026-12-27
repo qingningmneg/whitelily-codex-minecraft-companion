@@ -119,16 +119,16 @@ describe("public release readiness", () => {
     expect(record).toEqual({
       attestationSchemaVersion: 1,
       productVersion: "0.2.0-beta.3",
-      packageSourceCommit: "a7e25430a2146d9a694c3e148a15d9cf4bb9d307",
-      lifecycleValidationCommit: "a7e25430a2146d9a694c3e148a15d9cf4bb9d307",
+      packageSourceCommit: "d9d04698dd21dc6f11915869a887c88bf7cf02ec",
+      lifecycleValidationCommit: "d9d04698dd21dc6f11915869a887c88bf7cf02ec",
       canonicalLifecyclePath:
         "build/electron-installer/WhiteLily-0.2.0-beta.3-windows-x64-installer-lifecycle.json",
-      lifecycleSha256: "27ef64076d005fbdac37b784e4ad3a0329d3ff3d8c40d93167841631ca2dbcf2",
-      hostPersistedLastWriteTimeUtc: "2026-08-26T08:04:35.1300993Z",
+      lifecycleSha256: "98431065687061e698c8ba3e3e24a331174eb3ffcaf07238107184d309d55cec",
+      hostPersistedLastWriteTimeUtc: "2026-12-27T02:28:39.7682555Z",
       candidate: {
         filename: "WhiteLily-0.2.0-beta.3-windows-x64-setup.exe",
-        bytes: 235_513_345,
-        sha256: "60cc9aace8df1ddebf7a08c8f4c4601ba8a60a4909e4b87b1f13a124f391d88c",
+        bytes: 249_594_299,
+        sha256: "9c58d2f47cb026ff8ee577a296441a3c16da33d310570dda403bb8c73dc16e27",
         signature: "unsigned",
         authenticodeStatus: "NotSigned",
       },
@@ -159,9 +159,9 @@ describe("public release readiness", () => {
           "delete_data",
           "candidate_principal_removed",
         ],
-        candidateSha256: "60cc9aace8df1ddebf7a08c8f4c4601ba8a60a4909e4b87b1f13a124f391d88c",
+        candidateSha256: "9c58d2f47cb026ff8ee577a296441a3c16da33d310570dda403bb8c73dc16e27",
         controllerObservedCandidateSha256:
-          "60cc9aace8df1ddebf7a08c8f4c4601ba8a60a4909e4b87b1f13a124f391d88c",
+          "9c58d2f47cb026ff8ee577a296441a3c16da33d310570dda403bb8c73dc16e27",
         baselineSha256: "e3ba23e37d62eee8697c7a3af94206357acf3bae0755a61e8b92702aa60a8cd4",
         controllerObservedBaselineSha256:
           "e3ba23e37d62eee8697c7a3af94206357acf3bae0755a61e8b92702aa60a8cd4",
