@@ -798,6 +798,32 @@ function clearings(
 
 type Watch = ReturnType<NonNullable<MinecraftPort["watchLogDrop"]>>;
 type Loose = { watch: Watch; id: number; side: Vec3; at: Vec3; source: Vec3 };
+
+type ColumnDrop = { witness: Watch; id: number; position: Vec3 };
+
+// A log can be picked up between probes, or while preparing a move. Count
+// only a receipt from the same watcher that identified the original drop.
+function columnAccountedFor(
+  expected: ColumnDrop[],
+  pending: ColumnDrop[],
+  missing: number,
+  seen: Set<number>,
+): boolean {
+  if (!expected.length || pending.length !== missing || pending.length > expected.length)
+    return false;
+  const ids = new Set<number>();
+  const live = new Map(pending.map((d) => [d.witness, d.id]));
+  if (live.size !== pending.length) return false;
+  for (const { witness, id } of expected) {
+    if (!Number.isSafeInteger(id) || seen.has(id) || ids.has(id)) return false;
+    ids.add(id);
+    if (live.has(witness)) {
+      if (live.get(witness) !== id) return false;
+      live.delete(witness);
+    } else if (witness.collectedId?.() !== id || !witness.collected(id)) return false;
+  }
+  return live.size === 0;
+}
 type CampAction = Extract<
   GameAction,
   { kind: "move_to" | "dig_block" | "place_block" | "equip_item" }
@@ -1671,7 +1697,11 @@ export class TimberCamp {
       };
       const gather = async (side: Vec3, prior?: Loose) => {
         const wanted = this.before - this.installed.size;
-        const drops = () => watches.flatMap((watch) => watch.liveDrop?.() ?? []);
+        const drops = (): ColumnDrop[] =>
+          watches.flatMap((witness) => {
+            const d = witness.liveDrop?.();
+            return d ? [{ witness, id: d.id, position: { ...d.position } }] : [];
+          });
         const landed = (position: Vec3) => Math.abs(position.y - side.y) <= 0.05;
         const readyToCollect = (pending: ReturnType<typeof drops>) =>
           pending.length === wanted - stock(w) && pending.every((d) => landed(d.position));
@@ -1787,16 +1817,89 @@ export class TimberCamp {
           if (stock(w) < wanted) {
             const afterProbe = drops();
             guard(
-              readyToCollect(afterProbe) &&
+              columnAccountedFor(unclaimed, afterProbe, wanted - stock(w), seen) &&
                 afterProbe.every(
-                  (current) =>
-                    unclaimed.some((d) => d.id === current.id) &&
-                    gap(current.position, center(side)) <= 1.75,
+                  (d) => landed(d.position) && gap(d.position, center(side)) <= 1.75,
                 ),
               "侧柱外掉落物已变化",
             );
+            // The executor can await preparation between the probe and dispatch.
+            // Reuse the live inventory and our own witnesses for each outward
+            // step. Return legs do not require a drop to still exist.
+            const approach = async (
+              from: Vec3,
+              to: Vec3,
+              expected: ColumnDrop[],
+              extra?: {
+                witness: Watch;
+                id: number;
+                stillThere: (pending: ColumnDrop[]) => boolean;
+              },
+            ) => {
+              const received = new Error("出发前已核实目标原木入包");
+              const permitted = (current: WorldSnapshot) => {
+                const pending = drops();
+                const verified = columnAccountedFor(
+                  expected,
+                  pending,
+                  wanted - stock(current),
+                  seen,
+                );
+                const accounted =
+                  verified &&
+                  pending.every(({ id, position }) => {
+                    const start = expected.find((d) => d.id === id)?.position;
+                    return (
+                      start !== undefined &&
+                      landed(position) &&
+                      Math.floor(position.x) === Math.floor(start.x) &&
+                      Math.floor(position.z) === Math.floor(start.z) &&
+                      gap(position, start) <= 0.04 &&
+                      gap(position, center(side)) <= 1.75
+                    );
+                  });
+                // The extra step addresses just one log. If we received that
+                // log, return by the checked route even if another is pending.
+                // The final inventory and receipt checks still require both.
+                const targetReceived =
+                  extra &&
+                  !prior &&
+                  expected.some((d) => d.witness === extra.witness && d.id === extra.id) &&
+                  !pending.some((d) => d.witness === extra.witness);
+                if (
+                  accounted &&
+                  (!pending.length || targetReceived) &&
+                  ok() &&
+                  sameCell(walkingCell(mc, current.botPosition), from)
+                ) {
+                  w = current;
+                  throw received;
+                }
+                const unchanged =
+                  accounted &&
+                  pending.length > 0 &&
+                  (!prior || this.sameDrop(read, prior)) &&
+                  (!extra || extra.stillThere(pending));
+                if (!unchanged)
+                  this.interruption = "原木掉落凭据、位置或背包数量已变化，已停止靠近";
+                return unchanged;
+              };
+              try {
+                await move([from, to], permitted);
+                return true;
+              } catch (error) {
+                // Only the exact pre-dispatch refusal can skip an outward
+                // step. An ambiguous movement failure must not start a return.
+                if (error !== received || !ok()) throw error;
+                return false;
+              }
+            };
             for (const witness of watches) attempted.add(witness);
-            await move([c, side], () => !prior || this.sameDrop(read, prior));
+            if (!(await approach(c, side, afterProbe))) {
+              guard(centred(), "原木已收回，但未核实站在掩体中心");
+              finishColumn();
+              return;
+            }
             // A drop from the upper log may slide past the pillar. Take one
             // extra cardinal step only toward a witnessed item on dry ground.
             // Verify both directions first. Never chase a moving or merged item.
@@ -1818,19 +1921,17 @@ export class TimberCamp {
                 }
                 const to = pickupApproach(side, cell, drop.position, read);
                 if (!to) continue;
-                const stillThere = () => {
-                  const current = watch.liveDrop?.();
+                const stillThere = (pending: ColumnDrop[]) => {
+                  const current = pending.find((item) => item.id === drop.id);
                   return !!(
                     current &&
-                    current.id === drop.id &&
+                    current.witness === watch &&
                     Math.abs(current.position.y - to.y) <= 0.05 &&
                     Math.floor(current.position.x) === cell.x &&
                     Math.floor(current.position.z) === cell.z &&
+                    gap(current.position, drop.position) <= 0.04 &&
                     (sameCell(cell, to) ||
-                      (!prior &&
-                        gap(current.position, drop.position) <= 0.04 &&
-                        gap(current.position, center(to)) <= 1 &&
-                        dryStand(read, cell))) &&
+                      (!prior && gap(current.position, center(to)) <= 1 && dryStand(read, cell))) &&
                     gap(current.position, center(side)) <= 1.75
                   );
                 };
@@ -1838,7 +1939,7 @@ export class TimberCamp {
                   sameCell(to, c) ||
                   horizontal(side, to) !== 1 ||
                   !dryStand(read, to) ||
-                  !stillThere()
+                  !stillThere(drops())
                 )
                   continue;
                 guard(
@@ -1848,14 +1949,21 @@ export class TimberCamp {
                 await probe(side, to);
                 await probe(to, side);
                 w = await observe();
-                if (stock(w) >= wanted || !stillThere()) break;
+                const beforeStep = drops();
+                if (stock(w) >= wanted || !stillThere(beforeStep)) break;
                 guard(!prior || this.sameDrop(read, prior), "已经确认的掉落物发生变化");
+                if (
+                  !columnAccountedFor(afterProbe, beforeStep, wanted - stock(w), seen) ||
+                  !beforeStep.every(
+                    (d) => landed(d.position) && gap(d.position, center(side)) <= 1.75,
+                  )
+                )
+                  break;
                 this.note({ event: "pickup-step", phase, id: drop.id, side, to });
-                await move(
-                  [side, to],
-                  () => stillThere() && (!prior || this.sameDrop(read, prior)),
-                );
-                await move([to, side]);
+                if (
+                  await approach(side, to, beforeStep, { witness: watch, id: drop.id, stillThere })
+                )
+                  await move([to, side]);
                 break;
               }
             }

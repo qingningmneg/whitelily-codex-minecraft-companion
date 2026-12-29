@@ -56,6 +56,8 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     cuts: 0,
     moves: [] as Vec3[],
     blocked: [] as Vec3[],
+    prepareMove: undefined as ((to: Vec3) => void) | undefined,
+    priorMatches: true,
     collectAt: undefined as Vec3 | undefined,
     travel: 0,
     disposed: 0,
@@ -110,7 +112,7 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     const at = { x: 100.5, y: 64, z: 101.5 };
     const watch = {
       liveDrop: () => ({ id: 22, position: { ...at } }),
-      matches: (id: number) => id === 22,
+      matches: (id: number) => data.priorMatches && id === 22,
       resume: () => true,
       suspend: () => true,
       collectedId: () => undefined,
@@ -189,6 +191,7 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
         fence: { roadStillSafe(): boolean },
       ) => {
         prepared = true;
+        if (a.kind === "move_to") data.prepareMove?.(a.position);
         if (!fence.roadStillSafe()) return { status: "denied" };
         if (a.kind === "move_to") {
           data.moves.push({ ...a.position });
@@ -327,6 +330,226 @@ const side = { x: 99, y: 64, z: 100 };
 const west = { x: 98, y: 64, z: 100 };
 const south = { x: 99, y: 64, z: 101 };
 const centre = { x: 100, y: 64, z: 100 };
+
+for (const target of [side, west]) {
+  it.each([
+    "vanished",
+    "stock increased",
+    "stock decreased",
+    "same cell drift",
+    "cell crossing",
+    "height",
+    ...(target === side ? ["radius"] : []),
+  ])("withholds the move to x=" + target.x + " after preparation (%s)", async (change) => {
+    const { data, run, notes } = scenario();
+    data.loose = {
+      x: change === "cell crossing" ? 98.99 : change === "radius" ? 97.76 : 98.5,
+      y: change === "height" ? 64.04 : 64,
+      z: 100.5,
+    };
+    const alter = vi.fn(() => {
+      if (change === "vanished") data.loose = undefined;
+      if (change === "stock increased") data.stock++;
+      if (change === "stock decreased") data.stock--;
+      if (change === "same cell drift") data.loose!.x += 0.041;
+      if (change === "cell crossing") data.loose!.x += 0.02;
+      if (change === "height") data.loose!.y += 0.02;
+      if (change === "radius") data.loose!.x -= 0.02;
+    });
+    data.prepareMove = (to) => {
+      if (to.x === target.x) alter();
+    };
+    await run();
+    expect(alter).toHaveBeenCalledOnce();
+    expect(data.moves).toEqual(target === side ? [] : [side]);
+    expect(data.cuts).toBe(1);
+    expect(data.disposed).toBe(1);
+    expect(notes.at(-1)?.event).toBe("stopped");
+  });
+
+  it("collects a witnessed log after slight movement toward x=" + target.x, async () => {
+    const { data, run, notes } = scenario();
+    data.loose = { x: target.x + 0.5, y: 64, z: 100.5 };
+    data.collectAt = target;
+    data.prepareMove = (to) => {
+      if (data.loose && to.x === target.x) data.loose.x += 0.039;
+    };
+    expect(await run()).toContain("核实收回 10 根");
+    expect(data.moves).toEqual(target === side ? [side, centre] : [side, west, side, centre]);
+    expect(data.stock).toBe(99);
+    expect(notes.at(-1)?.event).toBe("done");
+  });
+}
+
+it.each([side.x, west.x])(
+  "avoids a redundant step to x=%i when collection is witnessed during preparation",
+  async (x) => {
+    const { data, run } = scenario(1, false, true);
+    data.loose = { x: x + 0.5, y: 64, z: 100.5 };
+    data.prepareMove = (to) => {
+      if (to.x === x && data.loose) {
+        data.loose = undefined;
+        data.stock++;
+      }
+    };
+    expect(await run()).toContain("核实收回 10 根");
+    expect(data.moves).toEqual(x === side.x ? [] : [side, centre]);
+    expect(data.stock).toBe(99);
+  },
+);
+
+it.each(["missing", "wrong", "hostile"] as const)(
+  "never treats a %s receipt as a safe pickup",
+  async (fault) => {
+    const { data, minecraft, run, notes } = scenario(1, false, true);
+    data.loose = { x: 98.5, y: 64, z: 100.5 };
+    const watch = minecraft.watchLogDrop;
+    minecraft.watchLogDrop = () => {
+      const witness = watch();
+      if (fault === "wrong") {
+        witness.collectedId = () => (data.loose ? undefined : 914);
+        witness.collected = (id) => id === 914;
+      }
+      return witness;
+    };
+    data.prepareMove = (to) => {
+      if (to.x !== west.x) return;
+      data.witnessed = fault !== "missing";
+      data.loose = undefined;
+      data.stock++;
+      if (fault === "hostile")
+        data.change.nearbyHostiles = [
+          { entityId: 123, kind: "skeleton", position: { x: 100, y: 64, z: 97 } },
+        ];
+    };
+    await run();
+    expect(data.moves).toEqual([side]);
+    expect(data.stock).toBe(99);
+    expect(notes.at(-1)?.event).toBe("stopped");
+  },
+);
+
+it.each(["duplicate", "replacement", "drift"])(
+  "checks the second drop before leaving the centre (%s)",
+  async (change) => {
+    const { data, minecraft, run, notes } = scenario(2);
+    const watch = minecraft.watchLogDrop;
+    data.loose = { x: 99.5, y: 64, z: 100.5 };
+    let second = 101;
+    const position = { ...data.loose };
+    minecraft.watchLogDrop = () => {
+      const witness = watch();
+      if (data.cuts === 1) witness.liveDrop = () => ({ id: second, position: { ...position } });
+      return witness;
+    };
+    const alter = vi.fn(() => {
+      if (change === "duplicate") second = 100;
+      if (change === "replacement") second = 102;
+      if (change === "drift") position.z += 0.05;
+    });
+    data.prepareMove = alter;
+    await run();
+    expect(alter).toHaveBeenCalledOnce();
+    expect(data).toMatchObject({ cuts: 2, disposed: 2, stock: 97, moves: [] });
+    expect(notes.at(-1)?.event).toBe("stopped");
+  },
+);
+
+it.each(["unverified", "collected", "during preparation"] as const)(
+  "tracks both logs when one leaves the ground before the extra step (%s)",
+  async (change) => {
+    const { data, minecraft, run } = scenario(2, false, true);
+    const makeWatch = minecraft.watchLogDrop;
+    data.loose = { x: 98.5, y: 64, z: 100.5 };
+    data.collectAt = west;
+    let taken = false;
+    minecraft.watchLogDrop = () => {
+      const w = makeWatch();
+      if (data.cuts === 1) {
+        w.liveDrop = () =>
+          taken ? undefined : { id: 101, position: { x: 99.4, y: 64, z: 100.4 } };
+        w.collectedId = () => (taken && change !== "unverified" ? 101 : undefined);
+        w.collected = (id) => id === 101 && w.collectedId() === id;
+      }
+      return w;
+    };
+    const collect = () => {
+      taken = true;
+      data.stock++;
+    };
+    const probe = minecraft.probeDryPath;
+    minecraft.probeDryPath = async (a, b) => {
+      if (b.x === west.x && change !== "during preparation") collect();
+      return probe(a, b);
+    };
+    data.prepareMove = (to) => {
+      if (to.x === west.x && change === "during preparation") collect();
+    };
+    const reply = await run();
+    expect(taken).toBe(true);
+    if (change === "unverified") {
+      expect(data.moves).toEqual([side, centre]);
+      expect(reply).not.toContain("核实收回 10 根");
+    } else {
+      expect(data.moves).toEqual([side, west, side, centre]);
+      expect(data.stock).toBe(99);
+      expect(reply).toContain("核实收回 10 根");
+    }
+  },
+);
+
+it.each(["remaining", "on return", "no receipt", "other moved"] as const)(
+  "checks the intended log when it is picked up before the extra step (%s)",
+  async (mode) => {
+    const { data, minecraft, run, notes } = scenario(2, false, true);
+    const makeWatch = minecraft.watchLogDrop;
+    data.loose = { x: 98.5, y: 64, z: 100.5 };
+    const other = { x: 99.4, y: 64, z: 100.4 };
+    let taken = false;
+    minecraft.watchLogDrop = () => {
+      const w = makeWatch();
+      if (data.cuts === 1) {
+        w.liveDrop = () => (taken ? undefined : { id: 101, position: { ...other } });
+        w.collectedId = () => (taken ? 101 : undefined);
+        w.collected = (id) => id === 101 && w.collectedId() === id;
+      }
+      return w;
+    };
+    data.prepareMove = (to) => {
+      if (to.x === west.x) {
+        data.loose = undefined;
+        data.stock++;
+        if (mode === "no receipt") data.witnessed = false;
+        if (mode === "other moved") other.z += 0.08;
+      }
+      if (to.x === centre.x && mode === "on return") {
+        taken = true;
+        data.stock++;
+      }
+    };
+    const reply = await run();
+    const canReturn = mode === "remaining" || mode === "on return";
+    expect(data.moves).toEqual(canReturn ? [side, centre] : [side]);
+    expect(data.stock).toBe(mode === "on return" ? 99 : 98);
+    if (mode === "on return") {
+      expect(reply).toContain("核实收回 10 根");
+    } else {
+      expect(notes.at(-1)?.event).toBe("stopped");
+      expect(reply).not.toContain("核实收回 10 根");
+    }
+  },
+);
+
+it("keeps the original witness check when resuming a loose pickup", async () => {
+  const { data, run } = scenario(8, true, true);
+  data.prepareMove = () => {
+    data.priorMatches = false;
+  };
+  await run();
+  expect(data.priorMatches).toBe(false);
+  expect(data.moves).toEqual([]);
+  expect(data.cuts).toBe(0);
+});
 
 it.each([
   { label: "both edges dry", blocked: [], target: west },
