@@ -110,3 +110,16 @@ it("requires an uninterrupted exchange and an owner-supplied landmark", async ()
     expect(prompts.join("")).not.toContain(guide);
   }
 });
+
+it.each([
+  ["It reminds me of a sail.", "Your sail idea would work with a sloped outline."],
+  ["The roof looks like a wave.", "Your wave comparison suggests a curved roof."],
+])(
+  "attributes a visual impression to its speaker on the first turn: %s",
+  async (message, reply) => {
+    const { prompts } = await checkPosition(message, [], { reply });
+    expect(prompts[0]).toContain("对方的印象");
+    expect(prompts[0]).toContain("没有现场画面");
+    expect(prompts[0]).toContain(JSON.stringify({ ownerMessage: message }));
+  },
+);
