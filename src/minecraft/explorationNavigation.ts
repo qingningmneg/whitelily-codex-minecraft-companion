@@ -252,6 +252,12 @@ export async function probePath(
   return "unknown";
 }
 
+const corridorResets = new WeakMap<object, (reason: unknown) => void>();
+
+export function noteCorridorReset(goal: object, reason: unknown): void {
+  corridorResets.get(goal)?.(reason);
+}
+
 export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], movements: Movements) {
   // During a diagonal step the player's centre may briefly cross either checked
   // corner. A shove into any other cell invalidates the goal on the same tick.
@@ -292,11 +298,93 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
     if (node.y !== cell.y - 1 / 16) return;
     if (dryPathSurface(bot, { ...cell, y: cell.y - 1 })) return cell;
   }
+  const goal = new goals.GoalBlock(target.x, target.y, target.z);
+  // A terrain reset discards the SDK's Move objects. A new start may
+  // continue only the edge the bot actually walked into on this goal.
+  let progress = 0;
+  let issuedThrough = 0;
+  let restart = false;
+  let restartStart: Move | undefined;
+  const ownsWalk = () => bot.pathfinder.goal === goal && bot.pathfinder.movements === movements;
+  const crossing = (feet: Vec3, a: Vec3, b: Vec3) =>
+    a.y === b.y &&
+    feet.y === a.y &&
+    a.x !== b.x &&
+    a.z !== b.z &&
+    ((feet.x === a.x && feet.z === b.z) || (feet.x === b.x && feet.z === a.z)) &&
+    !route.some((p) => sameCell(p, feet));
+  goal.isValid = () => {
+    const ok = valid();
+    if (progress < 0 || !ownsWalk()) return ok;
+    if (!ok) {
+      progress = -1;
+      return false;
+    }
+    const feet = dryFeetCell(bot, bot.entity.position);
+    const here = route[progress]!;
+    const next = route[progress + 1];
+    if (!sameCell(feet, here)) {
+      if (!next || issuedThrough <= progress) progress = -1;
+      else if (sameCell(feet, next)) progress++;
+      else if (!crossing(feet, here, next)) progress = -1;
+    }
+    return true;
+  };
+  // The SDK evaluates the goal's heuristic on the new start before
+  // expanding it. A search for another goal can share our Movements.
+  const heuristic = goal.heuristic.bind(goal);
+  goal.heuristic = (node) => {
+    if (restart && node.cost === 0 && !issued.has(node)) {
+      restart = false;
+      restartStart = node;
+    }
+    return heuristic(node);
+  };
+  corridorResets.set(goal, (reason) => {
+    restartStart = undefined;
+    restart =
+      (reason === "block_updated" || reason === "chunk_loaded") &&
+      progress >= 0 &&
+      issuedThrough > progress &&
+      ownsWalk();
+  });
+
+  function restartIndex(node: Move) {
+    const start = restartStart;
+    restartStart = undefined;
+    restart = false;
+    if (start !== node) return -1;
+    if (
+      !ownsWalk() ||
+      !goal.isValid() ||
+      progress < 0 ||
+      bot.entity.onGround !== true ||
+      ("isInWater" in bot.entity && bot.entity.isInWater === true) ||
+      node.cost !== 0 ||
+      !plainStep(node) ||
+      node.hash !== `${node.x},${node.y},${node.z}` ||
+      !sameCell(node, dryFeetCell(bot, bot.entity.position))
+    )
+      return -1;
+    const here = route[progress]!;
+    const next = route[progress + 1];
+    // A diagonal side cell is not a branch. It can only finish the
+    // original diagonal via its already checked endpoint.
+    if (!next || issuedThrough <= progress) return -1;
+    return sameCell(node, here) || crossing(node, here, next) ? progress : -1;
+  }
   const neighbors = movements.getNeighbors.bind(movements);
   movements.getNeighbors = (node) => {
-    const cell = issued.has(node) ? searchCell(node) : sameCell(node, route[0]!) ? node : undefined;
+    const known = issued.has(node);
+    const cell = known ? searchCell(node) : node;
     if (!cell) return [];
-    const i = route.findIndex((p) => sameCell(p, cell));
+    let i: number;
+    if (known) i = route.findIndex((p) => sameCell(p, cell));
+    else if (sameCell(node, route[0]!)) {
+      restart = false;
+      restartStart = undefined;
+      i = 0;
+    } else i = restartIndex(node);
     const allowed = i >= 0 ? route[i + 1] : undefined;
     if (!allowed || !valid()) return [];
     const from = sameCell(node, cell) ? node : { ...node, x: cell.x, y: cell.y, z: cell.z };
@@ -304,11 +392,11 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
       if (!sameCell(next, allowed) || !plainStep(next)) return false;
       const previous = issued.get(next);
       if (previous) return sameCell(previous, next);
+      issuedThrough = Math.max(issuedThrough, i + 1);
       issued.set(next, { x: next.x, y: next.y, z: next.z });
       return true;
     });
   };
-  const goal = new goals.GoalBlock(target.x, target.y, target.z);
   // A partial can include the final waypoint before A* pops it. The SDK
   // also asks isEnd about the player's floored position, an unissued Vec3.
   const isEnd = goal.isEnd.bind(goal);
@@ -317,7 +405,6 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
     const cell = searchCell(node);
     return !!cell && sameCell(cell, target) && valid();
   };
-  goal.isValid = valid;
   bot.pathfinder.setMovements(movements);
   return goal;
 }

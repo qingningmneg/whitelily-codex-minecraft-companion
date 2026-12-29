@@ -9,6 +9,7 @@ import {
   campMovements,
   visibleTarget,
   corridorGoal,
+  noteCorridorReset,
   dryFeetCell,
 } from "../../src/minecraft/explorationNavigation.js";
 import { MineflayerResourceReader } from "../../src/minecraft/mineflayerResourceReader.js";
@@ -45,6 +46,146 @@ function fixture() {
   return { bot, set, policy };
 }
 describe("installed Java 1.21.5 resource navigation dependencies", () => {
+  describe("an SDK search reset during an approved dry walk", () => {
+    function walking() {
+      const { bot, policy, set } = fixture();
+      // Two diagonals, with a straight step between them. The SDK must
+      // rebuild Move objects when terrain changes during a walk.
+      const route = [
+        new Vec3(5, 64, 5),
+        new Vec3(4, 64, 6),
+        new Vec3(4, 64, 7),
+        new Vec3(3, 64, 8),
+      ];
+      const moves = policy();
+      const goal = corridorGoal(bot, route.at(-1)!, route, moves);
+      bot.pathfinder.setGoal(goal);
+      bot.on("path_reset", (reason) => noteCorridorReset(goal, reason));
+      const search = () => bot.pathfinder.getPathTo(moves, goal);
+      const initial = search();
+      expect(initial.status).toBe("success");
+      expect(initial.path).toHaveLength(3);
+      const enter = (x: number, z: number) => {
+        bot.entity.position = new Vec3(x + 0.5, 64, z + 0.5);
+        expect(goal.isValid()).toBe(true);
+      };
+      return { bot, route, goal, moves, enter, search, set };
+    }
+
+    it("restarts from a diagonal crossing when the SDK itself invalidates a loaded path", () => {
+      const { bot } = walking();
+      Object.assign(bot, {
+        version: "1.21.5",
+        controlState: {},
+        look: vi.fn(),
+        setControlState: vi.fn(),
+        physics: require("prismarine-physics").Physics(bot.registry, bot.world),
+      });
+      Object.assign(bot.inventory, { slots: [] });
+      Object.assign(bot.entity, { velocity: new Vec3(0, 0, 0), yaw: 0, pitch: 0, effects: {} });
+      const updates: string[] = [];
+      const resets: string[] = [];
+      bot.on("path_update", (result) => updates.push(result.status + "/" + result.path.length));
+      bot.on("path_reset", (reason) => resets.push(reason));
+      bot.emit("physicsTick");
+      expect(updates).toEqual(["success/3"]);
+      bot.entity.position = new Vec3(5.08, 64, 6.12);
+      bot.emit("chunkColumnLoad", new Vec3(16, 0, 0));
+      expect(resets).toEqual(["chunk_loaded"]);
+      bot.emit("physicsTick");
+      expect(updates).toEqual(["success/3", "success/3"]);
+    });
+
+    it.each([
+      [5, 6, 0],
+      [4, 5, 0],
+      [4, 6, 1],
+    ] as const)("keeps only the remaining edges from live cell %s,%s", (x, z, progress) => {
+      const { bot, route, enter, search } = walking();
+      enter(x, z);
+      bot.emit("path_reset", "chunk_loaded");
+      const resumed = search();
+      expect(resumed.status).toBe("success");
+      expect(resumed.path.map((p) => [p.x, p.y, p.z])).toEqual(
+        route.slice(progress + 1).map((p) => [p.x + 0.5, p.y, p.z + 0.5]),
+      );
+      expect(search().path).toHaveLength(0);
+    });
+
+    it("refuses a start from a different A* target even if its coordinates match", () => {
+      const { bot, moves, enter } = walking();
+      enter(4, 6);
+      bot.emit("path_reset", "block_updated");
+      const other = new pathfinderPackage.goals.GoalBlock(3, 64, 8);
+      expect(bot.pathfinder.getPathTo(moves, other).path).toHaveLength(0);
+    });
+
+    it.each(["goal_updated", "movements_updated", "path_stop", "stop", "foreign_search"] as const)(
+      "discards a pending restart on %s even after restoring the old walk",
+      (event) => {
+        const { bot, moves, enter, goal, search } = walking();
+        enter(4, 6);
+        bot.emit("path_reset", "chunk_loaded");
+        noteCorridorReset(goal, event);
+        bot.pathfinder.setGoal(null);
+        bot.pathfinder.setMovements(moves);
+        bot.pathfinder.setGoal(goal);
+        expect(search().path).toHaveLength(0);
+      },
+    );
+
+    it("retains the next checked endpoint if the SDK resets again on a later edge", () => {
+      const { bot, enter, search } = walking();
+      enter(4, 6);
+      bot.emit("path_reset", "block_updated");
+      expect(search().path).toHaveLength(2);
+      enter(4, 7);
+      enter(3, 7);
+      bot.emit("path_reset", "chunk_loaded");
+      const result = search();
+      expect(result.status).toBe("success");
+      expect(result.path.map((p) => [p.x, p.y, p.z])).toEqual([[3.5, 64, 8.5]]);
+    });
+
+    it.each([
+      "noReset",
+      "otherGoal",
+      "offCourse",
+      "jump",
+      "wetCorner",
+      "unsafe",
+      "stuck",
+      "policy",
+      "airborne",
+      "wrongCell",
+      "tampered",
+    ] as const)("does not adopt a restart under %s", (reason) => {
+      const { bot, enter, search, goal, set, moves } = walking();
+      if (reason === "offCourse") {
+        bot.entity.position = new Vec3(10.5, 64, 10.5);
+        expect(goal.isValid()).toBe(false);
+      }
+      if (reason === "jump") enter(4, 7);
+      else enter(4, 6);
+      if (reason !== "noReset")
+        bot.emit("path_reset", reason === "stuck" ? "stuck" : "chunk_loaded");
+      if (reason === "wetCorner") set(5, 64, 6, "water");
+      if (reason === "unsafe") goal.isValid = () => false;
+      if (reason === "otherGoal") bot.pathfinder.setGoal(null);
+      if (reason === "policy") bot.pathfinder.setMovements(new pathfinderPackage.Movements(bot));
+      if (reason === "airborne") bot.entity.onGround = false;
+      if (reason === "wrongCell" || reason === "tampered") {
+        const MoveClass = require("mineflayer-pathfinder/lib/move.js");
+        const node = new MoveClass(4, 64, reason === "wrongCell" ? 7 : 6, 0, 0);
+        goal.heuristic(node);
+        if (reason === "tampered") node.toBreak.push(node);
+        expect(moves.getNeighbors(node)).toHaveLength(0);
+        return;
+      }
+      expect(search().path).toHaveLength(0);
+    });
+  });
+
   it("finds a dry camp detour in one search when the shortest path crosses a fern", async () => {
     const { bot, set, policy } = fixture();
     const from = new Vec3(5, 64, 5),

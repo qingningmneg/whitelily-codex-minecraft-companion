@@ -11,6 +11,7 @@ import type { OreReviewOptions } from "./orePreviewTiming.js";
 import { isOreBlock, ORE_CONFIRM_REQUIRED, ORE_TOOL_REQUIRED } from "./oreGuard.js";
 import {
   corridorGoal,
+  noteCorridorReset,
   journeyCell,
   dryFeetCell,
   probePath,
@@ -825,6 +826,96 @@ function packetOverworldBedCapability(packet: unknown): boolean | undefined {
   if (nbt?.type !== "compound") return false;
   const bedWorks = objectRecord(objectRecord(nbt.value)?.bed_works);
   return bedWorks?.type === "byte" && bedWorks.value === 1;
+}
+
+// Per-corridor diagnostics only. Never retain SDK results, invoke counter getters,
+// or use these observations to decide ownership, arrival or movement.
+function corridorTrace(bot: Bot, route: readonly Vec3[]) {
+  function feet() {
+    try {
+      // Raw floored feet at event time, without probing blocks or calling goal.isValid().
+      const p = floorCell(bot.entity.position);
+      if (![p.x, p.y, p.z].every(Number.isSafeInteger)) return "unknown";
+      if (sameCell(p, route[0]!)) return "start";
+      if (sameCell(p, route.at(-1)!)) return "end";
+      if (route.some((q) => sameCell(p, q))) return "waypoint";
+      for (let i = 1; i < route.length; i++) {
+        const a = route[i - 1]!,
+          b = route[i]!;
+        if (p.y < Math.min(a.y, b.y) || p.y > Math.max(a.y, b.y) + 1) continue;
+        if (
+          a.x !== b.x &&
+          a.z !== b.z &&
+          ((p.x === a.x && p.z === b.z) || (p.x === b.x && p.z === a.z))
+        )
+          return "corner";
+        if ((p.x === a.x && p.z === a.z) || (p.x === b.x && p.z === b.z)) return "vertical";
+      }
+      return "outside";
+    } catch {
+      return "unknown";
+    }
+  }
+  function count(result: unknown, key: string) {
+    try {
+      const n: unknown = Object.getOwnPropertyDescriptor(result, key)?.value;
+      if (typeof n === "number" && Number.isSafeInteger(n) && n >= 0 && n <= 1_000_000) return n;
+    } catch {
+      // Missing or inaccessible telemetry is not zero.
+    }
+    return null;
+  }
+  const reasons = new Set([
+    "goal_updated",
+    "movements_updated",
+    "block_updated",
+    "chunk_loaded",
+    "goal_moved",
+    "dig_error",
+    "no_scaffolding_blocks",
+    "place_error",
+    "stuck",
+  ]);
+  const resets = new Map<string, number>();
+  const contexts = new WeakSet<object>();
+  const increment = (n: number) => Math.min(1_000_000, n + 1);
+  let searches = 0,
+    updates = 0;
+  let first: object | undefined, last: object | undefined, lastReset: object | undefined;
+  return {
+    update(result: unknown, status: string, nodes: number | "unknown", search: unknown) {
+      const known = search !== null && typeof search === "object";
+      if (known && !contexts.has(search)) {
+        contexts.add(search);
+        searches = increment(searches);
+      }
+      updates = increment(updates);
+      last = {
+        status,
+        nodes,
+        feet: feet(),
+        visitedNodes: count(result, "visitedNodes"),
+        generatedNodes: count(result, "generatedNodes"),
+        contextKnown: known,
+      };
+      first ??= last;
+    },
+    reset(value: unknown) {
+      const reason = typeof value === "string" && reasons.has(value) ? value : "unknown";
+      resets.set(reason, increment(resets.get(reason) ?? 0));
+      lastReset = { reason, afterUpdates: updates, feet: feet() };
+    },
+    summary() {
+      return JSON.stringify({
+        updates,
+        searches,
+        first,
+        last,
+        resets: Object.fromEntries(resets),
+        lastReset,
+      });
+    },
+  };
 }
 
 export class MineflayerAdapter implements MinecraftPort {
@@ -1848,6 +1939,7 @@ export class MineflayerAdapter implements MinecraftPort {
       }
       await this.walkToGoal(session, signal, goal, {
         dry: true,
+        corridor,
         hasArrived: () =>
           goal.isValid() && sameCell(dryFeetCell(bot, bot.entity.position), position),
       });
@@ -1928,7 +2020,7 @@ export class MineflayerAdapter implements MinecraftPort {
     session: MineflayerSession,
     signal: AbortSignal,
     goal: PathfinderGoals.Goal,
-    options: { dry?: boolean; hasArrived?: () => boolean } = {},
+    options: { dry?: boolean; hasArrived?: () => boolean; corridor?: readonly Vec3[] } = {},
   ): Promise<void> {
     const { bot } = session;
     const inWater = () => options.dry && "isInWater" in bot.entity && bot.entity.isInWater === true;
@@ -1942,16 +2034,22 @@ export class MineflayerAdapter implements MinecraftPort {
     try {
       // Keep ownership of the SDK's partial searches and movement cleanup on
       // each leg. A successful goto alone does not establish arrival.
-      await this.gotoWithArrival(session, signal, goal, () => {
-        if (inWater()) throw new Error("long walk entered water");
-        if (options.hasArrived) return options.hasArrived();
-        const { x, y, z } = bot.entity.position;
-        if (![x, y, z].every(Number.isFinite)) return false;
-        const feet = minecraftVec3({ x, y, z }).floored();
-        const reached = (node: PrismarineVec3) => goal.isEnd(node as PrismarineVec3 & Move);
-        const onPartialBlock = bot.entity.onGround === true && y > feet.y;
-        return reached(feet) || (onPartialBlock && reached(feet.offset(0, 1, 0)));
-      });
+      await this.gotoWithArrival(
+        session,
+        signal,
+        goal,
+        () => {
+          if (inWater()) throw new Error("long walk entered water");
+          if (options.hasArrived) return options.hasArrived();
+          const { x, y, z } = bot.entity.position;
+          if (![x, y, z].every(Number.isFinite)) return false;
+          const feet = minecraftVec3({ x, y, z }).floored();
+          const reached = (node: PrismarineVec3) => goal.isEnd(node as PrismarineVec3 & Move);
+          const onPartialBlock = bot.entity.onGround === true && y > feet.y;
+          return reached(feet) || (onPartialBlock && reached(feet.offset(0, 1, 0)));
+        },
+        options.corridor,
+      );
     } catch (error) {
       if (!signal.aborted && this.connection.isCurrentSession(session)) {
         if (inWater())
@@ -4620,7 +4718,9 @@ export class MineflayerAdapter implements MinecraftPort {
     signal: AbortSignal,
     goal: Parameters<Bot["pathfinder"]["goto"]>[0],
     hasArrived: () => boolean,
+    corridor?: readonly Vec3[],
   ): Promise<void> {
+    const trace = corridor ? corridorTrace(session.bot, corridor) : undefined;
     let pathStatus = "unobserved";
     let pathNodes: number | "unknown" = "unknown";
     let observing = false;
@@ -4638,6 +4738,7 @@ export class MineflayerAdapter implements MinecraftPort {
       const error = new Error(
         "navigation completed without a confirmed arrival " +
           `(sdk_path_status=${pathStatus}; sdk_path_nodes=${pathNodes})`,
+        trace ? { cause: trace.summary() } : undefined,
       );
       error.name = "NavigationArrivalNotConfirmed";
       return error;
@@ -4651,10 +4752,12 @@ export class MineflayerAdapter implements MinecraftPort {
     // SDK setGoal resets AStar even when the caller reuses the exact goal object.
     // The initial goto event precedes partial0 and cannot invalidate continuation.
     const onGoalUpdated = () => {
+      if (corridor) noteCorridorReset(goal, "goal_updated");
       ownsPartial = false;
       invalidateContinuation();
     };
     const onPathStopped = () => {
+      if (corridor) noteCorridorReset(goal, "path_stop");
       invalidateContinuation();
       if (!observing || !ownsPartial) return;
       ownsPartial = false;
@@ -4687,9 +4790,21 @@ export class MineflayerAdapter implements MinecraftPort {
       }
       const guarded = function (this: unknown, ...args: unknown[]) {
         if (!observing) throw abortError();
-        if (!onlyWhenChanged) invalidateContinuation();
+        if (!onlyWhenChanged) {
+          if (
+            corridor &&
+            (name !== "getPathTo" ||
+              args[1] !== goal ||
+              args[0] !== session.bot.pathfinder.movements)
+          )
+            noteCorridorReset(goal, "reset");
+          invalidateContinuation();
+        }
         const result: unknown = Reflect.apply(original, this, args);
-        if (onlyWhenChanged && result === true) invalidateContinuation();
+        if (onlyWhenChanged && result === true) {
+          if (corridor) noteCorridorReset(goal, "goal_moved");
+          invalidateContinuation();
+        }
         return result;
       };
       resetGuardRestorers.push(() => {
@@ -4727,6 +4842,7 @@ export class MineflayerAdapter implements MinecraftPort {
       pathNodes = "unknown";
       ownsSearch = false;
       ownsPartial = false;
+      let search: unknown;
       try {
         if (value === null || typeof value !== "object") return;
         const result = value as {
@@ -4754,6 +4870,7 @@ export class MineflayerAdapter implements MinecraftPort {
             pathNodes = length;
         }
         const context = result.context;
+        search = context;
         // A non-empty partial also retains a live search. ownsSearch only
         // tracks the special empty-path continuation below.
         ownsPartial =
@@ -4773,6 +4890,7 @@ export class MineflayerAdapter implements MinecraftPort {
         pathNodes = "unknown";
         ownsSearch = false;
       } finally {
+        trace?.update(value, pathStatus, pathNodes, search);
         if (
           !ownsSearch ||
           typeof pathNodes !== "number" ||
@@ -4801,7 +4919,13 @@ export class MineflayerAdapter implements MinecraftPort {
       { event: "goal_updated", listener: onGoalUpdated, attempted: false },
       {
         event: "path_reset",
-        listener: invalidateContinuation,
+        listener: (reason) => {
+          if (observing && corridor) {
+            noteCorridorReset(goal, reason);
+            trace?.reset(reason);
+          }
+          invalidateContinuation();
+        },
         attempted: false,
       },
       {
@@ -4818,6 +4942,7 @@ export class MineflayerAdapter implements MinecraftPort {
       },
     ];
     const stopObserving = () => {
+      if (corridor) noteCorridorReset(goal, "released");
       observing = false;
       if (detaching) return;
       detaching = true;

@@ -7798,6 +7798,80 @@ describe("MineflayerAdapter", () => {
       const controller = new AbortController();
       return { bot, adapter, controller, signal: controller.signal };
     }
+    it("revokes the pending terrain restart when the adapter loses the walk", async () => {
+      const { bot, adapter, signal } = await dryFixture();
+      const navigation = await import("../../src/minecraft/explorationNavigation.js");
+      const notice = vi.spyOn(navigation, "noteCorridorReset");
+      const reasons: unknown[] = [];
+      bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+        const finder = bot.pathfinder;
+        const clearAfter = (change: () => void) => {
+          bot.emit("path_reset", "block_updated");
+          const index = notice.mock.calls.length;
+          change();
+          reasons.push(
+            ...notice.mock.calls
+              .slice(index)
+              .filter(([walk]) => walk === goal)
+              .map(([, reason]) => reason),
+          );
+        };
+        clearAfter(() => bot.emit("goal_updated", goal));
+        clearAfter(() => bot.emit("path_stop"));
+        clearAfter(() => finder.setMovements(finder.movements));
+        clearAfter(() => finder.stop());
+        clearAfter(() => Reflect.apply(finder.getPathTo, finder, [finder.movements, {}]));
+        bot.entity.position = cell(2);
+      });
+      try {
+        await adapter.moveTo(cell(2), signal, [cell(0), cell(1), cell(2)]);
+        expect(reasons).toEqual(["goal_updated", "path_stop", "reset", "reset", "reset"]);
+        expect(notice.mock.calls.at(-1)?.[1]).toBe("released");
+      } finally {
+        notice.mockRestore();
+      }
+    });
+
+    it("explains an empty re-search without copying private SDK properties", async () => {
+      const { bot, adapter, signal } = await dryFixture();
+      const route = [cell(0), cell(1, 1), cell(2, 1)];
+      bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+        const context = { goal };
+        bot.emit("path_update", {
+          status: "success",
+          path: [cell(1, 1), cell(2, 1)],
+          context,
+          visitedNodes: 2,
+          generatedNodes: 3,
+        });
+        bot.entity.position = cell(0, 1);
+        bot.emit("path_reset", "chunk_loaded");
+        bot.emit("path_update", {
+          status: "noPath",
+          path: [],
+          context: { goal, privateString: "do-not-copy" },
+          visitedNodes: 1,
+          generatedNodes: 1,
+        });
+      });
+      const error: unknown = await adapter
+        .moveTo(cell(2, 1), signal, route)
+        .catch((reason: unknown) => reason);
+      expect(error).toMatchObject({ name: "NavigationArrivalNotConfirmed" });
+      if (!(error instanceof Error) || typeof error.cause !== "string")
+        throw new Error("missing corridor trace");
+      expect(error.cause).not.toContain("do-not-copy");
+      expect(JSON.parse(error.cause)).toMatchObject({
+        updates: 2,
+        searches: 2,
+        first: { status: "success", feet: "start" },
+        last: { status: "noPath", feet: "corner", visitedNodes: 1, generatedNodes: 1 },
+        resets: { chunk_loaded: 1 },
+        lastReset: { reason: "chunk_loaded", afterUpdates: 1, feet: "corner" },
+      });
+      expect(bot.listenerCount("path_reset")).toBe(0);
+    });
+
     it("advances partial dry probes without resetting live navigation", async () => {
       const { bot, adapter, signal } = await dryFixture();
       bot.pathfinder.getPathFromTo.mockReturnValueOnce(
