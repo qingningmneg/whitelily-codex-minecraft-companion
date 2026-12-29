@@ -446,3 +446,188 @@ describe("installed Java 1.21.5 resource navigation dependencies", () => {
     }
   });
 });
+
+describe("an issued one-block ascent reset at the lip of its landing", () => {
+  function ascent(dx = 1, dz = 0) {
+    const { bot, set, policy } = fixture();
+    const from = bot.entity.position.floored();
+    const to = from.offset(dx, 1, dz);
+    set(to.x, to.y - 1, to.z, "stone");
+    Object.assign(bot, {
+      version: "1.21.5",
+      controlState: {},
+      look: vi.fn(),
+      setControlState: vi.fn(),
+      physics: require("prismarine-physics").Physics(bot.registry, bot.world),
+    });
+    Object.assign(bot.inventory, { slots: [] });
+    Object.assign(bot.entity, {
+      velocity: new Vec3(0, 0, 0),
+      yaw: 0,
+      pitch: 0,
+      effects: {},
+      width: 0.6,
+    });
+    const moves = policy();
+    let forbidden: "toBreak" | "toPlace" | "parkour" | undefined;
+    const sdkNeighbors = moves.getNeighbors.bind(moves);
+    moves.getNeighbors = (node) => {
+      const steps = sdkNeighbors(node);
+      for (const step of steps) {
+        if (step.x !== to.x || step.y !== to.y || step.z !== to.z) continue;
+        if (forbidden === "parkour") step.parkour = true;
+        else if (forbidden) step[forbidden].push(node);
+      }
+      return steps;
+    };
+    const goal = corridorGoal(bot, to, [from, to], moves);
+    bot.pathfinder.setGoal(goal);
+    const resets: string[] = [];
+    bot.on("path_reset", (reason) => {
+      resets.push(reason);
+      noteCorridorReset(goal, reason);
+    });
+    // Snapshot coordinates before the SDK consumes the path or centers the neighbors.
+    const updates: unknown[] = [];
+    bot.on("path_update", ({ status, path }) => {
+      updates.push([
+        status,
+        path.map((p) => [p.x, p.y, p.z, p.toBreak.length, p.toPlace.length, p.parkour]),
+      ]);
+    });
+    const expected = ["success", [[to.x + 0.5, to.y, to.z + 0.5, 0, 0, false]]];
+    const issue = () => {
+      bot.emit("physicsTick");
+      expect(updates).toEqual([expected]);
+    };
+    const land = (gap = 0.125) => {
+      bot.entity.onGround = true;
+      bot.entity.position = from.offset(0.5 + dx * (0.5 - gap), 1, 0.5 + dz * (0.5 - gap));
+      expect(bot.entity.position.floored()).toEqual(from.offset(0, 1, 0));
+    };
+    const reset = () => {
+      // Change an adjacent block without changing either checked column.
+      const p = to.offset(-dz, -1, dx);
+      const oldBlock = bot.blockAt(p)!;
+      set(p.x, p.y, p.z, "dirt");
+      bot.emit("blockUpdate", oldBlock, bot.blockAt(p)!);
+      expect(resets).toEqual(["block_updated"]);
+    };
+    const search = () => bot.pathfinder.getPathTo(moves, goal);
+    const corrupt = (op: NonNullable<typeof forbidden>) => {
+      forbidden = op;
+    };
+    return {
+      bot,
+      set,
+      from,
+      to,
+      moves,
+      goal,
+      issue,
+      land,
+      reset,
+      search,
+      corrupt,
+      updates,
+      expected,
+    };
+  }
+
+  it.each([
+    [1, 0, 0.299, true],
+    [-1, 0, 0.125, false],
+    [0, 1, 0.125, true],
+    [0, -1, 0.299, false],
+  ] as const)("continues only the issued endpoint toward %s,%s", (dx, dz, gap, airborne) => {
+    const { bot, from, to, moves, goal, issue, land, reset, search, updates, expected } = ascent(
+      dx,
+      dz,
+    );
+    issue();
+    if (airborne) {
+      bot.entity.onGround = false;
+      bot.entity.position = from.offset(0.5 + dx * 0.25, 1.125, 0.5 + dz * 0.25);
+      expect(goal.isValid()).toBe(true);
+    }
+    land(gap);
+    reset();
+    const expand = moves.getNeighbors.bind(moves);
+    const offered: number[][] = [];
+    moves.getNeighbors = (node) => {
+      const steps = expand(node);
+      for (const p of steps) offered.push([p.x, p.y, p.z]);
+      return steps;
+    };
+    bot.emit("physicsTick");
+    expect(updates).toEqual([expected, expected]);
+    expect(offered).toEqual([[to.x, to.y, to.z]]);
+    expect(search().path).toHaveLength(0);
+  });
+
+  it.each([
+    "no reset",
+    "chunk reset",
+    "airborne",
+    "no overlap",
+    "wrong edge",
+    "above landing",
+    "off course",
+    "takeoff head",
+    "overhanging side",
+    "wrong width",
+    "at boundary",
+    "missing support",
+    "slab",
+    "low ceiling",
+    "water",
+    "submerged",
+    "foreign search",
+    "replaced goal",
+    "replaced movements",
+    "toBreak",
+    "toPlace",
+    "parkour",
+  ] as const)("denies an ascent restart with %s", (reason) => {
+    const { bot, set, to, moves, issue, land, reset, search, corrupt, goal } = ascent();
+    issue();
+    land(reason === "no overlap" ? 0.301 : reason === "at boundary" ? 0.3 : 0.125);
+    if (reason === "chunk reset") bot.emit("path_reset", "chunk_loaded");
+    else if (reason !== "no reset") reset();
+    if (reason === "takeoff head") set(to.x - 1, to.y + 1, to.z, "stone");
+    if (reason === "overhanging side") bot.entity.position.z += 0.25;
+    if (reason === "wrong width") bot.entity.width = 0.5;
+    if (reason === "airborne") bot.entity.onGround = false;
+    if (reason === "wrong edge") bot.entity.position.x -= 0.75;
+    if (reason === "above landing") bot.entity.position.y += 0.125;
+    if (reason === "off course") {
+      bot.entity.position.z++;
+      expect(goal.isValid()).toBe(false);
+      land();
+    }
+    if (reason === "missing support") set(to.x, to.y - 1, to.z, "air");
+    if (reason === "slab") set(to.x, to.y - 1, to.z, "stone_slab");
+    if (reason === "low ceiling") set(to.x, to.y + 1, to.z, "stone");
+    if (reason === "water") set(to.x, to.y, to.z, "water");
+    if (reason === "submerged") Object.assign(bot.entity, { isInWater: true });
+    if (reason === "foreign search" || reason === "replaced goal") {
+      const other = new pathfinderPackage.goals.GoalBlock(to.x, to.y, to.z);
+      if (reason === "foreign search") {
+        expect(bot.pathfinder.getPathTo(moves, other).path).toHaveLength(0);
+        return;
+      }
+      bot.pathfinder.setGoal(other);
+    }
+    if (reason === "replaced movements")
+      bot.pathfinder.setMovements(new pathfinderPackage.Movements(bot));
+    if (reason === "toBreak" || reason === "toPlace" || reason === "parkour") corrupt(reason);
+    expect(search().path).toHaveLength(0);
+  });
+
+  it("cannot invent the first ascent from a reset before the SDK issued it", () => {
+    const { bot, land, search } = ascent();
+    land();
+    bot.emit("path_reset", "block_updated");
+    expect(search().path).toHaveLength(0);
+  });
+});

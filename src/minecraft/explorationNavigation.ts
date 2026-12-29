@@ -304,6 +304,7 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
   let progress = 0;
   let issuedThrough = 0;
   let restart = false;
+  let blockReset = false;
   let restartStart: Move | undefined;
   const ownsWalk = () => bot.pathfinder.goal === goal && bot.pathfinder.movements === movements;
   const crossing = (feet: Vec3, a: Vec3, b: Vec3) =>
@@ -313,6 +314,49 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
     a.z !== b.z &&
     ((feet.x === a.x && feet.z === b.z) || (feet.x === b.x && feet.z === a.z)) &&
     !route.some((p) => sameCell(p, feet));
+  // The centre can still be above the lower cell after the front of the
+  // player's feet has landed on a full block. Keep the issued step during
+  // the jump, but never use an airborne position as a new search start.
+  const aboveTakeoff = (feet: Vec3, from: Vec3, to: Vec3) =>
+    route.length === 2 &&
+    to.y === from.y + 1 &&
+    Math.abs(to.x - from.x) + Math.abs(to.z - from.z) === 1 &&
+    feet.x === from.x &&
+    feet.z === from.z &&
+    feet.y === to.y;
+  function onLandingEdge(feet: Vec3, from: Vec3, to: Vec3) {
+    if (!aboveTakeoff(feet, from, to)) return false;
+    const { position, width } = bot.entity;
+    // Mineflayer models a walking player as 0.6 blocks wide.
+    if (position.y !== to.y || width !== 0.6) return false;
+    const radius = width / 2;
+    const alongX = from.x !== to.x;
+    const across = alongX ? position.z - from.z : position.x - from.x;
+    if (!(across > radius && across < 1 - radius)) return false;
+    const forward = alongX ? position.x : position.z;
+    const edge = alongX ? Math.max(from.x, to.x) : Math.max(from.z, to.z);
+    const positive = alongX ? to.x > from.x : to.z > from.z;
+    if (!(positive ? forward > edge - radius : forward < edge + radius)) return false;
+    // standing() checks both columns at their own elevations. Check the
+    // raised head above the takeoff and the exact supporting face as well.
+    const head = bot.blockAt(pos(from).offset(0, 2, 0), false);
+    if (!head || !air.has(head.name) || head.isWaterlogged) return false;
+    const below = pos(to).offset(0, -1, 0);
+    const support = bot.blockAt(below, false);
+    const shape = support?.shapes?.[0];
+    return (
+      !!support?.position &&
+      sameCell(support.position, below) &&
+      support.shapes.length === 1 &&
+      !!shape &&
+      shape[0] === 0 &&
+      shape[1] === 0 &&
+      shape[2] === 0 &&
+      shape[3] === 1 &&
+      shape[4] === 1 &&
+      shape[5] === 1
+    );
+  }
   goal.isValid = () => {
     const ok = valid();
     if (progress < 0 || !ownsWalk()) return ok;
@@ -326,7 +370,7 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
     if (!sameCell(feet, here)) {
       if (!next || issuedThrough <= progress) progress = -1;
       else if (sameCell(feet, next)) progress++;
-      else if (!crossing(feet, here, next)) progress = -1;
+      else if (!crossing(feet, here, next) && !aboveTakeoff(feet, here, next)) progress = -1;
     }
     return true;
   };
@@ -342,8 +386,9 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
   };
   corridorResets.set(goal, (reason) => {
     restartStart = undefined;
+    blockReset = reason === "block_updated";
     restart =
-      (reason === "block_updated" || reason === "chunk_loaded") &&
+      (blockReset || reason === "chunk_loaded") &&
       progress >= 0 &&
       issuedThrough > progress &&
       ownsWalk();
@@ -371,7 +416,8 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
     // A diagonal side cell is not a branch. It can only finish the
     // original diagonal via its already checked endpoint.
     if (!next || issuedThrough <= progress) return -1;
-    return sameCell(node, here) || crossing(node, here, next) ? progress : -1;
+    if (sameCell(node, here) || crossing(node, here, next)) return progress;
+    return blockReset && onLandingEdge(node, here, next) ? progress : -1;
   }
   const neighbors = movements.getNeighbors.bind(movements);
   movements.getNeighbors = (node) => {
