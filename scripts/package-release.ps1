@@ -99,7 +99,7 @@ try {
   & git archive --format=zip --output=$sourceArchive HEAD
   if ($LASTEXITCODE -ne 0) { throw "git archive failed." }
   $export = Initialize-SafeDirectoryRoot $export $releaseRoot
-  Expand-Archive -LiteralPath $sourceArchive -DestinationPath $export -Force
+  Expand-ReleaseArchive -Archive $sourceArchive -Destination $export -ReleaseRoot $releaseRoot
   Invoke-ExportPrivacyScan $export
   $stage = Initialize-SafeDirectoryRoot $stage $releaseRoot
   $allow = @("src", "dist", "scripts", "codex-workspace", ".codex", "docs/windows-smoke-test.md", "docs/installation-windows.zh-CN.md", "docs/runtime-architecture.md", "package.json", "package-lock.json", "config.example.toml", "README.md", "README.zh-CN.md", "LICENSE", "NOTICE", "CONTRIBUTING.md", "SECURITY.md", "CHANGELOG.md")
@@ -115,7 +115,7 @@ try {
   [void](Assert-SafePathChain $zip $releaseRoot)
   New-ReproducibleZip $stage $zip
   $verify = Initialize-SafeDirectoryRoot $verify $releaseRoot
-  Expand-Archive -LiteralPath $zip -DestinationPath $verify -Force
+  Expand-ReleaseArchive -Archive $zip -Destination $verify -ReleaseRoot $releaseRoot
   $verifiedFiles = Assert-SafePayload $verify
   if (@(Compare-Object $stageFiles $verifiedFiles).Count -ne 0) { throw "Archive contents do not match the validated staging payload." }
   $hash = Get-Sha256Hex $zip

@@ -17,7 +17,7 @@ try {
   & git archive --format=zip --output=$archive HEAD
   if ($LASTEXITCODE -ne 0) { throw "git archive failed." }
   $candidate = Initialize-SafeDirectoryRoot $candidate $releaseRoot
-  Expand-Archive -LiteralPath $archive -DestinationPath $candidate -Force
+  Expand-ReleaseArchive -Archive $archive -Destination $candidate -ReleaseRoot $releaseRoot
   Push-Location $candidate
   try {
     & git init -b main

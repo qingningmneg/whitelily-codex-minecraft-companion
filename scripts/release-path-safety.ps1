@@ -94,6 +94,25 @@ function Initialize-SafeDirectoryRoot {
   return $fullPath
 }
 
+function Expand-ReleaseArchive {
+  param(
+    [Parameter(Mandatory = $true)][string]$Archive,
+    [Parameter(Mandatory = $true)][string]$Destination,
+    [Parameter(Mandatory = $true)][string]$ReleaseRoot
+  )
+  $zip = Assert-SafeChildPath $Archive $ReleaseRoot
+  $directory = Assert-SafeChildPath $Destination $ReleaseRoot
+  [void](Assert-SafePathChain $zip $ReleaseRoot)
+  [void](Assert-SafePathChain $directory $ReleaseRoot)
+  if ([IO.Directory]::GetFileSystemEntries($directory).Length -ne 0) {
+    throw 'Release extraction requires an empty staging directory.'
+  }
+  # A parent shell can pass a newer Archive module to Windows PowerShell 5.1.
+  # Use the non-overwriting overload shared by .NET Framework and modern .NET.
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  [IO.Compression.ZipFile]::ExtractToDirectory($zip, $directory)
+}
+
 function Get-SafePayloadFiles {
   param([Parameter(Mandatory = $true)][string]$Root)
   $fullRoot = [IO.Path]::GetFullPath($Root).TrimEnd(
