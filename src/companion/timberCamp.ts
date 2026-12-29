@@ -1720,6 +1720,63 @@ export class TimberCamp {
             else if (!within)
               this.interruption = "背包还缺 1 根，原木离侧柱中心超过 1.75 格，不能安全拾取";
           }
+          // A fully cleared column can leave more than one item. Describe
+          // only this sample. Never issue another move or extend the grant.
+          if (!this.installed.size && missing > 1 && (!sameLevel || !within)) {
+            const shortage = "背包还缺 " + missing + " 根，";
+            this.interruption =
+              shortage +
+              (sameLevel ? "有原木超出侧柱的安全拾取范围" : "未能确认掉落的原木在同一高度");
+            if (sameLevel && missing === 2) {
+              try {
+                const witnesses = new Set<Watch>();
+                const unique = new Set(unclaimed.map((drop) => drop.id));
+                const witnessed =
+                  unique.size === missing &&
+                  unclaimed.every(({ id, position: at }) => {
+                    if (
+                      !Number.isSafeInteger(id) ||
+                      seen.has(id) ||
+                      !Number.isFinite(gap(at, center(side)))
+                    )
+                      return false;
+                    const matches = watches.filter((watch) => watch.matches(id));
+                    if (matches.length !== 1 || witnesses.has(matches[0]!)) return false;
+                    witnesses.add(matches[0]!);
+                    return true;
+                  });
+                if (witnessed) {
+                  const pillar =
+                    side.x < c.x ? "西" : side.x > c.x ? "东" : side.z < c.z ? "北" : "南";
+                  const locations = unclaimed.map(({ position: at }) => {
+                    const x = Math.floor(at.x) - side.x;
+                    const z = Math.floor(at.z) - side.z;
+                    const direction =
+                      (x < 0 ? "西" : x > 0 ? "东" : "") + (z < 0 ? "北" : z > 0 ? "南" : "");
+                    return direction ? direction + "侧" : "原位";
+                  });
+                  const beyond = unclaimed.filter(
+                    (drop) => gap(drop.position, center(side)) > 1.75,
+                  );
+                  const where =
+                    locations[0] === locations[1]
+                      ? "都在" + locations[0]
+                      : "分别在" + locations.join("和");
+                  this.interruption =
+                    shortage +
+                    "以" +
+                    pillar +
+                    "柱脚为准，最后看到它们" +
+                    where +
+                    "，其中 " +
+                    beyond.length +
+                    " 根超过 1.75 格的安全拾取范围";
+                }
+              } catch {
+                // A missing witness must not reveal a guessed location.
+              }
+            }
+          }
           guard(sameLevel, "未能确认原木落在同一高度的地面上");
           guard(within, "掉落的原木超出侧柱的安全拾取范围");
           guard(dryStand(read, side), "拆掉侧柱后没有安全的落脚点");

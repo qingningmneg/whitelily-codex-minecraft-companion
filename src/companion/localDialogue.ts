@@ -799,15 +799,15 @@ function edgeOffsetEvidence(owner: string) {
       owner.trim().toLowerCase(),
     );
   if (!source) return;
-  const anchors: Record<string, RegExp> = {
-    neck: /颈部?|脖子|\bneck\b/iu,
-    head: /头部?|\bhead\b/iu,
-    tail: /尾巴?|\btail\b/iu,
-    post: /柱子?|\b(?:post|pillar)\b/iu,
-    pillar: /柱子?|\b(?:pillar|post)\b/iu,
-    wall: /墙壁?|\bwall\b/iu,
-    tower: /塔|\btower\b/iu,
-    door: /门|\bdoor\b/iu,
+  const anchors: Record<string, readonly [RegExp, string]> = {
+    neck: [/颈部?|脖子|\bneck\b/iu, "颈部"],
+    head: [/头部?|\bhead\b/iu, "头部"],
+    tail: [/尾巴?|\btail\b/iu, "尾部"],
+    post: [/柱子?|\b(?:post|pillar)\b/iu, "柱子"],
+    pillar: [/柱子?|\b(?:pillar|post)\b/iu, "柱子"],
+    wall: [/墙壁?|\bwall\b/iu, "墙壁"],
+    tower: [/塔|\btower\b/iu, "塔"],
+    door: [/门|\bdoor\b/iu, "门"],
   };
   const landmark = source[4]!;
   if (!Object.hasOwn(anchors, landmark)) return;
@@ -825,7 +825,7 @@ function edgeOffsetEvidence(owner: string) {
       ),
     ];
     const amount = amounts[0];
-    const anchor = anchors[landmark]!.exec(line);
+    const anchor = anchors[landmark]![0].exec(line);
     if (anchor) {
       const after = line.slice(anchor.index + anchor[0].length);
       const before = line.slice(0, anchor.index).trimEnd();
@@ -877,6 +877,7 @@ function edgeOffsetEvidence(owner: string) {
   return {
     keeps,
     isLong,
+    landmark: { en: landmark, zh: anchors[landmark]![1] },
     oppositeEdge: isLong ? short : long,
     guide:
       "复述或确认位置时，同时保留主人原话的边类、参照物、方向和距离，不推断左右或两侧。也可只追问未定项。",
@@ -901,10 +902,54 @@ function outwardAtOffset(owner: string, recent: readonly RecentDialogueLine[], e
   if (!spot || !piece) return;
   const edge = spot.isLong ? (en ? "long edge" : "长边") : en ? "short edge" : "短边";
   return {
+    landmark: spot.landmark,
     conflicts: (text: string) => spot.oppositeEdge.test(text),
     summary: en
       ? "In the design, " + piece.en + " extends outward from that spot on the " + edge + "."
       : "方案里，从" + edge + "上刚才说的位置向外延伸 " + piece.zh + "。",
+  };
+}
+
+// An intervening viewpoint question supplies no axis or speaker identity.
+// Require the same named anchor and an uninterrupted design exchange.
+// A bare comparative gives neither an absolute offset nor a block count.
+function nearerPosition(source: string, recent: readonly RecentDialogueLine[], en: boolean) {
+  const target = /^(?:closer|nearer) to the ([a-z]+)[.!]?$/iu.exec(source.trim());
+  if (!target || !canQuote(source)) return;
+  const prior = recent.at(-2);
+  const answer = recent.at(-1);
+  if (prior?.role !== "owner" || answer?.role !== "companion") return;
+  const view = /^towards? (?:me|you)\s*\?$/iu.test(prior.text.trim());
+  const exchange = view ? recent.slice(0, -2) : recent;
+  const piece = exchange.at(-2);
+  const reply = exchange.at(-1);
+  if (piece?.role !== "owner" || reply?.role !== "companion" || /[?？]/u.test(reply.text)) return;
+  const outward = outwardAtOffset(piece.text, exchange.slice(0, -2), en);
+  if (!outward || outward.landmark.en !== target[1]!.toLowerCase()) return;
+  const { zh, en: noun } = outward.landmark;
+  // Only the fixed, screened landmark vocabulary is interpolated here.
+  const equivalent = en
+    ? new RegExp(
+        "^(?:in the design, )?(?:(?:the )?position (?:should be |is ))?(?:closer|nearer) to the " +
+          noun +
+          "[.!?]?$",
+        "iu",
+      )
+    : new RegExp(
+        "^(?:明白了，|方案里，|[您你]是指)?(?:位置|方块的位置)?(?:要|需要)?(?:更|再)(?:靠近|接近)" +
+          zh +
+          "(?:一些|一点)?(?:吗)?[。！？?]?$",
+        "u",
+      );
+  return {
+    guide:
+      "只确认方案中的位置比原先更靠近" + zh + "。不沿用旧距离，不推断人称、朝向、格数或增减方块。",
+    keeps: (line: string) => equivalent.test(line.trim()),
+    fallback: chat(
+      en
+        ? "In the design, the position should be closer to the " + noun + "."
+        : "方案里，位置要更靠近" + zh + "。",
+    ),
   };
 }
 
@@ -6881,7 +6926,18 @@ function englishFollowUp(
           input.profile.language === "en",
         )
       : undefined;
-  const modifier =
+  const nearer =
+    freeConversation &&
+    context.speaker === "owner" &&
+    designContext &&
+    !proposalText &&
+    !checkStep &&
+    !asksForView &&
+    !travelTarget &&
+    !missingStock.length
+      ? nearerPosition(utterance, recent, input.profile.language === "en")
+      : undefined;
+  const stageModifier =
     freeConversation &&
     (designContext || input.designAnimal) &&
     !lastQuestion &&
@@ -6891,6 +6947,7 @@ function englishFollowUp(
     last?.role === "companion"
       ? designModifier(utterance, adjacent.text, input.profile.language === "en")
       : undefined;
+  const modifier = nearer ?? stageModifier;
   const frameGuide = [
     ...(modifier ? [modifier.guide] : []),
     ...(delegation ? [delegation.guide] : []),

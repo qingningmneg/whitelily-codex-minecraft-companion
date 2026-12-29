@@ -784,3 +784,46 @@ it.each([
   expect(f.submitted()).toBe(cuts);
   expect(f.data.cuts).toBe(cuts);
 });
+
+it.each([
+  ["single", 1],
+  ["pair", 2],
+  ["shared id", 0],
+  ["different level", 0],
+  ["unverified", 0],
+  ["observer error", 0],
+] as const)("reports only supported facts about two stranded logs (%s)", async (mode, count) => {
+  const { minecraft, data, run, notes } = scenario(2, false, true);
+  minecraft.watchLogDrop = () => {
+    const first = data.cuts === 0;
+    const id = first || mode === "shared id" ? 701 : 702;
+    const position = first
+      ? { x: mode === "pair" ? 97.2 : 98.9, y: 64, z: 99.7 }
+      : { x: 97.3, y: mode === "different level" ? 65 : 64, z: 101.3 };
+    return {
+      removed: () => {},
+      collected: () => false,
+      collectedId: () => undefined,
+      liveDrop: () => ({ position, id }),
+      matches: (candidate: number) => {
+        if (mode === "observer error") throw new Error("observer unavailable");
+        return mode !== "unverified" && candidate === id;
+      },
+      dispose: () => {
+        data.disposed++;
+      },
+    };
+  };
+  const message = await run();
+  expect(message).toContain("背包还缺 2 根");
+  expect(message).not.toMatch(/701|702|97\.3|observer unavailable|继续建造/);
+  if (count) {
+    expect(message).toMatch(/西柱脚.*西北.*西南/);
+    expect(message).toContain(count + " 根超过 1.75 格");
+  } else {
+    expect(message).not.toMatch(/西北|西南/);
+    expect(message).toContain(mode === "different level" ? "同一高度" : "安全拾取范围");
+  }
+  expect(data).toMatchObject({ cuts: 2, disposed: 2, stock: 97, moves: [] });
+  expect(notes.at(-1)?.event).toBe("stopped");
+});
