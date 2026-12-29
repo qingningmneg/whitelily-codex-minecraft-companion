@@ -46,7 +46,13 @@ type Fault =
   | "missing increment"
   | "off center";
 
-function scenario(fault?: Fault, pickup: 4 | 5 = 5, failTrace = false) {
+function scenario(
+  fault?: Fault,
+  pickup: 4 | 5 = 5,
+  failTrace = false,
+  sample?: (observations: number) => Vec3,
+  raised = false,
+) {
   // Only the south upper block has been removed.
   const sealed = fault === "south sealed";
   const firstId = sealed ? 706 : 707;
@@ -94,13 +100,14 @@ function scenario(fault?: Fault, pickup: 4 | 5 = 5, failTrace = false) {
     kit as unknown as HouseWoodTools,
     () => true,
     () => {},
-    "surveyed-route",
+    sample ? "cleared-column" : "surveyed-route",
   );
   Object.assign(camp, { before: sealed ? 111 : 101, installed, recovered });
   const disclosure = campDisclosure("recover", c, remaining.length);
   let observations = 0;
   const logs = () => {
     if (!loose) return [];
+    if (sealed && sample) return [{ id: firstId, position: sample(observations) }];
     const position =
       (fault === "slide" && observations === 1) || (fault === "rolling" && observations % 2 === 1)
         ? { x: -31.39, y: 68, z: 28.46 }
@@ -139,7 +146,7 @@ function scenario(fault?: Fault, pickup: 4 | 5 = 5, failTrace = false) {
     },
     journeyCell: (p: Vec3) => {
       const log = terrain.has(key(p)) || (fault === "exit blocked" && key(p) === key(route[3]!));
-      const floor = p.y >= 65 && p.y <= 67;
+      const floor = (p.y >= 65 && p.y <= 67) || (raised && p.x === -30 && p.z === 32 && p.y === 68);
       const ground =
         p.x === -30 && p.z === 28 && p.y >= 66
           ? "sand"
@@ -262,11 +269,47 @@ function scenario(fault?: Fault, pickup: 4 | 5 = 5, failTrace = false) {
     terrain,
     recovered,
     camp,
+    observations: () => observations,
     limit: disclosure.limits.maxHorizontalTravel,
     run: () => camp.run(ctx, "recover", site),
     state: () => ({ stock, travel, disposed, attempts, atBaseCut }),
   };
 }
+
+it.each([
+  ["south-east", -29.72, 68, -29.71, 68, 32.4, "柱旁，最后见于柱脚东南侧相邻格"],
+  ["south-west", -31.4, 68, -31.4, 68, 32.5, "柱旁，最后见于柱脚西南侧相邻格"],
+  ["behind", -30.4, 68, -30.4, 68, 32.7, "柱外，最后见于柱脚南侧相邻格"],
+  ["crossing", -30.01, 68, -29.99, 68, 32.4, "柱旁"],
+  ["previous height", -29.7, 68.03, -29.7, 68, 32.4, "柱旁"],
+  ["bank", -29.7, 69, -29.7, 69, 32.4, "柱外高一格的地面"],
+  ["post top", -30.5, 69, -30.5, 69, 32.05, "下层原木顶面"],
+] as const)(
+  "describes the sealed south drop using only the last two observations (%s)",
+  async (kind, previousX, previousY, x, y, z, location) => {
+    const s = scenario(
+      "south sealed",
+      5,
+      false,
+      (n) => (n < 3 ? { x: previousX, y: previousY, z } : { x, y, z }),
+      kind === "bank",
+    );
+    expect(await s.run()).toBe(false);
+    expect(s.camp.pauseMessage).toBe(
+      "南柱上层有 1 根原木落在" +
+        location +
+        "，东西两侧仍封着。为防掉落物合堆，我保留了下层，还有 9 根未拆",
+    );
+    expect(s.actions).toEqual([dig({ x: -31, y: 69, z: 31 })]);
+    expect(s.observations()).toBe(3);
+    expect(s.probes).toEqual([]);
+    expect(s.moves).toEqual([]);
+    expect(s.state()).toMatchObject({ travel: 0, attempts: 0, stock: 101 });
+    expect(s.terrain.has(key({ ...c, z: 31 }))).toBe(true);
+    expect(s.recovered.size).toBe(0);
+    expect(s.pickups).toEqual([expect.objectContaining({ reason: "blocked", settleLeft: 3 })]);
+  },
+);
 
 it("explains the blocked first exit, preserving every other log and the live drop", async () => {
   const s = scenario("south sealed");
@@ -374,6 +417,15 @@ it.each([
     count: 1,
     dropHeightMilli: 0,
     dropRadiusMilli: radius,
+    ...(reason === "blocked"
+      ? {
+          feetDxMilli: 100,
+          feetDzMilli: 2200,
+          pickupXInside: true,
+          pickupZInside: false,
+          dropSameCellXZ: true,
+        }
+      : {}),
     settleLeft: 3,
   };
   expect(s.pickups).toEqual([row]);
@@ -382,6 +434,40 @@ it.each([
   expect(s.probes).toHaveLength(0);
   expect(s.moves).toHaveLength(0);
   expect(s.actions).toHaveLength(1);
+});
+
+it("uses unrounded feet distances even when both axes round to 1425", async () => {
+  const s = scenario("south sealed", 5, false, () => ({ x: -29.0749, y: 68, z: 31.9249 }));
+  expect(await s.run()).toBe(false);
+  expect(s.observations()).toBe(3);
+  expect(s.pickups).toMatchObject([
+    {
+      reason: "blocked",
+      feetDxMilli: 1425,
+      feetDzMilli: 1425,
+      pickupXInside: false,
+      pickupZInside: true,
+      dropSameCellXZ: true,
+      settleLeft: 3,
+    },
+  ]);
+  expect(s.actions).toEqual([dig({ x: -31, y: 69, z: 31 })]);
+  expect(s.probes).toHaveLength(0);
+  expect(s.moves).toHaveLength(0);
+});
+
+it("reports a short slide across a cell edge without spending another check", async () => {
+  const s = scenario("south sealed", 5, false, (sample) => ({
+    x: sample % 2 ? -30.01 : -29.99,
+    y: 68,
+    z: 32.7,
+  }));
+  expect(await s.run()).toBe(false);
+  expect(s.observations()).toBe(3);
+  expect(s.pickups).toMatchObject([{ reason: "blocked", dropSameCellXZ: false, settleLeft: 3 }]);
+  expect(s.actions).toEqual([dig({ x: -31, y: 69, z: 31 })]);
+  expect(s.probes).toHaveLength(0);
+  expect(s.moves).toHaveLength(0);
 });
 
 it("preserves the sealed upper stop when the trace sink throws", async () => {

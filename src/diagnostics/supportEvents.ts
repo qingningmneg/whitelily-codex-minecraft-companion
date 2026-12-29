@@ -130,12 +130,17 @@ function isCampPickupField(key: string, value: unknown): boolean {
   if (key === "status") return value === "stopped";
   if (key === "reason") return typeof value === "string" && pickupReasons.has(value);
   if (key === "dropState") return typeof value === "string" && pickupStates.has(value);
+  if (key === "pickupXInside" || key === "pickupZInside" || key === "dropSameCellXZ")
+    return typeof value === "boolean";
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) return false;
   switch (key) {
     case "count":
       return value <= 10;
     case "index":
       return value <= 5;
+    case "feetDxMilli":
+    case "feetDzMilli":
+      return value <= 4000;
     case "settleLeft":
       return value <= 4;
     case "dropHeightMilli":

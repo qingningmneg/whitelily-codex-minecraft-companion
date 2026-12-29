@@ -903,7 +903,23 @@ function outwardAtOffset(owner: string, recent: readonly RecentDialogueLine[], e
   const edge = spot.isLong ? (en ? "long edge" : "长边") : en ? "short edge" : "短边";
   return {
     landmark: spot.landmark,
-    conflicts: (text: string) => spot.oppositeEdge.test(text),
+    guide:
+      "前一句给出了边上的起点。这次的数量描述从那里向外增加的方块。保留新增的位置关系，区分伸出与方块自身的朝向。不要把沿边的距离当成外伸长度。",
+    conflicts(text: string, asking: boolean) {
+      if (spot.oppositeEdge.test(text)) return true;
+      // Only check a statement about the counted piece. A direction on a
+      // facing predicate alone does not locate a new block outside the edge.
+      if (asking || !piece.preserved(text)) return false;
+      const facing = /朝向?外|面向外|面朝外|\b(?:faces?|facing) out(?:wards?)?\b/iu;
+      const projection =
+        /延伸|伸出|突出|探出|外侧|边外|外面|[向往朝]外(?:加|放|伸|延)|\b(?:extend|project|protrud|stick)\w*\b|\b(?:outside|beyond)\b/iu;
+      return text
+        .normalize("NFKC")
+        .split(/[,。.!?;\n]/u)
+        .some(
+          (clause) => piece.preserved(clause) && facing.test(clause) && !projection.test(clause),
+        );
+    },
     summary: en
       ? "In the design, " + piece.en + " extends outward from that spot on the " + edge + "."
       : "方案里，从" + edge + "上刚才说的位置向外延伸 " + piece.zh + "。",
@@ -3874,6 +3890,7 @@ function pointedDesignCheck(
   recent: readonly RecentDialogueLine[],
   en: boolean,
   acknowledge: boolean,
+  scope: "all" | "materials" = "all",
 ) {
   const offset = acknowledge ? 2 : 0;
   const request = recent.at(-2 - offset);
@@ -3888,7 +3905,7 @@ function pointedDesignCheck(
     !/^(?:like (?:this|that|so)|here|there)\s*\?$/iu.test((pointer?.text ?? message).trim())
   )
     return;
-  if (!acknowledge) {
+  if (!acknowledge && scope === "all") {
     const row = rowBetweenEvidence(request.text);
     if (row && supply.text === row.question(en)) return row.spotCheck(en);
     // A side correction changes the described relation, not the observed world.
@@ -4431,6 +4448,69 @@ function previousBlockProposal(question: string | undefined) {
       question,
     )?.[1];
   if (proposal && proposal.includes("方块") && canQuote(proposal, "companion")) return proposal;
+}
+
+// Only inspect outgoing speech from the no-view conversation. A resemblance
+// can imply shared perception without a first-person verb. Keep attribution
+// local to each comparison, including after an attributed first clause.
+function unattributedAppearance(text: string) {
+  const speech = text
+    .normalize("NFKC")
+    .replace(/“[^”]*”|「[^」]*」|‘[^’]*’|"[^"]*"|(?<!\w)'[^']*'(?!\w)/gu, "…");
+  return speech.split(/(?<=[。.!?;\n])/u).some((sentence) => {
+    const comparison =
+      /(?:看起来|看上去|看着|外形|形状|轮廓|模样)(?:也|确实|真的|很|挺|更|有点|就|不|并不|好){0,3}像|(?:确实|的确|真|挺|很|也|更|有点|这|那|它)像(?!是?[要会])|(?:^|[, ])像(?=一|个|是个|\d)|\b(?:looks? (?:a (?:lot|bit) |just |more )?like|resembles?)\s+(?=(?:an?|the|that|this|your|another|some|several)\s|\d|[a-z]{3,}s\b)/giu;
+    let start = 0;
+    let attributed = false;
+    for (const match of sentence.matchAll(comparison)) {
+      const prefix = sentence.slice(start, match.index);
+      // Only a coordinated predicate can inherit the previous attribution.
+      const shared =
+        attributed &&
+        ((/^[^,、]*[,、]\s*$/u.test(prefix) && match[0] === "也像") ||
+          /^[^,、]*,?\s+and\s+(?:also\s+)?$/iu.test(prefix));
+      attributed = false;
+      start = match.index + match[0].length;
+      const rest = sentence.slice(start);
+      const tail = rest.split(/[,、]/u)[0]!.trim();
+      if (/[?]$|(?:吗|么|呢)[。!]?$/u.test(tail)) continue;
+      if (
+        /^(?:a |the )?(?:(?:short|long|quick|easy|hard) )?(?:walk|trip|route|journey|climb|distance)\b/iu.test(
+          tail,
+        )
+      )
+        continue;
+      // Exclude conventional evaluations and likelihood, not physical shapes.
+      if (
+        /^(?:要|会|是要|是会)|^(?:this|that) (?:is|was|will|might|could|would|has|had)\b|^(?:an? |the )(?:(?:good|great|bad|nice|better) )?(?:idea|plan|choice|problem|mistake|possibility|chance|fun|lot of work)\b/iu.test(
+          tail,
+        )
+      )
+        continue;
+      const context = prefix
+        .split(/但是?|不过|然而|[,、]\s*(?:而且|我也|其实|and\b)|\b(?:but|yet|however)\b/iu)
+        .at(-1)!;
+      if (
+        /(?:你|您|主人)(?:的|刚才|刚刚|之前|也)?(?:觉得|认为|说|提到|描述|看来|眼里|印象|看法|比喻)|(?:按|照|根据|听)(?:你|您|主人)|\b(?:you (?:think|said|say|described|mentioned|feel|reckon)|your (?:description|comparison|impression)|to you|in your (?:view|eyes))\b/iu.test(
+          context,
+        ) ||
+        /(?:\bto you\b|在[你您]看来)/iu.test(tail) ||
+        /^[^,、]+,\s*(?:according to you|in your view|to you)\s*[.!]?$/iu.test(rest) ||
+        shared
+      ) {
+        attributed = true;
+        continue;
+      }
+      if (
+        /(?:如果|要是|假如|设想|假设|设计[里中]|方案[里中]|按方案|按设计|可以让|想让|希望|不确定|无法判断|不知道|是否|会不会|听起来|听上去)|\b(?:if|would|could|might|should|in the (?:plan|design)|by design|whether|not sure|want it to)\b/iu.test(
+          context,
+        )
+      )
+        continue;
+      return true;
+    }
+    return false;
+  });
 }
 
 // Speech drafts have no observation receipt. Check each clause separately so
@@ -5346,7 +5426,9 @@ function englishFollowUp(
       utterance,
     );
   const relativeSide = /^(?:to|on) your (?:left|right)[*!. ]*$/iu.test(utterance.trim());
+  const unsupportedAppearance = (text: string) => freeConversation && unattributedAppearance(text);
   const unverifiedView = (text: string) =>
+    unsupportedAppearance(text) ||
     (!!discussion &&
       !/如果|假如|检查|核实|核对|没有把握|还没|不能|不确定|看不到|[?？]|\b(?:if|check|can't|cannot)\b/iu.test(
         text,
@@ -6012,6 +6094,36 @@ function englishFollowUp(
     if (publicSpeech.safeParse(question).success)
       return JSON.stringify({ kind: "clarify", question });
   };
+  const checkedDesignReply = (scope: "all" | "materials") => {
+    const en = input.profile.language === "en";
+    const resumeCheck =
+      designAck &&
+      acknowledgement === "conversation" &&
+      /^(?:yes|yeah|yep)[.!]*$/iu.test(utterance.trim());
+    if (
+      (asksAboutPlan || resumeCheck) &&
+      freeConversation &&
+      !proposalText &&
+      !checkStep &&
+      !missingStock.length &&
+      !travelTarget &&
+      !awaitingDistance &&
+      canQuote(utterance)
+    ) {
+      const line = pointedDesignCheck(utterance, recent, en, resumeCheck, scope);
+      if (
+        line &&
+        publicSpeech.safeParse(line).success &&
+        canQuote(line, "companion") &&
+        !sourceDesign?.conflicts(line) &&
+        !discussion?.conflicts(line) &&
+        !sizes?.conflicts(line) &&
+        !glossary.conflicts(line) &&
+        !repeatsSpeech(line, recent, true)
+      )
+        return chat(line);
+    }
+  };
   const missingTarget = () => {
     const en = input.profile.language === "en";
     if (supplyGap) return chat(supplyGap.gap);
@@ -6343,33 +6455,8 @@ function englishFollowUp(
           ? "Thanks for the update. I'm following your description, but haven't checked the build in game."
           : "收到你的进度了。我这边还没检查过现场。",
       );
-    const resumeCheck =
-      designAck &&
-      acknowledgement === "conversation" &&
-      /^(?:yes|yeah|yep)[.!]*$/iu.test(utterance.trim());
-    if (
-      (asksAboutPlan || resumeCheck) &&
-      freeConversation &&
-      !proposalText &&
-      !checkStep &&
-      !missingStock.length &&
-      !travelTarget &&
-      !awaitingDistance &&
-      canQuote(utterance)
-    ) {
-      const line = pointedDesignCheck(utterance, recent, en, resumeCheck);
-      if (
-        line &&
-        publicSpeech.safeParse(line).success &&
-        canQuote(line, "companion") &&
-        !sourceDesign?.conflicts(line) &&
-        !discussion?.conflicts(line) &&
-        !sizes?.conflicts(line) &&
-        !glossary.conflicts(line) &&
-        !repeatsSpeech(line, recent, true)
-      )
-        return chat(line);
-    }
+    const check = checkedDesignReply("all");
+    if (check) return check;
     if (pointedCheck) return chat(pointedCheck);
     if (asksAboutPlan && !proposalText)
       return chat(
@@ -6961,6 +7048,7 @@ function englishFollowUp(
         ]
       : []),
     ...(offsetEvidence ? [offsetEvidence.guide] : []),
+    ...(outwardPiece ? [outwardPiece.guide] : []),
   ];
   const linkSide =
     freeConversation && connectionSide(utterance, designHistory, input.profile.language === "en");
@@ -7066,7 +7154,7 @@ function englishFollowUp(
     ...frameGuide,
     quote({ ownerMessage: input.ownerMessage }),
   ].join("\n");
-  const respond: LocalFollowUp = async (complete, repairSpeech) => {
+  const draftResponse: LocalFollowUp = async (complete, repairSpeech) => {
     const started = performance.now();
     // Bind an acknowledgement only to the adjacent pair, even if the old
     // companion draft got the actor wrong. Neither turn supplies a pose.
@@ -7699,6 +7787,17 @@ function englishFollowUp(
       "reply" in value &&
       typeof value.reply === "string" &&
       Object.keys(value).length === 2;
+    // A pointer after our supply question cannot establish who placed a block.
+    // Resolve this exact exchange before any speech rewrite can invent an action.
+    if (
+      !linked &&
+      !checkedSupplies &&
+      (malformedReview ||
+        (raw?.success && ["chat", "clarify", "layout", "review"].includes(raw.data.kind)))
+    ) {
+      const check = checkedDesignReply("materials");
+      if (check) return check;
+    }
     // The compact reviewer can request escalation, but its extra reply is
     // never evidence of a placement. Only recover the adjacent design rise.
     const reviewedRise =
@@ -8072,7 +8171,7 @@ function englishFollowUp(
           (!delegation || delegation.keeps(text)) &&
           (!offsetEvidence || offsetEvidence.keeps(text)) &&
           (!figure || (asking && figure.keeps(text))) &&
-          !outwardPiece?.conflicts(text) &&
+          !outwardPiece?.conflicts(text, asking) &&
           !(emptyHanded && claimsBuildReadiness(text)) &&
           (!frame || frame.keeps(text)) &&
           (!supplyGap || supplyGap.keeps(text)) &&
@@ -8534,7 +8633,13 @@ function englishFollowUp(
         const revise = checkedSupplies ? repairSpeech : complete;
         if (!revise || (checkedSupplies && performance.now() - started >= 10_000))
           return missingTarget();
-        const sightClaim = claimsSight(original);
+        const appearance = unsupportedAppearance(original);
+        const sightClaim = claimsSight(original) || appearance;
+        const sightGuide = appearance
+          ? [
+              "没有现场画面。只有玩家提出的外观类比才能归因给玩家，或据此提出设计设想。不能表示你也看到了，不添加实物细节。",
+            ]
+          : [];
         const unsupported = reportsTravel(original) || unsupportedBuildReply(original);
         const evidence =
           !seeksAdvice &&
@@ -8547,7 +8652,7 @@ function englishFollowUp(
         const safeRevision = (s: string, asking: boolean, stage?: "linkedQuestion") =>
           acceptable(s, asking, stage) && (!evidence || evidence.supports(s));
         if (
-          outwardPiece?.conflicts(original) &&
+          outwardPiece?.conflicts(original, question) &&
           !linked &&
           !checkedSupplies &&
           !unsupported &&
@@ -8610,7 +8715,8 @@ function englishFollowUp(
                       "当前背包是空的。若要求实际摆放请说明没有材料，保留已给的数量。如果只讨论布局，则不要谈背包。",
                     ]
                   : []),
-                ...(sightClaim
+                ...sightGuide,
+                ...(sightClaim && !appearance
                   ? [
                       "没有现场观察结果。不要肯定看得见。区分收到聊天文字和看见游戏实物。指代不清时用 missing，只问目标的外观或附近地标。",
                     ]
@@ -8839,6 +8945,7 @@ function englishFollowUp(
                         ...roleEvidence,
                         ...(evidence?.guide ?? []),
                         "上次引文核对未通过。" + linkIssue,
+                        'links 必须是单个对象，不能套数组。格式 "links":{"subject":["原文","译文"],"relation":["原文","译文"],"anchor":["原文","译文"],"quantity":["原文","译文"],"changed":"更正字段名"}。替换全部占位词，无参照或用量时对应项填 null。reply 和各词对右侧必须用设置语言。',
                         "用 " +
                           quote(input.profile.language) +
                           " 回复。只输出 JSON，依次填 topic、basis 固定为 plan、kind 固定为 chat、reply、links。changed 填实际更正项，对应左侧必须逐字来自 ownerMessage。",
@@ -8951,7 +9058,8 @@ function englishFollowUp(
                       : "最近的对话 " + quote(recent),
                   "回复语言 " + quote(input.profile.language),
                   speakerGuide,
-                  ...(sightClaim
+                  ...sightGuide,
+                  ...(sightClaim && !appearance
                     ? ["没有观察结果，只能说明还无法确认玩家指的实物，不能猜它是什么。"]
                     : []),
                   ...(echoed
@@ -9346,7 +9454,7 @@ function englishFollowUp(
         heightPair ||
         (delegation && !delegation.keeps(publicLine)) ||
         (offsetEvidence && !offsetEvidence.keeps(publicLine)) ||
-        outwardPiece?.conflicts(publicLine) ||
+        outwardPiece?.conflicts(publicLine, value.kind === "clarify") ||
         openHeight ||
         (frame && !frame.keeps(publicLine)) ||
         losesMover(publicLine) ||
@@ -9492,21 +9600,23 @@ function englishFollowUp(
           : "我还没确定你指的落点。能指一下旁边的地标，或告诉我坐标吗？",
     });
   };
-  if (modifier) {
-    return async (complete, repairSpeech) => {
-      const result = await respond(complete, repairSpeech);
-      // Do not touch routed decisions, tool requests or memory-bearing replies.
-      const draft = z
-        .discriminatedUnion("kind", [
-          chatOnly,
-          z.strictObject({ kind: z.literal("clarify"), question: publicSpeech }),
-        ])
-        .safeParse(parse(result));
-      if (!draft.success) return result;
-      const line = draft.data.kind === "chat" ? draft.data.reply : draft.data.question;
-      return modifier.keeps(line) ? result : modifier.fallback;
-    };
-  }
+  // A few narrowly scoped responses bypass acceptable(). Check the final
+  // speech too, without intercepting tasks, tool requests or memory writes.
+  const respond: LocalFollowUp = async (complete, repairSpeech) => {
+    const result = await draftResponse(complete, repairSpeech);
+    if (!freeConversation && !modifier) return result;
+    const draft = z
+      .discriminatedUnion("kind", [
+        chatOnly,
+        z.strictObject({ kind: z.literal("clarify"), question: publicSpeech }),
+      ])
+      .safeParse(parse(result));
+    if (!draft.success) return result;
+    const line = draft.data.kind === "chat" ? draft.data.reply : draft.data.question;
+    if (unsupportedAppearance(line)) return missingTarget();
+    return modifier && !modifier.keeps(line) ? modifier.fallback : result;
+  };
+  if (modifier) return respond;
   // Apply the same narrow speech check to a first draft and any later rewrite.
   const prior = recent.at(-2);
   if (

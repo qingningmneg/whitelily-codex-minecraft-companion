@@ -51,6 +51,20 @@ export function overlapsPostTop(side: Vec3, at: Vec3) {
     Math.abs(at.z - side.z - 0.5) < 0.625
   );
 }
+// Both callers have checked stability. Even a short slide can cross a cell boundary.
+function landingHint(side: Vec3, previous: Vec3, at: Vec3) {
+  const dx = Math.floor(at.x) - side.x;
+  const dz = Math.floor(at.z) - side.z;
+  const located =
+    Math.abs(previous.y - side.y) <= 0.02 &&
+    Math.abs(at.y - side.y) <= 0.02 &&
+    Math.floor(previous.x) === Math.floor(at.x) &&
+    Math.floor(previous.z) === Math.floor(at.z) &&
+    Math.max(Math.abs(dx), Math.abs(dz)) === 1;
+  if (!located) return "";
+  const direction = (dx < 0 ? "西" : dx > 0 ? "东" : "") + (dz < 0 ? "北" : dz > 0 ? "南" : "");
+  return "，最后见于柱脚" + direction + "侧相邻格";
+}
 // For a diagonal landing, approach along one shared edge only. A dry,
 // cardinal neighbour must bring the witnessed item within one block.
 function pickupApproach(side: Vec3, cell: Vec3, at: Vec3, read: Terrain) {
@@ -1549,6 +1563,7 @@ export class TimberCamp {
           this.interruption = closed
             ? "南柱上层有 1 根原木落在" +
               location +
+              landingHint(side, previousSample, at) +
               "，东西两侧仍封着。为防掉落物合堆，我保留了下层，还有 " +
               this.installed.size +
               " 根未拆"
@@ -1557,7 +1572,9 @@ export class TimberCamp {
           // decision. A drop within the column radius need not be reachable.
           try {
             const radius = gap(at, center(side));
-            if (Number.isFinite(radius) && radius <= 1.75)
+            if (Number.isFinite(radius) && radius <= 1.75) {
+              const dx = Math.abs(at.x - w.botPosition.x);
+              const dz = Math.abs(at.z - w.botPosition.z);
               ctx.trace?.("camp_pickup", {
                 status: "stopped",
                 reason: closed ? "blocked" : "path",
@@ -1566,7 +1583,20 @@ export class TimberCamp {
                 dropHeightMilli: Math.round(1000 * Math.abs(at.y - side.y)),
                 dropRadiusMilli: Math.round(1000 * radius),
                 settleLeft: settlingChecks,
+                // Axis overlap alone does not establish pickup or a safe route.
+                ...(closed && Number.isFinite(dx) && Number.isFinite(dz)
+                  ? {
+                      feetDxMilli: Math.round(1000 * dx),
+                      feetDzMilli: Math.round(1000 * dz),
+                      pickupXInside: dx < 1.425,
+                      pickupZInside: dz < 1.425,
+                      dropSameCellXZ:
+                        Math.floor(previousSample.x) === Math.floor(at.x) &&
+                        Math.floor(previousSample.z) === Math.floor(at.z),
+                    }
+                  : {}),
               });
+            }
           } catch {
             // A diagnostic failure must not replace the original stop.
           }
@@ -1635,22 +1665,10 @@ export class TimberCamp {
           if (blocked) {
             this.interruption = where + descriptions[blocked.reason] + "，已保留下层";
           } else {
-            // Describe only a stable, same-level landing. Even a small slide
-            // can cross a cell boundary between the last two observations.
-            const dx = Math.floor(at.x) - side.x;
-            const dz = Math.floor(at.z) - side.z;
-            const located =
-              Math.abs(previousSample.y - side.y) <= 0.02 &&
-              Math.abs(at.y - side.y) <= 0.02 &&
-              Math.floor(previousSample.x) === Math.floor(at.x) &&
-              Math.floor(previousSample.z) === Math.floor(at.z) &&
-              Math.max(Math.abs(dx), Math.abs(dz)) === 1;
-            const direction =
-              (dx < 0 ? "西" : dx > 0 ? "东" : "") + (dz < 0 ? "北" : dz > 0 ? "南" : "");
             this.interruption =
               pillar +
               "柱上层原木未收回" +
-              (located ? "，最后见于柱脚" + direction + "侧相邻格" : "") +
+              landingHint(side, previousSample, at) +
               "。本次未授权从其他柱位绕行。为防合堆，保留下层，还有 " +
               this.installed.size +
               " 根未拆";

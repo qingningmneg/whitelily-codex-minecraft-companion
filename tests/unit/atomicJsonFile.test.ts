@@ -1,6 +1,7 @@
 import {
   access,
   appendFile,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -51,6 +52,52 @@ function createFile(
     beforeBoundary?: (context: AtomicJsonBoundaryContext) => void | Promise<void>;
   });
 }
+
+it("keeps native file identifiers exact on paths and both open handles", async () => {
+  const { path } = await fixture();
+  const writer = await nodeAtomicJsonFileIo.open(path, "wx");
+  try {
+    const identity = await lstat(path, { bigint: true });
+    const expected = { dev: identity.dev, ino: identity.ino };
+    expect(await nodeAtomicJsonFileIo.lstat(path)).toMatchObject(expected);
+    expect(await writer.stat()).toMatchObject(expected);
+    const reader = await nodeAtomicJsonFileIo.openRead(path);
+    try {
+      expect(await reader.stat()).toMatchObject(expected);
+    } finally {
+      await reader.close();
+    }
+  } finally {
+    await writer.close();
+  }
+});
+
+it("leaves a replacement alone if the temp path changes before the first identity check", async () => {
+  const { path, rootDirectory } = await fixture();
+  let replaced: string | undefined;
+  const io: AtomicJsonFileIo = {
+    ...nodeAtomicJsonFileIo,
+    async open(candidate, flags) {
+      const handle = await nodeAtomicJsonFileIo.open(candidate, flags);
+      try {
+        await rename(candidate, join(rootDirectory, "moved"));
+        await writeFile(candidate, "other writer", { flag: "wx" });
+        replaced = candidate;
+        return handle;
+      } catch (error) {
+        await handle.close();
+        throw error;
+      }
+    },
+  };
+  await expect(
+    createFile(path, rootDirectory, io).write({ nested: { count: 1 } }),
+  ).rejects.toMatchObject({
+    code: "ATOMIC_JSON_PATH",
+  });
+  expect(replaced).toBeDefined();
+  await expect(readFile(replaced!, "utf8")).resolves.toBe("other writer");
+});
 
 function wrapIo(
   transform: (
@@ -295,6 +342,49 @@ describe("AtomicJsonFile", () => {
       }),
     ).rejects.toThrow("raw authority expired");
     await expect(readdir(rootDirectory)).resolves.toEqual([]);
+  });
+
+  it.each(["json", "bytes"])("detects replacement while opening a %s file", async (mode) => {
+    const { rootDirectory, path } = await fixture();
+    await writeFile(path, '{"nested":{"count":1}}');
+    const replacement = '{"nested":{"count":2}}';
+    const io: AtomicJsonFileIo = {
+      ...nodeAtomicJsonFileIo,
+      async openRead(candidate) {
+        await rename(candidate, join(rootDirectory, "previous"));
+        await writeFile(candidate, replacement, { flag: "wx" });
+        return nodeAtomicJsonFileIo.openRead(candidate);
+      },
+    };
+    const file = createFile(path, rootDirectory, io);
+    const read = mode === "json" ? file.read() : file.readVerifiedBytes(128);
+    await expect(read).rejects.toMatchObject({ code: "ATOMIC_JSON_PATH" });
+    expect(await readFile(path, "utf8")).toBe(replacement);
+  });
+
+  it("checks the named file at the end of a JSON read, even without a byte limit", async () => {
+    const { rootDirectory, path } = await fixture();
+    await writeFile(path, '{"nested":{"count":1}}');
+    const replacement = '{"nested":{"count":2}}';
+    const io: AtomicJsonFileIo = {
+      ...nodeAtomicJsonFileIo,
+      async openRead(candidate) {
+        const handle = await nodeAtomicJsonFileIo.openRead(candidate);
+        return {
+          ...handle,
+          async read() {
+            const text = await handle.read();
+            await rename(candidate, join(rootDirectory, "original"));
+            await writeFile(candidate, replacement, { flag: "wx" });
+            return text;
+          },
+        };
+      },
+    };
+    await expect(createFile(path, rootDirectory, io).read()).rejects.toMatchObject({
+      code: "ATOMIC_JSON_PATH",
+    });
+    expect(await readFile(path, "utf8")).toBe(replacement);
   });
 
   it("a named-path replacement during a raw read is refused and not deleted", async () => {

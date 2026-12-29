@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { Stats } from "node:fs";
+import type { BigIntStats, Stats } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rename, rm, type FileHandle } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
@@ -17,10 +17,14 @@ export class AtomicJsonFileError extends Error {
   }
 }
 
+// Native NTFS identifiers can exceed Number.MAX_SAFE_INTEGER. Keep exact
+// identifiers from Node and still accept adapters that return numeric stats.
+type AtomicStat = Stats | BigIntStats;
+
 export interface AtomicJsonReadable {
   read(): Promise<string>;
   readBytes?(maxBytes: number): Promise<Uint8Array>;
-  stat(): Promise<Stats>;
+  stat(): Promise<AtomicStat>;
   close(): Promise<void>;
 }
 
@@ -28,12 +32,12 @@ export interface AtomicJsonWritable {
   write(contents: string): Promise<void>;
   writeBytes?(contents: Uint8Array): Promise<void>;
   flush(): Promise<void>;
-  stat(): Promise<Stats>;
+  stat(): Promise<AtomicStat>;
   close(): Promise<void>;
 }
 
 export interface AtomicJsonFileIo {
-  lstat(path: string): Promise<Stats>;
+  lstat(path: string): Promise<AtomicStat>;
   realpath(path: string): Promise<string>;
   mkdir(path: string): Promise<void>;
   openRead(path: string): Promise<AtomicJsonReadable>;
@@ -58,7 +62,7 @@ function wrapReadableHandle(handle: FileHandle): AtomicJsonReadable {
       }
       return new Uint8Array(Buffer.concat(chunks, total));
     },
-    stat: () => handle.stat(),
+    stat: () => handle.stat({ bigint: true }),
     close: () => handle.close(),
   };
 }
@@ -74,13 +78,13 @@ function wrapWritableHandle(handle: FileHandle): AtomicJsonWritable {
     flush: async () => {
       await handle.sync();
     },
-    stat: () => handle.stat(),
+    stat: () => handle.stat({ bigint: true }),
     close: () => handle.close(),
   };
 }
 
 export const nodeAtomicJsonFileIo: AtomicJsonFileIo = {
-  lstat,
+  lstat: (path) => lstat(path, { bigint: true }),
   realpath,
   mkdir: async (path) => {
     await mkdir(path);
@@ -395,20 +399,22 @@ export class AtomicJsonFile<T> {
     this.#assertSameIdentity(directory, recheckedDirectory, "atomic JSON parent changed");
 
     let handle: AtomicJsonWritable | undefined;
-    let handleStat: Stats | undefined;
+    let handleStat: AtomicStat | undefined;
     let opened: TrustedFile | undefined;
     let failure: unknown;
     try {
       handle = await this.#io.open(tempPath, "wx");
       handleStat = await handle.stat();
       this.#assertRegularStat(handleStat, "atomic JSON temp handle is not a regular file");
-      opened = await this.#requireFile(tempPath);
-      this.#assertHandleIdentity(handleStat, opened, "atomic JSON temp changed during open");
+      const candidate = await this.#requireFile(tempPath);
+      this.#assertHandleIdentity(handleStat, candidate, "atomic JSON temp changed during open");
       this.#assertSameIdentity(
         directory,
-        opened.parent,
+        candidate.parent,
         "atomic JSON parent changed during temp open",
       );
+      // A path is a cleanup target only after it matches the created handle.
+      opened = candidate;
       if (typeof contents === "string") await handle.write(contents);
       else {
         if (handle.writeBytes === undefined)
@@ -542,7 +548,7 @@ export class AtomicJsonFile<T> {
 
   async #removeCreatedTemp(
     tempPath: string,
-    handleStat: Stats,
+    handleStat: AtomicStat,
     directory: TrustedDirectory,
   ): Promise<void> {
     let current: TrustedFile | undefined;
@@ -599,6 +605,7 @@ export class AtomicJsonFile<T> {
       this.#assertRegularStat(handleStat, "atomic JSON read handle is not a regular file");
       const opened = await this.#requireFile(path);
       this.#assertHandleIdentity(handleStat, opened, "atomic JSON document changed during open");
+      this.#assertSameIdentity(rechecked, opened, "atomic JSON document replaced while opening");
       this.#assertSameIdentity(
         rechecked.parent,
         opened.parent,
@@ -614,20 +621,23 @@ export class AtomicJsonFile<T> {
       }
       const finalStat = await handle.stat();
       this.#assertHandleIdentity(finalStat, opened, "atomic JSON document changed during read");
+      const named = await this.#requireFile(path);
+      this.#assertSameIdentity(opened, named, "atomic document replaced during read");
+      this.#assertSameIdentity(
+        opened.parent,
+        named.parent,
+        "atomic document parent replaced during read",
+      );
       if (maxBytes !== undefined) {
-        const named = await this.#requireFile(path);
-        this.#assertSameIdentity(opened, named, "atomic byte document replaced during read");
-        this.#assertSameIdentity(
-          opened.parent,
-          named.parent,
-          "atomic byte parent replaced during read",
-        );
+        const length =
+          typeof contents === "string" ? Buffer.byteLength(contents) : contents.byteLength;
         if (
           handleStat.size !== finalStat.size ||
-          handleStat.mtimeMs !== finalStat.mtimeMs ||
-          handleStat.ctimeMs !== finalStat.ctimeMs ||
-          finalStat.size !==
-            (typeof contents === "string" ? Buffer.byteLength(contents) : contents.byteLength)
+          ("mtimeNs" in handleStat ? handleStat.mtimeNs : handleStat.mtimeMs) !==
+            ("mtimeNs" in finalStat ? finalStat.mtimeNs : finalStat.mtimeMs) ||
+          ("ctimeNs" in handleStat ? handleStat.ctimeNs : handleStat.ctimeMs) !==
+            ("ctimeNs" in finalStat ? finalStat.ctimeNs : finalStat.ctimeMs) ||
+          finalStat.size !== (typeof finalStat.size === "bigint" ? BigInt(length) : length)
         )
           throw this.#pathError("atomic byte document modified during read");
       }
@@ -644,7 +654,7 @@ export class AtomicJsonFile<T> {
       throw this.#pathError("atomic JSON verified parent does not exist");
     }
     const candidate = join(parent.operationPath, basename(path));
-    let stats: Stats;
+    let stats: AtomicStat;
     try {
       stats = await this.#io.lstat(candidate);
     } catch (error) {
@@ -699,7 +709,7 @@ export class AtomicJsonFile<T> {
 
     for (let index = 0; index < parts.length; index += 1) {
       const candidate = join(current.operationPath, parts[index]!);
-      let stats: Stats;
+      let stats: AtomicStat;
       try {
         stats = await this.#io.lstat(candidate);
       } catch (error) {
@@ -775,14 +785,14 @@ export class AtomicJsonFile<T> {
 
   #identity(
     canonicalPath: string,
-    stats: Stats,
+    stats: AtomicStat,
     operationPath: string,
     parent: TrustedDirectory,
   ): TrustedFile;
-  #identity(canonicalPath: string, stats: Stats, operationPath: string): PathIdentity;
+  #identity(canonicalPath: string, stats: AtomicStat, operationPath: string): PathIdentity;
   #identity(
     canonicalPath: string,
-    stats: Stats,
+    stats: AtomicStat,
     operationPath: string,
     parent?: TrustedDirectory,
   ): PathIdentity | TrustedFile {
@@ -795,19 +805,19 @@ export class AtomicJsonFile<T> {
     return parent === undefined ? identity : { ...identity, parent };
   }
 
-  #assertRegularStat(stats: Stats, message: string): void {
+  #assertRegularStat(stats: AtomicStat, message: string): void {
     if (stats.isSymbolicLink() || !stats.isFile()) throw this.#pathError(message);
   }
 
-  #assertDirectoryStat(stats: Stats, message: string): void {
+  #assertDirectoryStat(stats: AtomicStat, message: string): void {
     if (stats.isSymbolicLink() || !stats.isDirectory()) throw this.#pathError(message);
   }
 
-  #assertHandleIdentity(stats: Stats, file: TrustedFile, message: string): void {
+  #assertHandleIdentity(stats: AtomicStat, file: TrustedFile, message: string): void {
     if (!this.#hasHandleIdentity(stats, file)) throw this.#pathError(message);
   }
 
-  #hasHandleIdentity(stats: Stats, file: TrustedFile): boolean {
+  #hasHandleIdentity(stats: AtomicStat, file: TrustedFile): boolean {
     return (
       !stats.isSymbolicLink() &&
       stats.isFile() &&
@@ -860,7 +870,7 @@ export class AtomicJsonFile<T> {
       throw new AtomicJsonFileError("ATOMIC_JSON_INVALID", "atomic byte limit is invalid");
   }
 
-  #checkSize(size: number, limit = this.#maxBytes): void {
+  #checkSize(size: number | bigint, limit = this.#maxBytes): void {
     if (limit !== undefined && size > limit)
       throw new AtomicJsonFileError("ATOMIC_JSON_INVALID", "atomic document exceeds byte limit");
   }

@@ -16,7 +16,11 @@ const guide = "只确认方案中的位置比原先更靠近门";
 async function checkPosition(
   ownerMessage: string,
   turns: string[][],
-  draft: { question: string } | { reply: string },
+  draft:
+    | { question: string }
+    | { reply: string }
+    | { subject: string; description: string; links?: unknown },
+  revisions: unknown[] = [],
 ) {
   const context: OwnerIntentContext = {
     mode: "friend",
@@ -52,7 +56,8 @@ async function checkPosition(
   const prompts: string[] = [];
   const complete = async (prompt: string) => {
     prompts.push(prompt);
-    if (prompts.length > 1) return "{}";
+    if (prompts.length > 1) return JSON.stringify(revisions[prompts.length - 2] ?? {});
+    if ("subject" in draft) return JSON.stringify({ kind: "layout", ...draft });
     return JSON.stringify({ kind: "reply" in draft ? "chat" : "clarify", ...draft });
   };
   const result = JSON.parse(await follow(complete, complete));
@@ -61,6 +66,98 @@ async function checkPosition(
   expect(result.memoryCandidates ?? []).toEqual([]);
   return { result, prompts };
 }
+
+it("repeats the evidence format after a second error without accepting an invalid link", async () => {
+  const previous = [
+    ["The red block is on the left side of the blue tower", "你是指红色方块在蓝色塔的左侧吗？"],
+  ];
+  const reply = "方案里，红色方块在蓝色塔的右侧。";
+  const links = {
+    subject: ["red block", "红色方块"],
+    relation: ["right", "右侧"],
+    anchor: ["blue tower", "蓝色塔"],
+    quantity: null,
+    changed: "relation",
+  };
+  const first = {
+    subject: "红色方块",
+    description: reply,
+    links: [
+      {
+        subject: ["红色方块"],
+        anchor: ["蓝色塔"],
+        relation: ["右侧"],
+        quantity: null,
+        changed: "none",
+      },
+    ],
+  };
+  const good = { kind: "chat", basis: "plan", topic: "方块位置", reply, links };
+  const second = { ...good, links: { ...links, relation: ["on the right", "位于右侧"] } };
+  const verify = (last: unknown) =>
+    checkPosition("Oops, I meant right", previous, first, [second, last]);
+  const { result, prompts } = await verify(good);
+  expect(prompts).toHaveLength(3);
+  expect(prompts[2]).toContain("没有逐字引用最新消息");
+  expect(prompts[2]).toContain('"links":{"subject":["原文","译文"]');
+  expect(prompts[2]).toContain("reply 和各词对右侧必须用设置语言");
+  expect(result).toEqual({ kind: "chat", reply, memoryCandidates: [] });
+  for (const invalid of [
+    second,
+    { ...good, links: [links] },
+    { ...good, links: { ...links, changed: "none" } },
+    { ...good, links: { ...links, anchor: ["purple tower", "蓝色塔"] } },
+    { ...good, kind: "start_task" },
+  ]) {
+    expect((await verify(invalid)).result.reply).toContain("没能把这次更正");
+  }
+});
+
+it("repairs facing alone for a counted layout increment", async () => {
+  const { prompts, result } = await checkPosition(detail, plan.slice(0, 1), {
+    subject: "蓝色方块",
+    description: "方案里，一个蓝色方块朝外。",
+  });
+  expect(prompts[0]).toContain("区分伸出与方块自身的朝向");
+  expect(result.kind).toBe("chat");
+  expect(result.reply).toContain("长边");
+  expect(result.reply).toContain("蓝色方块");
+  expect(result.reply).toContain("向外延伸");
+  expect(result.reply).not.toContain("六格");
+});
+
+it("uses the same increment evidence for English speech", async () => {
+  const { result } = await checkPosition(detail, plan.slice(0, 1), {
+    reply: "One blue block faces outward.",
+  });
+  expect(result.kind).toBe("chat");
+  expect(result.reply).toContain("extends outward");
+  expect(result.reply).toContain("blue block");
+});
+
+it("preserves an explicit projection", async () => {
+  const description = "方案里，从该位置向外伸出一个蓝色方块。";
+  const { result } = await checkPosition(detail, plan.slice(0, 1), {
+    subject: "蓝色方块",
+    description,
+  });
+  expect(result.reply).toBe(description);
+});
+
+it("does not infer a projection from unrelated words in another clause", async () => {
+  const { result } = await checkPosition(detail, plan.slice(0, 1), {
+    subject: "蓝色方块",
+    description: "放心，方案里一个蓝色方块朝外。",
+  });
+  expect(result.reply).toContain("向外延伸");
+});
+
+it("does not infer a projection from a separate facing instruction", async () => {
+  const { prompts } = await checkPosition("The door faces outward.", plan.slice(0, 1), {
+    reply: "The door faces outward.",
+  });
+  expect(prompts.join("")).not.toContain("区分伸出与方块自身的朝向");
+});
 
 it.each([
   "还是在门后方六格吗？",

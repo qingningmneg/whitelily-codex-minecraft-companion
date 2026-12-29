@@ -13,7 +13,8 @@ export function createHousePreviewReader(dataRoot: string) {
       ...nodeAtomicJsonFileIo,
       async lstat(path) {
         const info = await nodeAtomicJsonFileIo.lstat(path);
-        if (info.isFile() && info.nlink !== 1) throw new Error("invalid house preview file");
+        if (info.isFile() && info.nlink !== 1 && info.nlink !== 1n)
+          throw new Error("invalid house preview file");
         return info;
       },
     },

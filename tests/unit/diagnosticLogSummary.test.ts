@@ -471,7 +471,20 @@ it("limits upper retrieval details to route indices and fixed pickup categories 
   const trace = supportTrace({ info });
   const event = "camp_pickup";
   const meta = { event, level: "info" };
+  const geometry = {
+    feetDxMilli: 0,
+    feetDzMilli: 4000,
+    pickupXInside: true,
+    pickupZInside: false,
+    dropSameCellXZ: false,
+  };
+  const unrelated = { event: "task_started", level: "info" };
+  const other = diagnosticLog(JSON.stringify({ ...unrelated, ...geometry }), false);
+  expect(JSON.parse(other.log.value)).toEqual(unrelated);
   const extra = {
+    feetX: 12,
+    feetZ: -15,
+    dropPosition: "PRIVATE",
     entityId: 34,
     id: 33,
     x: 3.25,
@@ -484,6 +497,18 @@ it("limits upper retrieval details to route indices and fixed pickup categories 
     [
       { status: "stopped", reason: "player", index: 0 },
       { status: "stopped", reason: "player", index: 0 },
+    ],
+    [geometry, geometry],
+    [{ feetDxMilli: -1, feetDzMilli: 4001 }, {}],
+    [
+      {
+        feetDxMilli: 1.5,
+        feetDzMilli: "PRIVATE",
+        pickupXInside: 1,
+        pickupZInside: "true",
+        dropSameCellXZ: "PRIVATE",
+      },
+      {},
     ],
     [
       { reason: "hostile", index: 5 },
