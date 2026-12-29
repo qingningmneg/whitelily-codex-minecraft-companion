@@ -459,6 +459,7 @@ function approach(
   visited: ReadonlySet<string>,
   fitsWalk: (route: Vec3[]) => boolean,
   stand?: Vec3,
+  ordinary = true,
 ): Vec3[] | undefined {
   const cached = new Map<string, ReturnType<Terrain>>();
   const read: Terrain = (p) => {
@@ -507,7 +508,9 @@ function approach(
   // A level approach can settle short of the cell centre. Prefer the next
   // checked stand on that same leg only when every click at the nearer one
   // is fragile and all of them survive the same offset at the next stand.
-  if (!best || stand || constructionLeg(best).length !== best.length) return best;
+  if (!best || stand) return best;
+  if (constructionLeg(best).length !== best.length)
+    return ordinary ? fewerLevelTurns(best, seen, visited, fitsWalk) : best;
   const end = best.at(-1)!;
   if (end.y !== start.y) return best;
   const dx = end.x - best.at(-2)!.x;
@@ -552,6 +555,50 @@ function constructionLeg(route: readonly Vec3[]) {
       leg.push(next);
     }
   return leg;
+}
+
+// The breadth-first search keeps the first path to each stand. Among equally
+// short level paths to that same stand, a second turn costs an extra move.
+// Only consider cells already checked by this search. We still dispatch one
+// straight leg and observe the world again before taking another step.
+export function fewerLevelTurns(
+  route: Vec3[],
+  seen: ReadonlySet<string>,
+  visited: ReadonlySet<string>,
+  fitsWalk: (route: Vec3[]) => boolean,
+): Vec3[] {
+  // At most eight steps plus the start, within one splitPath distance window.
+  if (route.length < 4 || route.length > 9) return route;
+  const start = route[0]!;
+  const end = route.at(-1)!;
+  const dx = end.x - start.x;
+  const dz = end.z - start.z;
+  if (
+    !dx ||
+    !dz ||
+    Math.abs(dx) + Math.abs(dz) !== route.length - 1 ||
+    route.some((p) => p.y !== start.y)
+  )
+    return route;
+  const rest = route.slice(constructionLeg(route).length - 1);
+  if (rest.length <= 1 || constructionLeg(rest).length === rest.length) return route;
+  for (const first of ["x", "z"] as const) {
+    const alternative = [start];
+    let p = start;
+    for (const axis of [first, first === "x" ? "z" : "x"] as const) {
+      const step = Math.sign(end[axis] - start[axis]);
+      for (let i = 0; i < Math.abs(end[axis] - start[axis]); i++) {
+        p = { ...p, [axis]: p[axis] + step };
+        alternative.push(p);
+      }
+    }
+    if (
+      alternative.slice(1).every((cell) => seen.has(key(cell)) && !visited.has(key(cell))) &&
+      fitsWalk(alternative)
+    )
+      return alternative;
+  }
+  return route;
 }
 
 export async function runHouseConstruction(
@@ -649,6 +696,16 @@ export async function runHouseConstruction(
         })
       );
     };
+    function walkReady(world: WorldSnapshot, leg: readonly Vec3[]) {
+      const now = mc.followPositions?.(ctx.ownerUsername);
+      return (
+        !!now &&
+        live() &&
+        safe(world) &&
+        sameCell(walkingCell(mc, now.bot), leg[0]!) &&
+        leg.every((p) => !intersects(p, now.owner) && dryStand(read, p))
+      );
+    }
     async function observe() {
       check();
       const world = await mc.snapshot(ctx.ownerUsername);
@@ -816,16 +873,7 @@ export async function runHouseConstruction(
           if (steps < 1) throw new Pause(limit);
           const leg = path.slice(i, i + steps + 1);
           const position = leg.at(-1)!;
-          const valid = () => {
-            const now = mc.followPositions?.(ctx.ownerUsername);
-            return (
-              !!now &&
-              live() &&
-              safe(world) &&
-              sameCell(walkingCell(mc, now.bot), leg[0]!) &&
-              leg.every((p) => !intersects(p, now.owner) && dryStand(read, p))
-            );
-          };
+          const valid = () => walkReady(world, leg);
           if (!valid()) throw new Pause("回工地的道路或玩家位置发生变化，请重新确认通道。");
           await execute({ kind: "move_to", position }, safety, valid, leg);
           const arrived = mc.followPositions?.(ctx.ownerUsername);
@@ -947,7 +995,7 @@ export async function runHouseConstruction(
           : undefined;
       let path =
         hint && !preferred && !(hint.from && sameCell(start, hint.from))
-          ? approach(read, start, hint.jobs, current.owner, visited, fitsWalk, hint.from)
+          ? approach(read, start, hint.jobs, current.owner, visited, fitsWalk, hint.from, false)
           : undefined;
       if (path && !fitsWalk(path) && floorWork(read, current.bot, work, origin.y, lastFloor))
         path = undefined;
@@ -969,12 +1017,7 @@ export async function runHouseConstruction(
           );
         const leg = constructionLeg(route);
         const position = leg.at(-1)!;
-        await execute(
-          { kind: "move_to", position },
-          safety,
-          () => live() && safe(world) && leg.every((p) => dryStand(read, p)),
-          leg,
-        );
+        await execute({ kind: "move_to", position }, safety, () => walkReady(world, leg), leg);
         let previousFeet: Vec3 | undefined;
         for (let i = 0; i < 15; i++) {
           check();
