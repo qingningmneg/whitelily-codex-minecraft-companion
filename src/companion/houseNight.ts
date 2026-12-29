@@ -7,6 +7,7 @@ import type { ScoutContext } from "./resourceExploration.js";
 import {
   campCornersSafe,
   campDisclosure,
+  campSurveyFields,
   campThreat,
   campWatch,
   chooseTimberCamp,
@@ -118,7 +119,10 @@ export class HouseNight {
       dryRecheckBlocked: 0,
     };
     let probes = 0;
-    const report = (campResult: "selected" | "aborted" | "deferred" | "no_site_by_sunset") => {
+    const report = (
+      campResult: "selected" | "aborted" | "deferred" | "no_site_by_sunset",
+      selected?: Vec3,
+    ) => {
       try {
         ctx.trace?.("camp_survey", {
           campWindow: w.timeOfDay >= 10400 ? "late" : "early",
@@ -127,6 +131,7 @@ export class HouseNight {
           probes,
           ...counts,
           ...blocked,
+          ...(selected ? campSurveyFields(candidates, selected) : {}),
         });
       } catch {
         // An optional observer cannot change the survey outcome.
@@ -220,7 +225,7 @@ export class HouseNight {
         "cleared-column",
       );
       this.pending = { phase: "raise", camp };
-      report("selected");
+      report("selected", c);
       return "快天黑了，我找到一处能步行到的过夜点。请查看桌面图纸，说“继续建造”后我会单独问你是否搭掩体。";
     }
     report(w.timeOfDay >= 10400 ? "no_site_by_sunset" : "deferred");

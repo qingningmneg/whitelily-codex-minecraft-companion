@@ -130,6 +130,62 @@ it("rejects unknown tree stages, invalid measurements and timber fields on unrel
   expect(JSON.stringify(result)).not.toContain("PRIVATE");
 });
 
+it("keeps bounded camp comparisons in both the journal and the exported summary", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "wl-survey-"));
+  const location = join(dir, "events.jsonl");
+  try {
+    const writer = new SafeLogger(location);
+    const writes: Promise<void>[] = [];
+    const trace = supportTrace({
+      info(name, fields) {
+        const w = writer.info(name, fields);
+        writes.push(w);
+        return w;
+      },
+    });
+    const valid = {
+      campResult: "selected",
+      candidates: 8,
+      probes: 3,
+      pickRank: 3,
+      pickShade: 98,
+      pickLevelMask: 13,
+      pickCrown: "unknown",
+      altARank: 1,
+      altADx: -20,
+      altADy: -4,
+      altADz: 0,
+      altBRank: 2,
+      altBFlank: 8,
+      altBWingMask: 63,
+    };
+    const invalid = {
+      x: 1,
+      pickDx: 2,
+      pickDistanceMilli: 19001,
+      altCRank: 4,
+      altACrown: "PRIVATE",
+      altAShade: -1,
+      altBDz: 21,
+      altBDy: 5,
+      altBExits: 2.5,
+      altABankMask: 8,
+    };
+    trace("camp_survey", { ...valid, ...invalid });
+    await Promise.all(writes);
+    const journal = await readFile(location, "utf8");
+    const edited = JSON.stringify({ ...JSON.parse(journal), ...invalid });
+    for (const text of [journal, diagnosticLog(edited, false).log.value]) {
+      const row = JSON.parse(text);
+      expect(row).toMatchObject({ event: "camp_survey", ...valid });
+      for (const key of Object.keys(invalid)) expect(row).not.toHaveProperty(key);
+    }
+  } finally {
+    await unlink(location).catch(() => {});
+    await rmdir(dir);
+  }
+});
+
 it("exports only known camp survey categories and aggregate rejection counts", () => {
   const event = {
     event: "camp_survey",

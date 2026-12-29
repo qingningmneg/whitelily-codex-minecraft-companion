@@ -145,6 +145,58 @@ function isCampPickupField(key: string, value: unknown): boolean {
   }
 }
 
+const surveyCounts = new Set([
+  "candidates",
+  "probes",
+  "nearBuild",
+  "dryBlocked",
+  "dryUnknown",
+  "dryEmpty",
+  "tooLong",
+  "badStart",
+  "badEnd",
+  "siteRange",
+  "ownerRange",
+  "diagonalStep",
+  "dryStartBlocked",
+  "dryEndBlocked",
+  "dryNoPath",
+  "dryInvalidPath",
+  "dryRecheckBlocked",
+]);
+const surveyLimits = new Map([
+  ["Shade", 1760],
+  ["Exits", 5],
+  ["ExitMask", 15],
+  ["LevelMask", 15],
+  ["DistanceMilli", 19000],
+  ["Flank", 8],
+  ["BankMask", 7],
+  ["WingMask", 63],
+]);
+function isCampSurveyField(key: string, value: unknown): boolean {
+  if (key === "campWindow") return value === "early" || value === "late";
+  if (key === "campResult")
+    return (
+      value === "selected" ||
+      value === "aborted" ||
+      value === "deferred" ||
+      value === "no_site_by_sunset"
+    );
+  const match = /^(pick|altA|altB)([A-Za-z]+)$/u.exec(key);
+  const name = match?.[2];
+  if (name === "Crown") return value === "clear" || value === "leaves" || value === "unknown";
+  if (typeof value !== "number" || !Number.isSafeInteger(value)) return false;
+  if (surveyCounts.has(key)) return value >= 0 && value <= 8;
+  if (!name) return false;
+  if (name === "Rank") return value >= 1 && value <= 8;
+  if (match?.[1] !== "pick") {
+    if (name === "Dx" || name === "Dz") return Math.abs(value) <= 20;
+    if (name === "Dy") return Math.abs(value) <= 4;
+  }
+  return value >= 0 && value <= (surveyLimits.get(name) ?? -1);
+}
+
 export function supportFieldFilter(event: string) {
   switch (event) {
     case "timber_approach":
@@ -153,6 +205,8 @@ export function supportFieldFilter(event: string) {
       return isTimberPickupField;
     case "timber_selection":
       return isTimberSelectionField;
+    case "camp_survey":
+      return isCampSurveyField;
     case "camp_pickup":
       return isCampPickupField;
     case "camp_watch":

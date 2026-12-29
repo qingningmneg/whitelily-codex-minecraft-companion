@@ -61,6 +61,7 @@ type StopFixture = {
   backStrip?: boolean;
   traceThrows?: boolean;
   columnOnly?: boolean;
+  landingSample?: "behind" | "crossing";
   inReach?: boolean;
   collectOnFourth?: "same" | "other";
 };
@@ -120,6 +121,12 @@ function scenario(
   const logs = () => {
     if (!loose) return [];
     const position = { ...at };
+    if (stop?.landingSample) {
+      const crossing = stop.landingSample === "crossing";
+      position.x = east.x + 1.5;
+      position.y = east.y;
+      position.z = east.z + (crossing ? (observations < 3 ? 0.99 : 1.01) : 0.5);
+    }
     if (fault === "shifted" && probes.length) position.z -= 0.07;
     if (fault === "merged" && probes.length) return [{ id: 805, position }];
     return [{ id: 804, position }];
@@ -612,8 +619,28 @@ it.each([false, true])(
     expect(s.terrain.has(key(east))).toBe(true);
     expect(s.recovered.size).toBe(3);
     expect(s.reason()).toMatch(/东柱.*下层.*未拆/);
+    if (backStrip) expect(s.reason()).toContain("最后见于柱脚东北侧相邻格");
+    else expect(s.reason()).not.toContain("最后见于");
     expect(s.pickups).toContainEqual({ status: "stopped", reason: "column" });
     expect(s.state()).toMatchObject({ stock: 105, travel: 0, observations: 3 });
+  },
+);
+
+it.each(["behind", "crossing"] as const)(
+  "reports the permit boundary and only a witnessed landing cell (%s)",
+  async (landingSample) => {
+    const s = scenario(undefined, "flat", { columnOnly: true, landingSample, change: () => {} });
+    expect(await s.run()).toBe(false);
+    expect(s.actions).toEqual([dig(upper)]);
+    expect(s.probes).toEqual([]);
+    expect(s.terrain.has(key(east))).toBe(true);
+    expect(s.recovered.size).toBe(3);
+    expect(s.state()).toMatchObject({ travel: 0, observations: 3 });
+    expect(s.pickups).toEqual([{ status: "stopped", reason: "column" }]);
+    const hint = landingSample === "behind" ? "，最后见于柱脚东侧相邻格" : "";
+    expect(s.reason()).toBe(
+      "东柱上层原木未收回" + hint + "。本次未授权从其他柱位绕行。为防合堆，保留下层，还有 6 根未拆",
+    );
   },
 );
 
@@ -648,5 +675,6 @@ it("does not blame the travel budget for a route the permit never allowed", asyn
   expect(s.actions).toEqual([dig(upper)]);
   expect(s.probes).toEqual([]);
   expect(s.reason()).not.toContain("额度");
+  expect(s.reason()).not.toContain("最后见于");
   expect(s.pickups).toEqual([{ status: "stopped", reason: "column" }]);
 });

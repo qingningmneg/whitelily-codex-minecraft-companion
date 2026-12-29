@@ -4213,17 +4213,35 @@ export function designDiscussion(
   // An explicit end count after a repeat question includes the original stack.
   // Neither the remaining locations nor authority to place blocks follows.
   const stackTotal = (() => {
+    // "Each of those" can only refer to the adjacent, fully evidenced total.
+    // Parse the added material separately so "each" cannot change its quantity.
+    const cap =
+      /^on top of each of (?:those|these)(?: stacks)?,? (?:build|stack) (\w+ [a-z]+ blocks?) up[.!]?$/iu.exec(
+        message.trim(),
+      );
+    const extra = cap && blockMention(cap[1]!);
+    if (cap && !extra) return;
+    const countLine = extra ? latest : message;
+    const prior = extra ? history.slice(0, -1) : history;
     const token =
       /^(?:(?:yes|yeah|yep),? )?repeat(?: (?:it|that|this))? (?:so(?: that)?|until) there are ([1-9]\d?|[a-z]+) stacks[.!]?$/u.exec(
-        message.trim().toLowerCase(),
+        countLine.trim().toLowerCase(),
       )?.[1];
     if (!token) return;
     const total = Number(token) || units.indexOf(token);
     if (total < 2 || total > 64) return;
-    const blocks = repeatedBlocks(history.at(-1) ?? "", history.slice(0, -1));
+    const blocks = repeatedBlocks(prior.at(-1) ?? "", prior.slice(0, -1));
     if (!blocks) return;
-    const zh = "一共 " + total + " 摞，每摞 " + blocks.zh;
-    const en = total + " stacks in total, each with " + blocks.en;
+    const zh =
+      "一共 " + total + " 摞，每摞 " + blocks.zh + (extra ? "，每摞顶部再向上叠 " + extra.zh : "");
+    const en = extra
+      ? total +
+        " stacks of " +
+        blocks.en +
+        " each, with " +
+        extra.en +
+        " stacked on top of each stack"
+      : total + " stacks in total, each with " + blocks.en;
     const compact = (s: string) => s.trim().toLowerCase().replace(/[ \t]/gu, "");
     return {
       zh,

@@ -1,5 +1,9 @@
 import { expect, it } from "vitest";
-import { chooseTimberCamp, treeNearClearing } from "../../src/companion/timberCamp.js";
+import {
+  campSurveyFields,
+  chooseTimberCamp,
+  treeNearClearing,
+} from "../../src/companion/timberCamp.js";
 import type { Vec3 } from "../../src/domain/types.js";
 import type { MinecraftPort } from "../../src/minecraft/minecraftPort.js";
 import { FakeMinecraftPort } from "../../src/minecraft/fakeMinecraftPort.js";
@@ -50,6 +54,32 @@ function banks(kind: "exposed" | "shade" | "missing" | "leaves" | "steep" | "hig
   });
   return { game, world, reads: () => reads };
 }
+
+it("uses the selected rank even after a rejected first choice without reading terrain again", () => {
+  const f = banks("exposed");
+  const options = chooseTimberCamp(f.game, f.world, site, []);
+  const reads = f.reads();
+  expect(options).toEqual([west, east]);
+  const fields = campSurveyFields(options, options[1]!);
+  expect(fields).toMatchObject({
+    pickRank: 2,
+    pickCrown: "clear",
+    pickShade: 0,
+    pickExitMask: 0,
+    pickLevelMask: 0,
+    pickFlank: 8,
+    altARank: 1,
+    altACrown: "clear",
+    altADx: -14,
+    altADy: 0,
+    altADz: 0,
+  });
+  expect(fields).not.toHaveProperty("altBRank");
+  expect(fields).not.toHaveProperty("pickDx");
+  expect(campSurveyFields(options, { ...east })).toEqual({});
+  expect(f.reads()).toBe(reads);
+  expect(options).toEqual([west, east]);
+});
 
 it("retains the nearer site when both lower banks have exposed headroom", () => {
   const f = banks("exposed");

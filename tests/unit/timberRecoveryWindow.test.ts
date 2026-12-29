@@ -615,6 +615,7 @@ it.each([false, true])(
       campResult: "no_site_by_sunset",
     });
     expect(f.night.disclosure).toBeUndefined();
+    expect(f.data.events.at(-1)).not.toHaveProperty("pickRank");
   },
 );
 
@@ -629,7 +630,10 @@ it.each(["owner", "spawn"])("checks the %s exclusion at the diagonal corner", as
 it("rechecks a previously clear corner after move preparation, before dispatch", async () => {
   const f = diagonalSurvey();
   await f.plan();
-  expect(f.data.events.at(-1)).toMatchObject({ campResult: "selected" });
+  expect(f.data.events.at(-1)).toMatchObject({ campResult: "selected", pickRank: 1 });
+  expect(f.data.events.at(-1)).not.toHaveProperty("pickCrown");
+  expect(f.data.events.at(-1)).not.toHaveProperty("altARank");
+  expect(f.probe).toHaveBeenCalledOnce();
   f.data.change = { nearbyHostiles: f.hostiles };
   await f.run();
   expect(f.probe).toHaveBeenCalledTimes(2);

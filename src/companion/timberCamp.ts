@@ -291,6 +291,30 @@ function openColumn(read: Terrain, sample: Vec3) {
   return false;
 }
 
+// The same candidate objects are handed to HouseNight. Do not retain a
+// terrain reader, a route, or any coordinates in the diagnostic values.
+const surveySignals = new WeakMap<Vec3, Record<string, number | string>>();
+
+export function campSurveyFields(candidates: readonly Vec3[], selected: Vec3) {
+  const fields: Record<string, number | string> = {};
+  const rank = candidates.indexOf(selected);
+  if (rank < 0 || !surveySignals.has(selected)) return fields;
+  let alternatives = 0;
+  for (const [i, c] of candidates.entries()) {
+    const signals = surveySignals.get(c);
+    if (!signals || (i !== rank && alternatives >= 2)) continue;
+    const prefix = i === rank ? "pick" : ++alternatives === 1 ? "altA" : "altB";
+    fields[prefix + "Rank"] = i + 1;
+    for (const [name, value] of Object.entries(signals)) fields[prefix + name] = value;
+    if (i !== rank) {
+      fields[prefix + "Dx"] = c.x - selected.x;
+      fields[prefix + "Dy"] = c.y - selected.y;
+      fields[prefix + "Dz"] = c.z - selected.z;
+    }
+  }
+  return fields;
+}
+
 // Daylight alone will not clear skeletons under dense canopy. Prefer dry
 // clearings with several open approaches. This score only orders sites that
 // already passed the structural and threat checks. It cannot authorize a route.
@@ -420,6 +444,8 @@ function rankClearings(
     // reach the player even after the camp is sealed. The coarse light grid misses
     // e.g. (+2,+2,+1). free() already cleared the cross and the south exit to +4.
     const top = ranked.slice(0, 8);
+    let crowns: ReadonlyMap<Vec3, string> | undefined;
+    const wingMasks = new Map<Vec3, number>();
     const crown = (c: Vec3) => {
       let unknown = false;
       for (let x = -2; x <= 2; x++)
@@ -435,6 +461,7 @@ function rankClearings(
     };
     if (top.length > 1) {
       const risks = new Map(top.map(({ c }) => [c, crown(c)] as const));
+      crowns = risks;
       // Only move a fully surveyed site past an exposed neighbour. Preserve
       // each usable bank direction and limit the extra direct walk to two cells.
       for (let i = 1; i < top.length; i++) {
@@ -469,6 +496,7 @@ function rankClearings(
           if (mask & 2 && bank({ ...c, x: c.x - 2, z: c.z + k })) bits |= 2;
           if (mask & 4 && bank({ ...c, x: c.x + k, z: c.z - 2 })) bits |= 4;
         }
+        wingMasks.set(c, bits);
         return bits;
       };
       for (let i = 1; i < top.length; i++) {
@@ -494,6 +522,25 @@ function rankClearings(
           top[j - 1] = next;
         }
       }
+    }
+    // Read caches only. A missing bank, wing or crown is unevaluated, not zero.
+    for (const { c, shade, exits, exitMask, levelMask, distance } of top) {
+      const signals: Record<string, number | string> = {
+        Shade: shade,
+        Exits: exits,
+        ExitMask: exitMask,
+        LevelMask: levelMask,
+        DistanceMilli: Math.round(distance * 1000),
+      };
+      const light = flankLight.get(c);
+      const risk = crowns?.get(c);
+      const mask = banks.get(c);
+      const wings = wingMasks.get(c);
+      if (light !== undefined) signals.Flank = light;
+      if (risk !== undefined) signals.Crown = risk;
+      if (mask !== undefined) signals.BankMask = mask;
+      if (wings !== undefined) signals.WingMask = wings;
+      surveySignals.set(c, signals);
     }
     return top.map(({ c }) => c);
   }
@@ -1251,6 +1298,7 @@ export class TimberCamp {
         );
         const id = first.id;
         let at = { ...first.position };
+        let previousSample = at;
         const received = (s: WorldSnapshot) =>
           stock(s) === wanted &&
           watch.collectedId?.() === id &&
@@ -1347,6 +1395,7 @@ export class TimberCamp {
             throw Error("上层原木的落点或凭据未核实");
           }
           const stable = gap(at, drop.position) <= 0.04;
+          previousSample = at;
           at = { ...drop.position };
           if (!stable) continue;
           // An item already overlapping the player's pickup box can reach
@@ -1538,12 +1587,29 @@ export class TimberCamp {
           const where =
             index === undefined ? "计划路线" : index === 0 ? "营心" : "计划路线第 " + index + " 格";
           const pillar = side.x < c.x ? "西" : side.x > c.x ? "东" : side.z < c.z ? "北" : "南";
-          this.interruption = blocked
-            ? where + descriptions[blocked.reason] + "，已保留下层"
-            : pillar +
-              "柱上层掉落的原木还没入包，下层仍在，不能从其他方向绕出。为防两根合堆，还有 " +
+          if (blocked) {
+            this.interruption = where + descriptions[blocked.reason] + "，已保留下层";
+          } else {
+            // Describe only a stable, same-level landing. Even a small slide
+            // can cross a cell boundary between the last two observations.
+            const dx = Math.floor(at.x) - side.x;
+            const dz = Math.floor(at.z) - side.z;
+            const located =
+              Math.abs(previousSample.y - side.y) <= 0.02 &&
+              Math.abs(at.y - side.y) <= 0.02 &&
+              Math.floor(previousSample.x) === Math.floor(at.x) &&
+              Math.floor(previousSample.z) === Math.floor(at.z) &&
+              Math.max(Math.abs(dx), Math.abs(dz)) === 1;
+            const direction =
+              (dx < 0 ? "西" : dx > 0 ? "东" : "") + (dz < 0 ? "北" : dz > 0 ? "南" : "");
+            this.interruption =
+              pillar +
+              "柱上层原木未收回" +
+              (located ? "，最后见于柱脚" + direction + "侧相邻格" : "") +
+              "。本次未授权从其他柱位绕行。为防合堆，保留下层，还有 " +
               this.installed.size +
               " 根未拆";
+          }
           try {
             ctx.trace?.("camp_pickup", {
               status: "stopped",
