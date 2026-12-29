@@ -42,18 +42,23 @@ async function waitForText(
   timeoutMilliseconds = 5_000,
 ) {
   const deadline = performance.now() + timeoutMilliseconds;
+  let lastObservation = "not read";
   while (performance.now() < deadline) {
     try {
       if ((await readFile(path, "utf8")).includes(expected)) return;
+      lastObservation = "marker absent";
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== "ENOENT" && code !== "EBUSY" && code !== "EACCES" && code !== "EPERM") {
         throw error;
       }
+      lastObservation = code;
     }
     await new Promise<void>((resolveDelay) => setTimeout(resolveDelay, 20));
   }
-  throw new Error(`timed out waiting for ${description}`);
+  throw new Error(
+    `timed out waiting for ${description} after ${timeoutMilliseconds}ms (last read: ${lastObservation})`,
+  );
 }
 
 async function observe<T>(
@@ -493,6 +498,8 @@ describe("Windows scripts", { timeout: 30_000 }, () => {
       runWindowsScriptFixture(root, "doctor.ps1", [], {
         existingConfig: '[minecraft]\nowner_username = "FixtureOwner"\n',
         codexDelayMilliseconds: 10_000,
+        // Allow 10s more for cold startup, preserving the margin for PID discovery.
+        operationTimeoutMilliseconds: 22_000,
         signal: controller.signal,
       }),
     );
@@ -501,6 +508,7 @@ describe("Windows scripts", { timeout: 30_000 }, () => {
       join(root, "command-invocations.log"),
       "codex login status",
       "delayed Codex invocation",
+      15_000,
     );
     let descendants: number[] = [];
     const descendantDeadline = performance.now() + 5_000;
@@ -525,7 +533,7 @@ describe("Windows scripts", { timeout: 30_000 }, () => {
     await cleanupWindowsFixture(root);
     await expect(access(root)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(findFixtureServicePids(root)).resolves.toEqual([]);
-  }, 20_000);
+  }, 30_000);
 
   it("waits for the root process close before reporting a taskkill failure", async () => {
     const root = await fixtureRoot();
