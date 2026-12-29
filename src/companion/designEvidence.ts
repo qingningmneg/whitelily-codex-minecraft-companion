@@ -3583,6 +3583,35 @@ function flatLayer(line: string) {
   };
 }
 
+// A new layer can cover the full surface above a corner-only support.
+// Bind both dimensions to the declaration, never to a previous footprint.
+function filledLayer(line: string, support: string, acknowledged: boolean) {
+  const match =
+    /^(?:it['’]s|it is|this is|that is) a (?:([1-9]\d{0,2} *[x×] *[1-9]\d{0,2}) )?filled[ -]in (?:slab|layer|platform)(?: ([1-9]\d{0,2} *[x×] *[1-9]\d{0,2}))?[.!]?$/iu.exec(
+      line.trim().replace(/ +/gu, " "),
+    );
+  if (!match || !!match[1] === !!match[2] || !flatLayer(support)) return;
+  const size = dimensions(line)[0];
+  if (!size) return;
+  const zh = acknowledged
+    ? "按方案，平台的 " + size + " 区域仍要全部铺满。"
+    : "方案里，平台的 " + size + " 区域要全部铺满。";
+  const en = acknowledged
+    ? "The plan still calls for filling the entire " + size + " platform."
+    : "In the design, the entire " + size + " platform is filled in.";
+  const normalize = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .replace(/(\d) *[x×] *(?=\d)/gu, "$1×")
+      .replace(/[。.]$/u, "");
+  return {
+    note: "主人明确指定上层平台的尺寸和覆盖范围。只陈述方案，不推断材质、朝向或施工状态。" + zh,
+    summary: (english: boolean) => (english ? en : zh),
+    conflicts: (s: string) => normalize(s) !== normalize(zh) && normalize(s) !== normalize(en),
+  };
+}
+
 // Read only explicitly named owner evidence. A question about an offset does
 // not authorize placement and does not establish the observer's viewpoint.
 function designEditEvidence(
@@ -4186,6 +4215,7 @@ export function designDiscussion(
       : undefined;
   const referenceLine = (shortAck ? previousDetail : message) ?? "";
   const beforeReference = shortAck ? history.slice(0, history.lastIndexOf(referenceLine)) : history;
+  const coverage = filledLayer(referenceLine, beforeReference.at(-1) ?? "", shortAck);
   // Only the adjacent owner can supply a landmark for a pointed location.
   // Repetition asks for a new landmark and stays on its separate path.
   const currentStack = ordinalSideStack(message);
@@ -4426,6 +4456,7 @@ export function designDiscussion(
     !figure &&
     !animal &&
     !floor &&
+    !coverage &&
     !platform &&
     !suspended &&
     !ends &&
@@ -4891,6 +4922,7 @@ export function designDiscussion(
         ]
       : []),
     ...(floor ? [floor.note] : []),
+    ...(coverage ? [coverage.note] : []),
     ...(platform ? [platform.note] : []),
     ...(animal ? ["玩家说的是设计对象的造型，保留动物名称，不要理解成评价建筑风格。"] : []),
     ...(outline ? ["分清刚才描述的字母轮廓和正在询问的目标形状。不能推断还差多少块。"] : []),
@@ -5300,6 +5332,7 @@ export function designDiscussion(
     referenceQuestion,
     creditsPlacement: contrast?.creditsAction,
     choiceSummary(en: boolean) {
+      if (coverage) return coverage.summary(en);
       if (stackCap) return stackCap.summary(en);
       if (stackTotal) return stackTotal.summary(en);
       if (pending) return pending.question(en);
@@ -5610,6 +5643,7 @@ export function designDiscussion(
     // quote would be another claim, not independent attribution.
     layout(subject: string, description: string, en: boolean) {
       if (
+        coverage?.conflicts(description) ||
         time?.conflicts(subject) ||
         time?.conflicts(description) ||
         crossing ||
@@ -5721,6 +5755,7 @@ export function designDiscussion(
     },
     conflicts(reply: string) {
       if (pending?.conflicts(reply)) return true;
+      if (coverage?.conflicts(reply)) return true;
       if (stackCap?.conflicts(reply)) return true;
       if (stackTotal?.conflicts(reply)) return true;
       if (

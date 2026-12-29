@@ -114,3 +114,25 @@ it("retains the off-page risk band without treating a distance change as the sam
   }
   expect(adapter).toMatchObject(grants);
 });
+
+it.each([
+  [29.75, "Owner", "unseen"],
+  [30, "Owner", "margin"],
+  [32, "Owner", "inner"],
+  [32, "Missing", "missing"],
+] as const)("reports a bounded owner category at x=%s for %s", (x, owner, category) => {
+  const { bot, adapter } = fixture();
+  bot.entities = [entity(73, "hostile", x)];
+  const trace = vi.fn();
+  const observe = campWatch({ trace } as unknown as ScoutContext, position(0));
+  const snapshot = adapter.campSafetySnapshot(owner);
+  observe(snapshot, "consent", 6);
+  expect(trace.mock.calls[0]![1]).not.toHaveProperty("ownerBand");
+  for (const phase of ["swing", "halt"] as const) {
+    observe(snapshot, phase, 6);
+    expect(trace).toHaveBeenLastCalledWith(
+      "camp_watch",
+      expect.objectContaining({ watchPhase: phase, botBand: "near", ownerBand: category }),
+    );
+  }
+});

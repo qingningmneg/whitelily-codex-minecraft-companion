@@ -6,9 +6,10 @@ import type { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
 import type { ScoutContext } from "../../src/companion/resourceExploration.js";
 import { TimberCamp, campDisclosure, recoveryFits } from "../../src/companion/timberCamp.js";
 
+const delay = vi.hoisted(() => vi.fn(async (_ms: number) => undefined));
 vi.mock("node:timers/promises", async (load) => ({
   ...(await load<typeof import("node:timers/promises")>()),
-  setTimeout: async () => undefined,
+  setTimeout: delay,
 }));
 
 it("reserves time for pickup, reporting and the approval round trip", () => {
@@ -124,7 +125,7 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
       loose: { watch, id: 22, at, side, source: side },
     });
   }
-  const disclosure = campDisclosure("recover", c, remaining, pickup);
+  let disclosure = campDisclosure("recover", c, remaining, pickup);
   let prepared = false;
   const minecraft = {
     snapshot: async () => snapshot(),
@@ -206,7 +207,11 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     },
   } as unknown as ScoutContext;
   const ask = vi.fn(async () => true);
-  return { data, notes, ask, ctx, minecraft, kit, bot, run: () => night.execute(ctx, site, ask) };
+  const renew = () => {
+    disclosure = night.disclosure!;
+  };
+  const run = () => night.execute(ctx, site, ask);
+  return { data, notes, ask, ctx, minecraft, kit, bot, run, terrain, renew };
 }
 
 it.each([
@@ -678,4 +683,104 @@ it("never renews the same loose ticket after a completed round trip interrupted 
   expect(notes.at(-1)?.event).toBe("stopped");
   expect(notes.some((v) => v.event === "checkpoint")).toBe(false);
   expect(data.disposed).toBe(1);
+});
+
+function inspectedRecovery(stopAt: number, update: (state: WorldSnapshot) => void) {
+  const f = scenario(10);
+  const inspect = vi.spyOn(f.minecraft, "inspectBlock");
+  const drop = vi.spyOn(f.minecraft, "watchLogDrop");
+  const submit = vi.spyOn(f.ctx.executor, "execute");
+  const original = f.minecraft.campSafetySnapshot;
+  f.ctx.minecraft.campSafetySnapshot = () => {
+    const state = original() as WorldSnapshot;
+    if (inspect.mock.calls.length === stopAt) update(state);
+    return state;
+  };
+  const submitted = () =>
+    submit.mock.calls.filter(([action]) => action.kind === "dig_block").length;
+  return { ...f, submitted, drop };
+}
+
+function approachAlongZ(state: WorldSnapshot, at: Vec3, distance: number) {
+  state.nearbyHostiles = [
+    { entityId: 731, kind: "skeleton", position: { ...at, z: at.z - distance } },
+  ];
+}
+
+it.each(Array.from({ length: 10 }, (_, i) => i + 1))(
+  "records only confirmed recoveries when inspection %i exposes a threat",
+  async (n) => {
+    const f = inspectedRecovery(n, (state) => approachAlongZ(state, state.ownerPosition!, 18));
+    await f.run();
+    const completed = n - 1;
+    expect(f.submitted()).toBe(completed);
+    expect(f.drop).toHaveBeenCalledTimes(completed);
+    expect(f.data.cuts).toBe(completed);
+    expect(f.notes.at(-1)).toMatchObject({
+      event: "checkpoint",
+      remaining: 10 - completed,
+      stock: 89 + completed,
+    });
+  },
+);
+
+it("requests permission for the balance and respects a refusal after an interruption", async () => {
+  let unsafe = true;
+  const f = inspectedRecovery(6, (state) => {
+    if (unsafe) approachAlongZ(state, state.ownerPosition!, 12);
+  });
+  await f.run();
+  expect(f.submitted()).toBe(5);
+  unsafe = false;
+  f.renew();
+  f.ask.mockResolvedValueOnce(false);
+  await f.run();
+  expect(f.ask).toHaveBeenLastCalledWith("recover", centre, 5, false);
+  expect(f.submitted()).toBe(5);
+  await f.run();
+  expect(f.ask).toHaveBeenCalledTimes(3);
+  expect(f.submitted()).toBe(10);
+  expect(f.data.stock).toBe(99);
+});
+
+it.each(["weather", "deadline", "spawn", "stance", "shelter", "bot", "camp"] as const)(
+  "withholds both the drop observer and the dig if %s changes after inspection",
+  async (field) => {
+    const f = inspectedRecovery(2, (state) => {
+      const middle = state.botPosition;
+      if (field === "weather") state.weather = "rain";
+      if (field === "deadline") state.timeOfDay = 6499;
+      if (field === "spawn") state.worldSpawn = { ...middle, z: middle.z - 45 };
+      if (field === "stance") state.botPosition = { ...middle, z: middle.z + 0.6 };
+      if (field === "shelter") f.terrain.clear();
+      if (field === "bot" || field === "camp") {
+        const z = middle.z + (field === "bot" ? -0.2 : 0.2);
+        state.botPosition = { ...middle, z };
+        approachAlongZ(state, field === "bot" ? state.botPosition : middle, 24);
+      }
+    });
+    await f.run();
+    expect(f.submitted()).toBe(1);
+    expect(f.drop).toHaveBeenCalledTimes(1);
+    expect(f.data.cuts).toBe(1);
+  },
+);
+
+it.each([
+  [17.75, 0],
+  [18.75, 10],
+])("samples again before the first dig when the next distance is %s", async (distance, cuts) => {
+  let start: number | undefined;
+  let checked = false;
+  const f = inspectedRecovery(1, (state) => {
+    start ??= delay.mock.calls.length;
+    const waited = delay.mock.calls.slice(start).some(([ms]) => ms === 200);
+    if (waited && !f.drop.mock.calls.length && !f.submitted()) checked = true;
+    approachAlongZ(state, state.ownerPosition!, waited ? distance : 19);
+  });
+  await f.run();
+  expect(checked).toBe(true);
+  expect(f.drop).toHaveBeenCalledTimes(cuts);
+  expect(f.submitted()).toBe(cuts);
+  expect(f.data.cuts).toBe(cuts);
 });

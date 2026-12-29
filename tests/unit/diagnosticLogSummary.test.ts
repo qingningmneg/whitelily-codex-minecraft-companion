@@ -334,7 +334,8 @@ it("retains only the approved measurements for a pickup stop", () => {
 
 it("allows only bounded anonymous camp watch fields at collection and export", () => {
   const fields = {
-    watchPhase: "probe",
+    watchPhase: "halt",
+    ownerBand: "inner",
     botBand: "near",
     campBand: "far",
     motion: "closing",
@@ -357,6 +358,7 @@ it("allows only bounded anonymous camp watch fields at collection and export", (
   const junk = {
     watchPhase: "PRIVATE_TEXT",
     botBand: "22",
+    ownerBand: "near",
     campBand: 4,
     motion: "alert",
     standing: 11,

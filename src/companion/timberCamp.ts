@@ -233,7 +233,26 @@ export function campWatch(ctx: ScoutContext, c: Vec3) {
           ? "steady"
           : "unknown";
     try {
-      ctx.trace?.("camp_watch", { watchPhase, botBand, campBand, motion, standing });
+      // Describe the loaded client snapshot only. Never infer server clearance.
+      const owner = w.ownerPosition;
+      const ownerBand =
+        watchPhase !== "swing" && watchPhase !== "halt"
+          ? undefined
+          : !owner
+            ? "missing"
+            : loadedHostileWithin(w, owner, 18)
+              ? "inner"
+              : loadedHostileWithin(w, owner, 20)
+                ? "margin"
+                : "unseen";
+      ctx.trace?.("camp_watch", {
+        watchPhase,
+        botBand,
+        campBand,
+        motion,
+        standing,
+        ...(ownerBand ? { ownerBand } : {}),
+      });
     } catch {
       // An optional log sink cannot change a safety decision.
     }
@@ -1910,6 +1929,36 @@ export class TimberCamp {
           throw Error("掩体方块授权或保护检查未通过 " + key(p) + " " + validation.reason);
         if (!raising && !mc.canSeeTarget(p)) throw Error("当前站位看不见掩体原木中心 " + key(p));
         guard(pre(w), "掩体支撑、身体间距或手持物已变化 " + key(p));
+        if (!raising) {
+          // inspectBlock may yield while a hostile crosses the boundary. A
+          // refusal inside the executor is already a submitted action. Check
+          // before subscribing to a drop that might never exist.
+          const beforeCut = () => {
+            guard(ok() && mc.campSafetySnapshot, "无法实时复核掩体周围环境");
+            const current = checkScene(mc.campSafetySnapshot(ownerUsername));
+            if (!recoveryFits(current.timeOfDay, this.installed.size, false)) throw insufficient;
+            guard(
+              sameCell(current.worldSpawn!, w.worldSpawn!) &&
+                gap(current.botPosition, center(c)) < 0.31 &&
+                intact() &&
+                pre(current),
+              "拆除前掩体、站位或手持物发生变化",
+            );
+            return current;
+          };
+          let current = beforeCut();
+          // Give one nearby entity update time to arrive. This outer band
+          // only requests a second look. It never changes the danger radii.
+          if (
+            loadedHostileWithin(current, current.ownerPosition!, 19) ||
+            loadedHostileWithin(current, current.botPosition, 25) ||
+            loadedHostileWithin(current, center(c), 25)
+          ) {
+            await sleep(200, undefined, { signal });
+            current = beforeCut();
+          }
+          w = current;
+        }
         const witness = raising ? undefined : mc.watchLogDrop(p, oak);
         if (witness) {
           watches.push(witness);

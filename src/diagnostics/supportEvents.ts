@@ -37,6 +37,7 @@ export function isCampWatchField(key: string, value: unknown): boolean {
     return typeof value === "number" && Number.isInteger(value) && value >= 0 && value <= 10;
   if (typeof value !== "string") return false;
   if (key === "watchPhase") return watchPhases.has(value);
+  if (key === "ownerBand") return ["missing", "inner", "margin", "unseen"].includes(value);
   if (key === "botBand" || key === "campBand") return watchBands.has(value);
   return key === "motion" && watchMotions.has(value);
 }

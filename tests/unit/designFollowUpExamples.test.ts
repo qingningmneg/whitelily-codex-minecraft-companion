@@ -55,3 +55,53 @@ describe("design follow-ups", () => {
     ).toBeUndefined();
   });
 });
+
+describe("coverage of a display deck", () => {
+  const support = "Place the flat platform on top of a green base!";
+  const deck = "This is a 13 × 4 filled-in layer.";
+  const prior = ["The backdrop measures 6x11.", support];
+
+  it("keeps the axes of the deck and makes no promises about construction", () => {
+    const choice = designDiscussion(deck, prior)!;
+    const zh = choice.choiceSummary(false)!;
+    const en = choice.choiceSummary(true)!;
+    expect(zh).toContain("13×4 区域要全部铺满");
+    expect(en).toContain("entire 13×4 platform is filled in");
+    expect(choice.conflicts(zh)).toBe(false);
+    expect(choice.conflicts(en)).toBe(false);
+    expect(choice.conflicts(en.replace("13×4", "4×13"))).toBe(true);
+    expect(choice.conflicts(zh.replace("13×4", "6×11"))).toBe(true);
+    expect(choice.conflicts(zh + "灯带已经装好了。")).toBe(true);
+    expect(choice.conflicts(en + " I will use quartz.")).toBe(true);
+    expect(choice.layout("展台", "展台中央留出检修口。", false)).toBeUndefined();
+  });
+
+  it("allows a trailing size to survive brief acknowledgements until the topic changes", () => {
+    const history = [support, "That is a filled-in platform 16x3!", "Excellent."];
+    const reply = designDiscussion("Understood!", history)!;
+    expect(reply.choiceSummary(true)).toContain("still calls for filling the entire 16×3");
+    expect(reply.conflicts(reply.choiceSummary(false)!)).toBe(false);
+    const next = designDiscussion("Nice.", [...history, "The next exhibit is a sundial."]);
+    expect(next?.choiceSummary(true) ?? "").not.toContain("16×3");
+  });
+
+  it.each([
+    deck.replace("13", "00"),
+    deck.replace("4 ", "4000 "),
+    deck.replace("layer.", "layer 2x9."),
+    deck.replace("This is", "Could this be"),
+    deck.replace("a 13", "not a 13"),
+    deck.replace(".", "?"),
+    deck + " Except for a skylight.",
+  ])("does not claim complete coverage for %s", (line) => {
+    const direct = designDiscussion(line, prior);
+    const followUp = designDiscussion("Yep.", [...prior, line]);
+    for (const result of [direct, followUp])
+      expect(result?.choiceSummary(false) ?? "").not.toContain("全部铺满");
+  });
+
+  it("requires a positive support statement immediately before the deck", () => {
+    for (const history of [[], [support.replace("!", "?")], [support, "Now for the lighting."]])
+      expect(designDiscussion(deck, history)?.choiceSummary(true) ?? "").not.toContain("filled in");
+  });
+});
