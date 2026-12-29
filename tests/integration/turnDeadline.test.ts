@@ -251,3 +251,138 @@ describe("admitted work and terminal phases", () => {
     expect(JSON.stringify(info.mock.calls)).not.toMatch(/PRIVATE|核对/);
   });
 });
+
+describe("owner execution model deadline during an active task", () => {
+  const identity = {
+    revision: 0,
+    ownerUsername: "TestOwner",
+    configured: true,
+    presence: "online" as const,
+  };
+  async function setup() {
+    const h = await createCompanionHarness({
+      ownerIdentitySnapshot: identity,
+      deferredTurns: [0],
+      intentResponses: [
+        JSON.stringify({
+          kind: "start_task",
+          naturalReply: null,
+          memoryCandidates: [],
+          task: {
+            goal: "核对附近环境",
+            allowedActions: ["get_state"],
+            requestedLimits: { maxDurationMs: 300000 },
+          },
+        }),
+      ],
+    });
+    fixtures.push(h);
+    await h.start();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    await h.emitOwnerText("帮我核对附近环境");
+    await h.untilCodexTurns(1);
+    const task = h.taskController.current();
+    const turnLease = h.budgetLeases[0];
+    if (!task || !turnLease) throw new Error("expected live execution and tool lease");
+    const start = h.minecraft.chatLog.length;
+    const chat = () => h.minecraft.chatLog.slice(start).join("");
+    await vi.advanceTimersByTimeAsync(44_999);
+    expect(h.taskTerminalReasons).toEqual([]);
+    expect(h.codex.interruptions).toHaveLength(0);
+    expect(h.taskController.isLeaseLive(task.lease)).toBe(true);
+    expect(chat()).toBe("");
+    return { h, task, turnLease, chat };
+  }
+
+  it.each(["same owner", "revision changed", "world changed"] as const)(
+    "interrupts once and publishes only to the original context (%s)",
+    async (boundary) => {
+      const { h, task, turnLease, chat } = await setup();
+      let observed = false;
+      // This observer runs synchronously inside the real stop, before sendAttempt resumes.
+      const unsubscribe = h.taskController.onTerminal((reason, _force, finished) => {
+        if (reason !== "timeout" || finished.id !== task.id) return;
+        if (boundary === "revision changed") {
+          // No ownerIdentityChanged callback yet. Snapshot alone must fence the notice.
+          h.setOwnerIdentitySnapshot({ ...identity, revision: 1 });
+        }
+        if (boundary === "world changed") h.minecraft.emit({ kind: "world_changed" });
+        observed = true;
+      });
+      try {
+        await vi.advanceTimersByTimeAsync(1);
+      } finally {
+        unsubscribe();
+      }
+      expect(observed).toBe(true);
+      await h.untilExecutionSettled();
+      expect(h.taskTerminalReasons).toEqual(["timeout"]);
+      expect(h.codex.interruptions).toHaveLength(1);
+      expect(h.taskController.isLeaseLive(task.lease)).toBe(false);
+      expect(h.taskController.current()).toBeFalsy();
+      expect(h.budget.snapshot().active).toBe(false);
+      const delivered = chat();
+      expect((await h.executeRawTool("minecraft_get_state", { turnLease })).isError).toBe(true);
+      h.codex.releaseTurnResult(
+        0,
+        JSON.stringify({ reply: "过期执行结果", status: "completed", memoryCandidates: [] }),
+      );
+      await vi.advanceTimersByTimeAsync(1_000);
+      await h.untilExecutionSettled();
+      expect(h.codex.turnsFor("execution")).toHaveLength(1);
+      expect(h.taskTerminalReasons).toEqual(["timeout"]);
+      expect(chat()).toBe(delivered);
+      expect(chat()).not.toContain("过期执行结果");
+      if (boundary === "same owner") {
+        expect(delivered.match(/超时/gu)).toHaveLength(1);
+        expect(delivered).toContain("这次请求已停止。");
+      } else {
+        expect(delivered).not.toMatch(/超时|这次请求已停止|已停止原任务/u);
+      }
+    },
+  );
+});
+
+describe("repeated query validation failure", () => {
+  it.each([
+    ["missingSearchLimit", "没有指定要返回多少个方块"],
+    ["invalidQueryArguments", "查询参数连续两次无效"],
+  ] as const)(
+    "reports %s without disclosing the failed arguments",
+    async (queryProblem, reason) => {
+      const failure = Object.assign(new Error("PRIVATE_PAYLOAD"), {
+        name: "CodexInvalidStructureError",
+        queryProblem,
+      });
+      const h = await createCompanionHarness({
+        intentResponses: [
+          JSON.stringify({
+            kind: "start_task",
+            naturalReply: null,
+            memoryCandidates: [],
+            task: {
+              goal: "核对附近环境",
+              allowedActions: ["get_state"],
+              requestedLimits: { maxDurationMs: 300000 },
+            },
+          }),
+        ],
+        executionResponses: [failure],
+      });
+      fixtures.push(h);
+      await h.start();
+      const from = h.minecraft.chatLog.length;
+      await h.emitOwnerText("帮我核对附近环境");
+      await h.untilCodexTurns(1);
+      await h.untilExecutionSettled();
+      const delivered = h.minecraft.chatLog.slice(from).join("");
+      expect(delivered.split(reason)).toHaveLength(2);
+      expect(delivered).not.toMatch(/PRIVATE_PAYLOAD|turnLease|回复格式|登录|连接中断|模型设置/u);
+      expect(h.codex.turnsFor("execution")).toHaveLength(1);
+      expect(h.taskTerminalReasons).toEqual(["failed"]);
+      expect(h.taskController.current()).toBeFalsy();
+      expect(h.budget.snapshot().active).toBe(false);
+      expect(h.mode.snapshot().paused).toBe(false);
+    },
+  );
+});

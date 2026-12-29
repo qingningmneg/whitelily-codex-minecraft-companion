@@ -1,7 +1,84 @@
 import { describe, expect, it } from "vitest";
-import { RecentDialogue } from "../../src/companion/recentDialogue.js";
+import { canQuote, RecentDialogue } from "../../src/companion/recentDialogue.js";
+import { redactPublicText } from "../../src/memory/redaction.js";
 
 describe("RecentDialogue", () => {
+  it.each([
+    "图案中，腿/脚位于橙色平台的左侧，与平台保持水平且与平台齐平。",
+    "方案里，翅膀／身体放在白色底座的两侧。",
+    "头部/颈部安排在平台右侧，和尾巴对齐。",
+    "设计里，身体/尾巴部分选择较长的一端。",
+    "图案里，头／颈位于上方。",
+  ])("retains paired design labels only in volatile companion history (%#)", (line) => {
+    const dialogue = new RecentDialogue();
+    expect(canQuote(line, "companion")).toBe(false);
+    dialogue.reserveOwnerTurn(0).admit(line);
+    expect(dialogue.snapshot(1)).toEqual([]);
+    dialogue.append("companion", line, 2);
+    expect(dialogue.reserveOwnerTurn(3).recent).toEqual([{ role: "companion", text: line }]);
+  });
+
+  it.each([
+    "设计里，身体/尾巴部分选择较长的一端。/sample",
+    "方案里，脚/示例文档位于下方。",
+    "方案里，脚/腿/腿位于下方。",
+    "方案里，脚/腿位于下方。 x=5",
+    "方案里，脚/腿位于下方。密码",
+    "Z:/方案里，脚/腿位于下方。",
+    "x = 3, y =4",
+    "脚/腿",
+    "脚/腿位于基础/文档。",
+    "脚/腿位于基础\\文档。",
+    "脚/腿位于下方，读取文件。",
+    "脚/腿位于下方，／执行。",
+    "脚/腿位于下方，密钥在上方。",
+    "脚/腿位于下方，横坐标为三。",
+    "脚/腿位于下方，!allow。",
+    "脚/腿位于下方，\u200b齐平。",
+    "脚/腿位于下方，" + "齐平".repeat(160) + "。",
+  ])("keeps path and location screening for design history (%#)", (line) => {
+    const dialogue = new RecentDialogue();
+    dialogue.reserveOwnerTurn(0).admit(line);
+    dialogue.append("companion", line, 1);
+    expect(dialogue.snapshot(2)).toEqual([]);
+  });
+
+  it("retains a separate trailing smile only in the owner's short conversation", () => {
+    const dialogue = new RecentDialogue();
+    const message = "we finished building the test LAB :)";
+    expect(canQuote(message)).toBe(false);
+    expect(redactPublicText(message)).toBe("we finished building the test LAB=[REDACTED_ENV]");
+    dialogue.reserveOwnerTurn(0).admit(message);
+    dialogue.append("companion", message, 1);
+    expect(dialogue.reserveOwnerTurn(2).recent).toEqual([{ role: "owner", text: message }]);
+    dialogue.clear("recent");
+    expect(dialogue.recall("还记得刚刚说过什么吗？", 3)).toEqual([]);
+  });
+
+  it.each([
+    "we built LAB :value",
+    "we built LAB :)value",
+    "we built LAB :) value",
+    "we built LAB:)",
+    "we built LAB :) HOST=internal",
+    "checked our AUTH :)",
+    "checked our USERNAME :)",
+    "checked our API_KEY :)",
+    "checked our SESSION_ID :)",
+    "TEST_ENV=private we built LAB :)",
+    "set ONE: another part",
+    "my note demo@example.invalid about our ABC :)",
+    "look at /sample/fixture in our ABC :)",
+    "at x=5 in our ABC :)",
+    "Bearer exampleValue in our ABC :)",
+    "pass\u200bword=example in our ABC :)",
+    "a".repeat(340) + " !allow 5 in our ABC :)",
+  ])("never admits values or private data alongside a smile (%#)", (message) => {
+    const dialogue = new RecentDialogue();
+    dialogue.reserveOwnerTurn(0).admit(message);
+    expect(dialogue.snapshot(1)).toEqual([]);
+  });
+
   it("quotes ordinary questions, quantities, corrections and repetition without inferring an answer", () => {
     const dialogue = new RecentDialogue();
     dialogue.append("owner", "你刚才看到了什么？", 100);

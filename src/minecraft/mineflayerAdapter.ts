@@ -14,6 +14,7 @@ import {
   journeyCell,
   dryFeetCell,
   probePath,
+  campMovements,
   visibleTarget,
   visibleTargetAim,
 } from "./explorationNavigation.js";
@@ -45,6 +46,7 @@ import {
   type InspectedBlock,
   type InventoryDelta,
   type MinecraftEvent,
+  type DryProbeFailure,
   type MinecraftPort,
   type SmeltingOperation,
 } from "./minecraftPort.js";
@@ -832,6 +834,8 @@ export class MineflayerAdapter implements MinecraftPort {
   private readonly ownerSighting: OwnerSighting;
   private readonly inventoryMirrors = new WeakMap<Bot, ServerInventoryMirror>();
   private readonly operationWriters = new WeakMap<Bot, OperationWriterFence>();
+  private readonly pendingViews = new WeakMap<Bot, { yaw: number; pitch: number }>();
+  private readonly viewWrites = new WeakMap<Bot, number>();
   private readonly startingOreDig = new WeakSet<Bot>();
   private readonly evidenceClients = new WeakMap<Bot, ResourceEvidenceClient>();
   private readonly evidenceCoordinators = new WeakMap<Bot, ResourceEvidenceCoordinator>();
@@ -850,6 +854,7 @@ export class MineflayerAdapter implements MinecraftPort {
   private readonly authorizedFoodFishEntities = new Map<number, Bot["entity"]>();
   private readonly knownHostileEntities = new Map<number, Bot["entity"]>();
   private readonly hostileProximity = new Map<number, "nearby" | "close">();
+  private readonly placementInvalidators = new Set<(bot?: Bot) => void>();
   private readonly sleepWorldInvalidators = new Set<() => void>();
   private readonly bedWorkingOverworldBots = new WeakSet<Bot>();
   private sleepCancellation: (() => Promise<void>) | undefined;
@@ -865,7 +870,12 @@ export class MineflayerAdapter implements MinecraftPort {
     const { ownerUsername, lanSessionFingerprint } = config;
     this.teleportOwner =
       config.currentOwner ??
-      (() => ({ configured: true, ownerUsername, presence: "unknown", revision: 0 }));
+      (() => ({
+        configured: true,
+        ownerUsername,
+        presence: "unknown",
+        revision: 0,
+      }));
     this.teleportPort =
       config.host === "127.0.0.1" &&
       config.botUsername === "WhiteLily" &&
@@ -890,6 +900,14 @@ export class MineflayerAdapter implements MinecraftPort {
           now: () => Date.now(),
           isSessionCurrent: () =>
             bot._client === client && this.connection.isCurrentSession(session),
+          onViewWritten: (yaw, pitch) => {
+            if (bot._client !== client) return;
+            this.viewWrites.set(bot, (this.viewWrites.get(bot) ?? 0) + 1);
+            const view = this.pendingViews.get(bot);
+            if (!view) return;
+            view.yaw = Math.PI - (yaw * Math.PI) / 180;
+            view.pitch = (-pitch * Math.PI) / 180;
+          },
           consumeOwnerTeleport: (username) => {
             const permit = this.teleportPermit;
             this.teleportPermit = undefined;
@@ -941,7 +959,10 @@ export class MineflayerAdapter implements MinecraftPort {
             new ResourceEvidenceCoordinator({
               client: capturedEvidence,
               writers,
-              ledger: new ResourceEvidenceLedger({ client: capturedEvidence, now: Date.now }),
+              ledger: new ResourceEvidenceLedger({
+                client: capturedEvidence,
+                now: Date.now,
+              }),
               isSessionCurrent: () => capturedEvidence.isCurrentSession(),
               now: Date.now,
               assertActionReady: (action) => {
@@ -997,6 +1018,7 @@ export class MineflayerAdapter implements MinecraftPort {
         };
         const onRespawn = () => {
           if (disposed) return;
+          for (const invalidate of [...this.placementInvalidators]) invalidate(bot);
           try {
             renewEvidence();
             awaitingSpawn = true;
@@ -1013,6 +1035,7 @@ export class MineflayerAdapter implements MinecraftPort {
         };
         const cleanup = () => {
           disposed = true;
+          for (const invalidate of [...this.placementInvalidators]) invalidate(bot);
           evidenceGeneration++;
           const errors: unknown[] = [];
           for (const close of [
@@ -1080,7 +1103,10 @@ export class MineflayerAdapter implements MinecraftPort {
 
   /** Installed only after the initial startup handoff. A new transport must prove that same world. */
   onSaveReconnect(handler: () => Promise<void>): () => void {
-    const registration = { handler, world: this.connection.currentWorldIdentity() };
+    const registration = {
+      handler,
+      world: this.connection.currentWorldIdentity(),
+    };
     this.saveReconnect = registration;
     return () => {
       if (this.saveReconnect !== registration) return;
@@ -1172,6 +1198,18 @@ export class MineflayerAdapter implements MinecraftPort {
 
   dryFeetCell(position: Vec3): Vec3 {
     return dryFeetCell(this.requireBot(), position);
+  }
+
+  campSafetySnapshot(ownerUsername: string): WorldSnapshot {
+    const bot = this.requireBot();
+    // Local IDs keep this check independent of the last tool snapshot. The
+    // observation also retains positions of hostiles beyond its entity page.
+    const hostiles = Object.values(bot.entities).filter(isHostile);
+    return createWorldSnapshot(bot, ownerUsername, {
+      ...(this.worldSpawn ? { worldSpawn: this.worldSpawn } : {}),
+      hostileEntityIds: new Set(hostiles.map((entity) => entity.id)),
+      droppedItemEntityIds: new Set(),
+    });
   }
 
   async snapshot(ownerUsername: string): Promise<WorldSnapshot> {
@@ -1317,6 +1355,30 @@ export class MineflayerAdapter implements MinecraftPort {
       // Optional display must never disrupt a pending owner decision.
       return;
     }
+  }
+
+  captureWorkshopSession() {
+    const session = this.connection.currentSession();
+    if (!session || this.reconnectGate) return;
+    const { bot } = session;
+    const identity = this.connection.currentWorldIdentity();
+    const epoch = this.evidenceClients.get(bot);
+    const world = bot.world;
+    const dimension: string = bot.game.dimension;
+    if (
+      !identity ||
+      !epoch ||
+      !world ||
+      (dimension !== "overworld" && dimension !== "minecraft:overworld")
+    )
+      return;
+    return () =>
+      !this.reconnectGate &&
+      this.connection.isCurrentSession(session) &&
+      this.connection.currentWorldIdentity() === identity &&
+      this.evidenceClients.get(bot) === epoch &&
+      bot.game.dimension === dimension &&
+      bot.world === world;
   }
 
   getResourceDimension(): string {
@@ -1622,7 +1684,10 @@ export class MineflayerAdapter implements MinecraftPort {
         const abort = () => finish(abortError());
         const unregister = this.connection.registerActiveOperation(() => finish(stale()));
         const position = (
-          packet: Vec3 & { teleportId: number; flags?: { x: boolean; y: boolean; z: boolean } },
+          packet: Vec3 & {
+            teleportId: number;
+            flags?: { x: boolean; y: boolean; z: boolean };
+          },
         ) => {
           // 1.21.5 /tp to an entity sends absolute coordinates. The SDK's
           // physics plugin applies the packet before this per-call observer.
@@ -1686,7 +1751,10 @@ export class MineflayerAdapter implements MinecraftPort {
           // minecraft-protocol's chat helper consumes pending chat receipts
           // even though the server never receives them on that packet. Keep
           // them for the next reply. Both paths still use the one-shot fence.
-          const chat = client as typeof client & { profileKeys?: unknown; _session?: unknown };
+          const chat = client as typeof client & {
+            profileKeys?: unknown;
+            _session?: unknown;
+          };
           if (chat.profileKeys && chat._session) bot.chat(`/tp ${username}`);
           else client.write("chat_command", { command: `tp ${username}` });
           if (!sent) finish(unavailable());
@@ -1708,6 +1776,8 @@ export class MineflayerAdapter implements MinecraftPort {
     from: Vec3,
     to: Vec3,
     signal: AbortSignal,
+    purpose?: "camp",
+    onBlocked?: (reason: DryProbeFailure) => void,
   ): Promise<readonly Vec3[] | "blocked" | "unknown"> {
     const session = this.requireSession();
     const live = () => this.assertActive(session, signal);
@@ -1716,8 +1786,12 @@ export class MineflayerAdapter implements MinecraftPort {
       session.bot,
       from,
       to,
-      () => longWalkMovements(session.bot),
+      () => {
+        const moves = longWalkMovements(session.bot);
+        return purpose === "camp" ? campMovements(session.bot, moves) : moves;
+      },
       live,
+      onBlocked,
     );
     live();
     return result;
@@ -1732,6 +1806,7 @@ export class MineflayerAdapter implements MinecraftPort {
     signal: AbortSignal,
     corridor?: readonly Vec3[],
     purpose?: "retreat",
+    timberApproachSafe?: () => boolean,
   ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
@@ -1756,6 +1831,20 @@ export class MineflayerAdapter implements MinecraftPort {
           if (!stopped && (!valid() || !safe(true))) stopped = true;
           return !stopped;
         };
+      } else if (timberApproachSafe) {
+        const valid = goal.isValid.bind(goal);
+        let stopped = false;
+        goal.isValid = () => {
+          if (stopped) return false;
+          try {
+            stopped = !valid() || timberApproachSafe() !== true;
+          } catch {
+            // A failed live observation must not escape the SDK physics tick.
+            stopped = true;
+          }
+          return !stopped;
+        };
+        if (!goal.isValid()) throw new Error("Timber approach no longer safe");
       }
       await this.walkToGoal(session, signal, goal, {
         dry: true,
@@ -1830,7 +1919,9 @@ export class MineflayerAdapter implements MinecraftPort {
       await this.abortable(signal, session, "motion", () => bot.waitForTicks(5));
       this.assertActive(session, signal);
     }
-    await this.walkToGoal(session, signal, this.moveGoal(bot, target), { dry: true });
+    await this.walkToGoal(session, signal, this.moveGoal(bot, target), {
+      dry: true,
+    });
   }
 
   private async walkToGoal(
@@ -1868,7 +1959,9 @@ export class MineflayerAdapter implements MinecraftPort {
             cause: error,
           });
         if (options.dry && error instanceof Error && error.name === "NoPath") {
-          throw new Error("no dry walking route within the allowed detour", { cause: error });
+          throw new Error("no dry walking route within the allowed detour", {
+            cause: error,
+          });
         }
       }
       throw error;
@@ -1922,6 +2015,30 @@ export class MineflayerAdapter implements MinecraftPort {
     )
       return;
     return owner;
+  }
+
+  watchOwnerSafety(username: string, stop: (reason: "hurt" | "lost") => void) {
+    const bot = this.requireBot();
+    const owner = this.liveOwner(bot, username);
+    if (!owner) {
+      stop("lost");
+      return () => {};
+    }
+    // Bind to the actual session entity, not a reused id or another player's hit.
+    const hit = (entity: Bot["entity"]) => {
+      if (entity === owner) stop("hurt");
+    };
+    const lost = (entity: Bot["entity"]) => {
+      if (entity === owner) stop("lost");
+    };
+    bot.on("entityHurt", hit);
+    bot.on("entityDead", lost);
+    bot.on("entityGone", lost);
+    return () => {
+      bot.removeListener("entityHurt", hit);
+      bot.removeListener("entityDead", lost);
+      bot.removeListener("entityGone", lost);
+    };
   }
 
   followPositions(username: string) {
@@ -2035,9 +2152,116 @@ export class MineflayerAdapter implements MinecraftPort {
   async lookAt(position: Vec3, signal: AbortSignal): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
-    await this.abortable(signal, session, "motion", () =>
-      session.bot.lookAt(minecraftVec3(position)),
-    );
+    const bot = session.bot;
+    const self = bot.entity;
+    const evidence = this.evidenceClients.get(bot);
+    // Mineflayer sets entity.yaw immediately, then its physics loop streams
+    // intermediate headings. Clearing the movement keys cannot stop that loop.
+    const view = { yaw: self.yaw, pitch: self.pitch };
+    let issued: { yaw: number; pitch: number } | undefined;
+    try {
+      await this.abortable(
+        signal,
+        session,
+        "motion",
+        () => {
+          this.pendingViews.set(bot, view);
+          const result = bot.lookAt(minecraftVec3(position));
+          issued = { yaw: self.yaw, pitch: self.pitch };
+          return result;
+        },
+        () => {
+          if (
+            !issued ||
+            this.pendingViews.get(bot) !== view ||
+            !this.connection.isCurrentSession(session) ||
+            !evidence?.isCurrentSession() ||
+            this.evidenceClients.get(bot) !== evidence ||
+            bot.entity !== self ||
+            self.yaw !== issued.yaw ||
+            self.pitch !== issued.pitch ||
+            !Number.isFinite(view.yaw) ||
+            !Number.isFinite(view.pitch)
+          )
+            return;
+          // Pin the SDK target to the last transmitted camera angle, only
+          // while this very call still owns the same entity and world.
+          void bot.look(view.yaw, view.pitch, true).catch(() => undefined);
+        },
+      );
+    } finally {
+      if (this.pendingViews.get(bot) === view) this.pendingViews.delete(bot);
+    }
+  }
+
+  async awaitViewStop(): Promise<boolean> {
+    const session = this.requireSession();
+    const { bot } = session;
+    const { entity, _client: client } = bot;
+    const evidence = this.evidenceClients.get(bot);
+    const { socket } = client;
+    if (bot.version !== "1.21.5" || !socket || !evidence) return false;
+    const current = () =>
+      this.connection.isCurrentSession(session) &&
+      this.evidenceClients.get(bot) === evidence &&
+      evidence.isCurrentSession() &&
+      bot.entity === entity &&
+      bot._client === client &&
+      client.socket === socket &&
+      socket.writable &&
+      !socket.destroyed &&
+      !this.pendingViews.has(bot);
+    type Stage = { readableLength: number; writableLength: number; destroyed: boolean };
+    const pipeline = client as typeof client & {
+      framer?: Stage;
+      compressor?: Stage;
+      cipher?: Stage;
+    };
+    const drained = () =>
+      !!pipeline.framer &&
+      socket.writableLength === 0 &&
+      [client.serializer, pipeline.compressor, pipeline.framer, pipeline.cipher].every(
+        (stage) =>
+          !stage || (!stage.destroyed && stage.readableLength === 0 && stage.writableLength === 0),
+      );
+    let revision = this.viewWrites.get(bot);
+    let quiet = 0;
+    for (let tick = 0; tick < 12 && quiet < 2; tick++) {
+      if (!current()) return false;
+      await bot.waitForTicks(1);
+      if (!current()) return false;
+      const next = this.viewWrites.get(bot);
+      quiet = next === revision && drained() ? quiet + 1 : 0;
+      revision = next;
+    }
+    if (quiet < 2 || !current()) return false;
+    // Vanilla 1.21.5 echoes this opaque id on the same ordered transport.
+    // It proves transport delivery, not server simulation or a specific yaw.
+    const id = process.hrtime.bigint();
+    const echoed = await new Promise<boolean>((resolve) => {
+      const finish = (ok: boolean) => {
+        clearTimeout(timer);
+        client.removeListener("ping_response", onPing);
+        client.removeListener("end", onEnd);
+        resolve(ok);
+      };
+      const onEnd = () => finish(false);
+      const onPing = (packet: { id?: unknown }) => {
+        if (packet?.id?.toString() === id.toString()) finish(true);
+      };
+      const timer = setTimeout(onEnd, 1500);
+      try {
+        client.on("ping_response", onPing);
+        client.on("end", onEnd);
+        if (!current() || this.viewWrites.get(bot) !== revision) return finish(false);
+        client.write("ping_request", { id });
+      } catch {
+        finish(false);
+      }
+    });
+    if (!echoed || !current()) return false;
+    await bot.waitForTicks(1);
+    return current() && drained() && this.viewWrites.get(bot) === revision;
   }
 
   async jump(signal: AbortSignal): Promise<void> {
@@ -2059,11 +2283,73 @@ export class MineflayerAdapter implements MinecraftPort {
     return this.requireBot().heldItem?.name;
   }
 
+  woodenAxeUses() {
+    const bot = this.requireBot();
+    const axes = bot.inventory.items().filter((item) => item.name === "wooden_axe");
+    const uses = (item: NonNullable<typeof bot.heldItem>) => {
+      const damage = item.durabilityUsed;
+      if (
+        item.count !== 1 ||
+        item.maxDurability !== 59 ||
+        !Number.isInteger(damage) ||
+        damage < 0 ||
+        damage >= 59 ||
+        item.customName != null ||
+        item.enchants.length
+      )
+        throw new Error("不能确认普通木斧的耐久。");
+      return 59 - damage;
+    };
+    return {
+      count: axes.length,
+      remaining: axes.reduce((n, a) => n + uses(a), 0),
+      held: bot.heldItem?.name === "wooden_axe" ? uses(bot.heldItem) : 0,
+    };
+  }
+
+  // Only this session's air -> crafting table -> air sequence is valid.
+  watchTimberBench(at: Vec3) {
+    const session = this.requireSession(),
+      bot = session.bot,
+      world = bot.world;
+    const dim = bot.game.dimension,
+      p = minecraftVec3(at);
+    type State = "air" | "placed" | "removed" | "invalid";
+    let phase: State = bot.blockAt(p)?.name === "air" ? "air" : "invalid";
+    const update = (old: MinecraftBlock | null, next: MinecraftBlock | null) => {
+      if (!sameCell((next ?? old)?.position ?? { x: NaN, y: NaN, z: NaN }, at)) return;
+      // Mineflayer predicts air when it finishes a dig. The server can
+      // acknowledge that exact air state on the following packet.
+      if (old && next && old.stateId === next.stateId) return;
+      if (phase === "air" && old?.name === "air" && next?.name === "crafting_table")
+        phase = "placed";
+      else if (phase === "placed" && old?.name === "crafting_table" && next?.name === "air")
+        phase = "removed";
+      else phase = "invalid";
+    };
+    bot.on("blockUpdate", update);
+    return {
+      state: (): State =>
+        !this.reconnectGate &&
+        this.connection.isCurrentSession(session) &&
+        bot.world === world &&
+        bot.game.dimension === dim &&
+        bot.blockAt(p)?.name === (phase === "placed" ? "crafting_table" : "air")
+          ? phase
+          : "invalid",
+      dispose: () => {
+        phase = "invalid";
+        bot.removeListener("blockUpdate", update);
+      },
+    };
+  }
+
   async digBlock(
     position: Vec3,
     expectedBlockName: string,
     signal: AbortSignal,
     approvedPickaxe?: string,
+    campStartSafe?: () => boolean,
   ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
@@ -2076,6 +2362,38 @@ export class MineflayerAdapter implements MinecraftPort {
     const block = bot.blockAt(pos);
     if (!block || block.name !== name) {
       throw new Error("block at position does not match expected block name");
+    }
+    if (name === "oak_log" && campStartSafe) {
+      const { world, _client: client } = bot;
+      const dimension = bot.game.dimension;
+      const stateId = block.stateId;
+      return this.abortable(signal, session, "dig", async () => {
+        // A cancelled look must never start a late SDK timer or stop a successor.
+        await bot.lookAt(pos.offset(0.5, 0.5, 0.5));
+        this.assertActive(session, signal);
+        if (bot.world !== world || bot._client !== client || bot.game.dimension !== dimension)
+          throw abortError();
+        const current = bot.blockAt(pos, false);
+        if (
+          !current ||
+          current.type !== expected.id ||
+          current.name !== name ||
+          current.stateId !== stateId ||
+          !sameCell(current.position, pos) ||
+          !bot.canDigBlock(current) ||
+          bot.targetDigBlock ||
+          !campStartSafe()
+        )
+          throw abortError();
+        this.assertActive(session, signal);
+        // Reuse ore's synchronous START reentry protection.
+        this.startingOreDig.add(bot);
+        try {
+          return bot.dig(current, "ignore");
+        } finally {
+          this.startingOreDig.delete(bot);
+        }
+      });
     }
     if (!ore) return this.abortable(signal, session, "dig", () => bot.dig(block));
 
@@ -2181,6 +2499,103 @@ export class MineflayerAdapter implements MinecraftPort {
     });
   }
 
+  // A local inventory change can only shorten the current 60 ms poll.
+  // It neither confirms a placement nor replaces the caller's fresh observation.
+  async waitForPlacementInventory(
+    name: string,
+    before: number,
+    signal: AbortSignal,
+  ): Promise<"hint" | "timer"> {
+    this.assertNotAborted(signal);
+    const target = name.replace(/^minecraft:/u, "");
+    if (!target || !Number.isSafeInteger(before) || before <= 0)
+      throw new RangeError("invalid placement inventory baseline");
+    const session = this.requireSession();
+    const { bot } = session;
+    const { inventory, _client: client } = bot;
+    const epoch = this.evidenceClients.get(bot);
+    const world = this.connection.currentWorldIdentity();
+    return new Promise<"hint" | "timer">((resolve, reject) => {
+      let done = false;
+      let queued = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const finish = (outcome: "hint" | "timer" | "error", cause?: unknown) => {
+        if (done) return;
+        done = true;
+        if (timer !== undefined) clearTimeout(timer);
+        this.placementInvalidators.delete(invalidate);
+        try {
+          try {
+            signal.removeEventListener("abort", cancel);
+          } finally {
+            inventory.removeListener("updateSlot", changed);
+          }
+        } catch (error) {
+          reject(error);
+          return;
+        }
+        if (outcome === "error") reject(cause);
+        else resolve(outcome);
+      };
+      const cancel = () => finish("error", abortError());
+      const invalidate = (old?: Bot) => {
+        if (!old || old === bot) cancel();
+      };
+      const current = () =>
+        !signal.aborted &&
+        !this.reconnectGate &&
+        this.connection.isCurrentSession(session) &&
+        bot.inventory === inventory &&
+        bot._client === client &&
+        this.evidenceClients.get(bot) === epoch &&
+        this.connection.currentWorldIdentity() === world;
+      const check = (timeout = false) => {
+        queued = false;
+        if (done) return;
+        try {
+          if (!current()) return cancel();
+          if (timeout) return finish("timer");
+          let total = 0;
+          for (const item of inventory.items()) {
+            if (item.name.replace(/^minecraft:/u, "") !== target) continue;
+            if (!Number.isSafeInteger(item.count) || item.count <= 0)
+              throw new Error("invalid placement inventory count");
+            total += item.count;
+          }
+          if (!current()) return cancel();
+          if (total < before) finish("hint");
+        } catch (error) {
+          finish("error", error);
+        }
+      };
+      const changed = (
+        _slot: number,
+        old: { name: string } | null,
+        next: { name: string } | null,
+      ) => {
+        if (done || queued) return;
+        try {
+          if (![old, next].some((item) => item?.name.replace(/^minecraft:/u, "") === target))
+            return;
+          // A move or window sync can update multiple slots in one synchronous batch.
+          queued = true;
+          queueMicrotask(check);
+        } catch (error) {
+          finish("error", error);
+        }
+      };
+      try {
+        timer = setTimeout(() => check(true), 60);
+        inventory.on("updateSlot", changed);
+        this.placementInvalidators.add(invalidate);
+        signal.addEventListener("abort", cancel, { once: true });
+        check(); // Subscribe first, then catch a debit already visible after the last snapshot.
+      } catch (error) {
+        finish("error", error);
+      }
+    });
+  }
+
   async placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void> {
     this.assertNotAborted(signal);
     this.assertSafeAction({ kind: "place_block", position, blockName });
@@ -2236,7 +2651,12 @@ export class MineflayerAdapter implements MinecraftPort {
     }
   }
 
-  async craftItem(itemName: string, count: number, signal: AbortSignal): Promise<void> {
+  async craftItem(
+    itemName: string,
+    count: number,
+    signal: AbortSignal,
+    mode?: "timber",
+  ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
     const bot = session.bot;
@@ -2252,6 +2672,109 @@ export class MineflayerAdapter implements MinecraftPort {
     }
     if (!recipe) throw new Error(`no craftable recipe for ${itemName}`);
     const craftCount = Math.ceil(count / recipe.result.count);
+    if (mode === "timber" && itemName === "oak_planks") {
+      if (
+        craftingTable ||
+        recipe.result.count !== 4 ||
+        !Number.isSafeInteger(count) ||
+        count < 4 ||
+        count > 64 ||
+        count % 4 !== 0
+      )
+        throw Error("OAK_RECIPE_MISMATCH");
+      return this.abortable(signal, session, "fence", async () => {
+        // A batch is exactly one ordinary 2x2 conversion per input log.
+        // Keep its output together. Never put a result on a 61–63 plank stack.
+        // The trusted server seal still verifies the complete requested increase.
+        const inv = bot.inventory;
+        const active = () => {
+          this.assertActive(session, signal);
+          if (
+            bot.currentWindow ||
+            bot.inventory !== inv ||
+            inv.id !== 0 ||
+            inv.inventoryStart !== 9 ||
+            inv.inventoryEnd !== 45
+          )
+            throw Error("OAK_WINDOW_CHANGED");
+        };
+        const click = async (slot: number, button: 0 | 1) => {
+          active();
+          await bot.clickWindow(slot, button, 0);
+          active();
+        };
+        const total = (id: string) =>
+          inv.items().reduce((n, i) => n + (i.name === id ? i.count : 0), 0);
+        const held = (name: string, n: number) =>
+          n === 0
+            ? !inv.selectedItem
+            : inv.selectedItem?.name === name && inv.selectedItem.count === n;
+        const at = (slot: number, name: string, n: number) =>
+          n === 0
+            ? !inv.slots[slot]
+            : inv.slots[slot]?.name === name && inv.slots[slot]?.count === n;
+        const clean = () => !inv.selectedItem && !inv.slots.slice(0, 5).some(Boolean);
+        for (let i = 0; i < craftCount; i++) {
+          active();
+          const logs = total("oak_log"),
+            planks = total(itemName);
+          const input = inv.items().find((t) => t.name === "oak_log");
+          const output = inv
+            .items()
+            .find((t) => t.name === itemName && t.stackSize === 64 && t.count <= 60);
+          const target = output?.slot ?? inv.firstEmptyInventorySlot();
+          if (
+            !input ||
+            logs < craftCount - i ||
+            !clean() ||
+            target === null ||
+            target < 9 ||
+            target >= 45
+          )
+            throw Error("OAK_SLOT_UNAVAILABLE");
+          const n = input.count,
+            src = input.slot,
+            base = output?.count ?? 0;
+          await click(src, 0);
+          if (!held("oak_log", n) || inv.slots[src]) throw Error("OAK_INGREDIENT_CHANGED");
+          // Mineflayer already awaits the authoritative output update on input clicks.
+          await click(1, 1);
+          if (!at(0, itemName, 4) || !at(1, "oak_log", 1) || !held("oak_log", n - 1))
+            throw Error("OAK_RECIPE_OUTPUT_CHANGED");
+          if (n > 1) await click(src, 0);
+          if (
+            inv.selectedItem ||
+            !at(src, "oak_log", n - 1) ||
+            !at(target, itemName, base) ||
+            !at(0, itemName, 4)
+          )
+            throw Error("OAK_TARGET_CHANGED");
+          await click(0, 0);
+          if (!held(itemName, 4) || !at(target, itemName, base)) throw Error("OAK_CURSOR_CHANGED");
+          await click(target, 0);
+          // Wait for vanilla to clear consumed input. No speculative local
+          // slot writes and no retry if the cursor or totals fail to clear.
+          for (let tries = 0; tries < 20; tries++) {
+            if (
+              clean() &&
+              at(target, itemName, base + 4) &&
+              total("oak_log") === logs - 1 &&
+              total(itemName) === planks + 4
+            )
+              break;
+            await this.wait(50, signal);
+          }
+          active();
+          if (
+            !clean() ||
+            !at(target, itemName, base + 4) ||
+            total("oak_log") !== logs - 1 ||
+            total(itemName) !== planks + 4
+          )
+            throw Error("OAK_INVENTORY_UNCONFIRMED");
+        }
+      });
+    }
     await this.abortable(signal, session, "fence", () =>
       bot.craft(recipe, craftCount, craftingTable ?? undefined),
     );
@@ -2421,6 +2944,108 @@ export class MineflayerAdapter implements MinecraftPort {
     };
   }
 
+  watchLogDrop(block: Vec3, name: string) {
+    const session = this.requireSession();
+    const { bot } = session;
+    const world = bot.world;
+    const dimension = bot.game.dimension;
+    const current = () =>
+      !closed &&
+      !this.reconnectGate &&
+      this.connection.isCurrentSession(session) &&
+      bot.world === world &&
+      bot.game.dimension === dimension;
+    let closed = false;
+    let suspended = false;
+    let removedAt: number | undefined;
+    let birth: { item: Bot["entity"]; at: number } | undefined;
+    let ambiguous = false;
+    let collected = false;
+    const previous = new Set(Object.keys(bot.entities));
+    const alone = () =>
+      !Object.values(bot.entities).some(
+        (other) =>
+          other !== bot.entity &&
+          other.type === "player" &&
+          other.isValid &&
+          (!other.position || distanceSquared(other.position, block) <= 5 ** 2),
+      );
+    const spawn = (item: Bot["entity"]) => {
+      if (
+        !current() ||
+        !isDroppedItem(item) ||
+        !Number.isSafeInteger(item.id) ||
+        !item.position ||
+        !sameCell(floorCell(item.position), block)
+      )
+        return;
+      // Keep the actual entity instance from its birth packet. Its stack
+      // metadata may arrive later. Any second candidate invalidates this cut.
+      if (birth || previous.has(String(item.id)) || !alone()) ambiguous = true;
+      else birth = { item, at: performance.now() };
+    };
+    const verified = (id: number) => {
+      if (
+        !current() ||
+        ambiguous ||
+        !birth ||
+        birth.item.id !== id ||
+        removedAt === undefined ||
+        Math.abs(birth.at - removedAt) > 400
+      )
+        return false;
+      const { item } = birth;
+      if (bot.entities[id] !== item || !item.isValid || !isDroppedItem(item) || !alone())
+        return false;
+      try {
+        const stack = item.getDroppedItem();
+        return !!stack && stack.name === name && stack.count === 1 && isPlainStack(stack);
+      } catch {
+        return false;
+      }
+    };
+    const collect = (who: Bot["entity"], item: Bot["entity"]) => {
+      if (birth?.item !== item) return;
+      if (who === bot.entity && verified(item.id)) collected = true;
+      else ambiguous = true;
+    };
+    const detach = () => {
+      bot.removeListener("entitySpawn", spawn);
+      bot.removeListener("playerCollect", collect);
+    };
+    bot.on("entitySpawn", spawn);
+    bot.on("playerCollect", collect);
+    return {
+      suspend() {
+        if (suspended || collected || !birth || !verified(birth.item.id)) return false;
+        detach();
+        suspended = true;
+        return true;
+      },
+      resume() {
+        if (!suspended || collected || !birth || !verified(birth.item.id)) return false;
+        suspended = false;
+        bot.on("entitySpawn", spawn);
+        bot.on("playerCollect", collect);
+        return true;
+      },
+      removed() {
+        removedAt ??= performance.now();
+      },
+      matches: (id: number) => !collected && verified(id),
+      collected: (id: number) => current() && !ambiguous && collected && birth?.item.id === id,
+      collectedId: () => (current() && !ambiguous && collected ? birth?.item.id : undefined),
+      liveDrop: () =>
+        !collected && birth && verified(birth.item.id)
+          ? { id: birth.item.id, position: toVec3(birth.item.position) }
+          : undefined,
+      dispose() {
+        closed = true;
+        detach();
+      },
+    };
+  }
+
   currentDroppedLogs(name: string): Array<{ id: number; position: Vec3 }> {
     if (!/^[a-z_]{1,32}_log$/u.test(name)) return [];
     const bot = this.requireBot();
@@ -2471,13 +3096,21 @@ export class MineflayerAdapter implements MinecraftPort {
     itemName: string,
     destination: "hand" | "head" | "torso" | "legs" | "feet",
     signal: AbortSignal,
+    mode?: "timber",
   ): Promise<void> {
     this.assertNotAborted(signal);
     this.assertSafeAction({ kind: "equip_item", itemName, destination });
     const session = this.requireSession();
     const bot = session.bot;
     const item = this.requireItem(bot, itemName);
-    const held = bot.inventory.items().find((candidate) => candidate.name === item.name);
+    const choices = bot.inventory.items().filter((candidate) => candidate.name === item.name);
+    if (mode === "timber" && item.name === "wooden_axe" && destination === "hand") {
+      // Placing a door switches hands. Prefer the partially worn axe we just
+      // put away so the next break frees a slot and leaves spares untouched.
+      this.woodenAxeUses();
+      choices.sort((a, b) => b.durabilityUsed - a.durabilityUsed);
+    }
+    const held = choices[0];
     if (!held) throw new Error(`missing ${itemName} in inventory`);
     await this.abortable(signal, session, "fence", () => bot.equip(held, destination));
   }
@@ -2825,7 +3458,10 @@ export class MineflayerAdapter implements MinecraftPort {
     this.assertActive(session, signal);
     const fishingDelta = (): InventoryDelta => {
       const { added, removed } = inventoryDelta(before, inventoryCounts(bot));
-      return { added: added.filter((item) => FISHING_LOOT.has(item.name)), removed };
+      return {
+        added: added.filter((item) => FISHING_LOOT.has(item.name)),
+        removed,
+      };
     };
     const immediate = fishingDelta();
     if (immediate.added.length > 0) return immediate;
@@ -3165,7 +3801,11 @@ export class MineflayerAdapter implements MinecraftPort {
     assertFarmingReach(bot.entity?.position, position);
     const soilPosition = minecraftVec3(position);
     const soil = bot.blockAt(soilPosition);
-    const abovePosition = minecraftVec3({ x: position.x, y: position.y + 1, z: position.z });
+    const abovePosition = minecraftVec3({
+      x: position.x,
+      y: position.y + 1,
+      z: position.z,
+    });
     let above = bot.blockAt(abovePosition);
     if (!soil || (soil.name !== "dirt" && soil.name !== "grass_block")) {
       throw new Error("target block cannot be tilled");
@@ -3428,6 +4068,7 @@ export class MineflayerAdapter implements MinecraftPort {
         this.emit({ kind: "connection_failed", code: event.code });
         return;
       case "world_changed":
+        for (const invalidate of [...this.placementInvalidators]) invalidate();
         if (this.saveReconnect) this.reconnectGate = "blocked";
         this.flotation?.suspend();
         this.closeResourceObservers(false);
@@ -3986,6 +4627,7 @@ export class MineflayerAdapter implements MinecraftPort {
     let detaching = false;
     let sawEmptyPartial = false;
     let ownsSearch = false;
+    let ownsPartial = false;
     const searchContexts = new WeakSet<object>();
     let continuationFailure: Error | undefined;
     const resetGuardRestorers: Array<() => void> = [];
@@ -4008,7 +4650,33 @@ export class MineflayerAdapter implements MinecraftPort {
     };
     // SDK setGoal resets AStar even when the caller reuses the exact goal object.
     // The initial goto event precedes partial0 and cannot invalidate continuation.
-    const onGoalUpdated = () => invalidateContinuation();
+    const onGoalUpdated = () => {
+      ownsPartial = false;
+      invalidateContinuation();
+    };
+    const onPathStopped = () => {
+      invalidateContinuation();
+      if (!observing || !ownsPartial) return;
+      ownsPartial = false;
+      // Pathfinder 2.4.5 drops the goal on stop but may resume a partial A*
+      // later in this very tick. Reset it without changing the goal or waiting
+      // for goto's deferred rejection. Never touch a replacement goal/session.
+      const finder = session.bot.pathfinder;
+      try {
+        if (this.connection.isCurrentSession(session) && finder.goal === null)
+          finder.setMovements(finder.movements);
+      } catch {
+        continuationFailure ??= arrivalError();
+        // Keep plugin exceptions out of the physics loop. Normal motion release
+        // still verifies cleanup and fences the session if it cannot be stopped.
+        try {
+          if (this.connection.isCurrentSession(session) && finder.goal === null)
+            this.safelyStopBot(session.bot);
+        } catch {
+          // Session or SDK already unavailable.
+        }
+      }
+    };
     const guardSearchReset = (owner: object, name: string, onlyWhenChanged = false) => {
       const descriptor = Object.getOwnPropertyDescriptor(owner, name);
       const original: unknown = Reflect.get(owner, name);
@@ -4058,9 +4726,14 @@ export class MineflayerAdapter implements MinecraftPort {
       pathStatus = "unknown";
       pathNodes = "unknown";
       ownsSearch = false;
+      ownsPartial = false;
       try {
         if (value === null || typeof value !== "object") return;
-        const result = value as { status?: unknown; path?: unknown; context?: unknown };
+        const result = value as {
+          status?: unknown;
+          path?: unknown;
+          context?: unknown;
+        };
         const status = result.status;
         if (
           status === "success" ||
@@ -4081,6 +4754,15 @@ export class MineflayerAdapter implements MinecraftPort {
             pathNodes = length;
         }
         const context = result.context;
+        // A non-empty partial also retains a live search. ownsSearch only
+        // tracks the special empty-path continuation below.
+        ownsPartial =
+          pathStatus === "partial" &&
+          context !== null &&
+          typeof context === "object" &&
+          "goal" in context &&
+          context.goal === goal &&
+          session.bot.pathfinder.goal === goal;
         if (pathStatus === "partial" && pathNodes === 0 && !sawEmptyPartial) {
           sawEmptyPartial = true;
           if (context !== null && typeof context === "object") searchContexts.add(context);
@@ -4117,11 +4799,23 @@ export class MineflayerAdapter implements MinecraftPort {
       { event: "path_update", listener: onPathUpdate, attempted: false },
       { event: "physicsTick", listener: onContinuationTick, attempted: false },
       { event: "goal_updated", listener: onGoalUpdated, attempted: false },
-      { event: "path_reset", listener: invalidateContinuation, attempted: false },
-      { event: "path_stop", listener: invalidateContinuation, attempted: false },
+      {
+        event: "path_reset",
+        listener: invalidateContinuation,
+        attempted: false,
+      },
+      {
+        event: "path_stop",
+        listener: onPathStopped,
+        attempted: false,
+      },
       // SDK may silently clear a partial0 context on chunk load. Conservatively
       // retire this continuation rather than adopt a potentially new search.
-      { event: "chunkColumnLoad", listener: invalidateContinuation, attempted: false },
+      {
+        event: "chunkColumnLoad",
+        listener: invalidateContinuation,
+        attempted: false,
+      },
     ];
     const stopObserving = () => {
       observing = false;

@@ -999,6 +999,57 @@ describe("ActionExecutor", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each(["entered", "unknown", "safe", "ordinary"] as const)(
+    "polls only an active camp swing and drains its timer: %s",
+    async (mode) => {
+      vi.useFakeTimers();
+      const mc = new FakeMinecraftPort();
+      const executor = createActionExecutorHarness(mc, { kind: "allow" });
+      let observed: AbortSignal | undefined;
+      mc.digBlock = (_p, _name, signal) => {
+        observed = signal;
+        return new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 1500);
+          signal.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(abortError());
+            },
+            { once: true },
+          );
+        });
+      };
+      let changed = false;
+      const safe = vi.fn(() => {
+        if (changed && mode === "unknown") throw Error("snapshot unavailable");
+        return !changed || mode === "safe";
+      });
+      const pre = vi.fn(() => true);
+      const work = executor.execute(
+        { kind: "dig_block", blockName: "oak_log", position: { x: 40, y: 64, z: 38 } },
+        context,
+        {
+          isLive: () => true,
+          timberInventory: true,
+          roadStillSafe: pre,
+          ...(mode === "ordinary" ? {} : { campSwingSafe: safe }),
+        },
+      );
+      await vi.advanceTimersByTimeAsync(900);
+      expect(observed?.aborted).toBe(false);
+      changed = true;
+      await vi.advanceTimersByTimeAsync(50);
+      const cancel = mode === "entered" || mode === "unknown";
+      expect(observed?.aborted).toBe(cancel);
+      await vi.advanceTimersByTimeAsync(600);
+      await expect(work).resolves.toMatchObject({ status: cancel ? "cancelled" : "completed" });
+      expect(pre).toHaveBeenCalledOnce();
+      expect(safe.mock.calls.length > 0).toBe(mode !== "ordinary");
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
+
   it("lets a vanilla-speed cobweb dig finish instead of aborting it at 15 seconds", async () => {
     vi.useFakeTimers();
     const minecraft = new FakeMinecraftPort();

@@ -292,10 +292,24 @@ export function designHouse(spec: HouseSpec): HouseVoxel[] {
       put(left - side + 1, 2, front - 3, palette.deck);
     } else {
       // Outside steps fit even when a second doorway would cut through the ridge.
+      // Keep the actual flowers of an existing garden. Three consecutive
+      // cells on this row contain at most two flowers (every third is moss).
+      // The two outer cells across the path are clear even at minimum depth,
+      // away from the porch columns, door and stair landing.
+      const displaced: string[] = [];
       for (let step = 1; step <= 3; step++) {
         const x = left - side - 2 + step;
+        const plant = layers[1]!.get(x + (d - 1) * w)?.block;
+        if (plant === "poppy" || plant === "oxeye_daisy") displaced.push(plant);
         for (let y = 1; y <= step; y++) put(x, y, d - 1, palette.deck);
         for (let y = step + 1; y <= 4; y++) open(x, y, d - 1);
+      }
+      for (const [i, flower] of displaced.entries()) {
+        const z = d - 1 - i;
+        if (z <= front || layers[1]!.has(w - 1 + z * w))
+          throw new Error("No clear planting space beside the balcony");
+        put(w - 1, 0, z, "moss_block");
+        put(w - 1, 1, z, flower);
       }
     }
   }

@@ -1,4 +1,4 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, getEventListeners } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,6 +118,7 @@ class FakeBot extends EventEmitter {
   readonly end = vi.fn();
   readonly clearControlStates = vi.fn();
   readonly setControlState = vi.fn();
+  readonly look = vi.fn(async (_yaw: number, _pitch: number, _force: boolean) => undefined);
   readonly lookAt = vi.fn(async () => undefined);
   readonly equip = vi.fn<(...args: unknown[]) => Promise<void>>(
     async (): Promise<void> => undefined,
@@ -493,6 +494,117 @@ describe("createWorldSnapshot", () => {
 });
 
 describe("MineflayerAdapter", () => {
+  describe("placement inventory wakeup", () => {
+    async function setup() {
+      const bot = new FakeBot();
+      const items = vi.fn(() => bot.inventoryItems);
+      const inventory = Object.assign(new EventEmitter(), { items });
+      Object.assign(bot, { inventory });
+      createBot.mockReturnValue(bot);
+      const adapter = createOwnedAdapter(config());
+      const connecting = adapter.connect();
+      await flush();
+      bot._client.emit("login", { worldName: "minecraft:overworld" });
+      bot.emit("spawn");
+      await connecting;
+      const controller = new AbortController();
+      const wait = () => adapter.waitForPlacementInventory("stick", 2, controller.signal);
+      const initial = inventory.listenerCount("updateSlot");
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const clean = () => {
+        expect(inventory.listenerCount("updateSlot")).toBe(initial);
+        expect(getEventListeners(controller.signal, "abort")).toHaveLength(0);
+        expect(vi.getTimerCount()).toBe(0);
+      };
+      return { bot, inventory, items, controller, adapter, wait, clean };
+    }
+
+    it("rereads after subscribing and never writes or equips", async () => {
+      const { bot, wait, clean } = await setup();
+      const write = vi.spyOn(bot._client, "write");
+      bot.inventoryItems = [];
+      await expect(wait()).resolves.toBe("hint");
+      clean();
+      expect(write).not.toHaveBeenCalled();
+      write.mockRestore();
+      expect(bot.equip).not.toHaveBeenCalled();
+      expect(bot.placeBlock).not.toHaveBeenCalled();
+    });
+
+    it("ignores unrelated updates, split stacks and synchronous swaps until a real decrease", async () => {
+      const { bot, wait, inventory, clean } = await setup();
+      const one = { name: "stick", type: 2, count: 1 };
+      const pending = wait();
+      const resolved = vi.fn();
+      void pending.then(resolved);
+      bot.inventoryItems = [];
+      inventory.emit("updateSlot", 9, { name: "stone" }, null);
+      await flush();
+      expect(resolved).not.toHaveBeenCalled();
+      inventory.emit("updateSlot", 10, one, null);
+      bot.inventoryItems = [one, { ...one, name: "minecraft:stick" }];
+      inventory.emit("updateSlot", 11, null, one);
+      await flush();
+      expect(resolved).not.toHaveBeenCalled();
+      bot.inventoryItems = [one];
+      inventory.emit("updateSlot", 11, one, null);
+      await expect(pending).resolves.toBe("hint");
+      clean();
+    });
+
+    it("does not extend the 60 ms timer on repeated slot notifications", async () => {
+      const { wait, inventory, clean } = await setup();
+      const pending = wait();
+      const resolved = vi.fn();
+      void pending.then(resolved);
+      await vi.advanceTimersByTimeAsync(59);
+      inventory.emit("updateSlot", 12, null, { name: "stick" });
+      await flush();
+      expect(resolved).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      await expect(pending).resolves.toBe("timer");
+      clean();
+    });
+
+    it.each(["abort", "respawn", "disconnect"])("rejects a queued hint on %s", async (mode) => {
+      const { bot, wait, inventory, controller, adapter, clean } = await setup();
+      const rejected = expect(wait()).rejects.toMatchObject({ name: "AbortError" });
+      bot.inventoryItems = [];
+      inventory.emit("updateSlot", 12, { name: "stick" }, null);
+      if (mode === "abort") controller.abort();
+      else if (mode === "respawn")
+        bot._client.emit("respawn", { worldName: "minecraft:overworld" });
+      else await adapter.disconnect();
+      await rejected;
+      clean();
+    });
+
+    it("removes even a partially registered inventory callback", async () => {
+      const { inventory, wait, clean } = await setup();
+      const on = inventory.on.bind(inventory);
+      vi.spyOn(inventory, "on").mockImplementationOnce((event, listener) => {
+        on(event, listener);
+        throw new Error("registration failed");
+      });
+      await expect(wait()).rejects.toThrow("registration failed");
+      clean();
+    });
+
+    it("cleans up pre-abort and inventory read errors without leaking a slot listener", async () => {
+      const { controller, items, wait, inventory, clean } = await setup();
+      const pending = wait();
+      items.mockImplementationOnce(() => {
+        throw new Error("slot read failed");
+      });
+      inventory.emit("updateSlot", 9, { name: "stick" }, null);
+      await expect(pending).rejects.toThrow("slot read failed");
+      clean();
+      controller.abort();
+      await expect(wait()).rejects.toMatchObject({ name: "AbortError" });
+      clean();
+    });
+  });
+
   it("observes only matching nearby live log drops and copies positions without authorizing a pickup", async () => {
     const bot = new FakeBot();
     createBot.mockReturnValue(bot);
@@ -7505,12 +7617,14 @@ describe("MineflayerAdapter", () => {
         return undefined;
       });
       const owner = new AbortController();
+      const { yaw, pitch } = f.bot.entity;
       const pending = f.adapter.lookAt(f.ore.position, owner.signal);
       await vi.waitFor(() => expect(f.bot.lookAt).toHaveBeenCalledOnce());
       owner.abort();
       await expect(pending).rejects.toMatchObject({ name: "AbortError" });
       turn.resolve();
       await flush();
+      expect(f.bot.look).toHaveBeenCalledExactlyOnceWith(yaw, pitch, true);
       expect(f.bot.end).not.toHaveBeenCalled();
       expect(f.packets()).toEqual([]);
       expect(f.adapter.currentMainHand()).toBe("iron_pickaxe");
@@ -7860,6 +7974,110 @@ describe("MineflayerAdapter", () => {
       expect(bot.entity.position).toEqual(cell(1));
       expect(bot.pathfinder.setGoal).toHaveBeenCalledWith(null);
       expect(bot.clearControlStates).toHaveBeenCalled();
+    });
+    it.each(["partial", "empty", "foreign", "replaced", "complete", "other goal", "throw"])(
+      "discards only our unfinished search before another physics tick (%s)",
+      async (kind) => {
+        const { bot, adapter, signal } = await dryFixture();
+        const route = [cell(0), cell(1), cell(2)];
+        const resets: unknown[] = [];
+        let allowed = true;
+        bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+          if (!(goal instanceof GoalBlock)) throw new Error("missing corridor");
+          const finder = Object.assign(bot.pathfinder, { goal: goal as unknown });
+          bot.emit("goal_updated", goal);
+          bot.emit("path_update", {
+            status: kind === "complete" ? "success" : "partial",
+            path: kind === "empty" ? [] : [cell(1)],
+            context: { goal: kind === "foreign" ? {} : goal },
+          });
+          if (kind === "replaced") bot.emit("goal_updated", {});
+          allowed = false;
+          if (goal.isValid()) throw new Error("still walking");
+          finder.goal = kind === "other goal" ? {} : null;
+          // A 2.4.5 stop drops the goal before the event, but retains A*.
+          // Observe synchronously, before the goto promise can release motion.
+          const original = finder.setMovements;
+          if (kind === "throw") {
+            // The original method is wrapped during the walk. Change its mock only.
+            reset.mockImplementationOnce(() => {
+              throw new Error("reset failed");
+            });
+          }
+          const start = reset.mock.calls.length;
+          bot.emit("path_stop");
+          bot.emit("path_stop");
+          resets.push(...reset.mock.calls.slice(start).map((args) => (args as unknown[])[0]));
+          if (finder.setMovements !== original) throw new Error("lost guard");
+          throw Object.assign(new Error("path stopped"), { name: "PathStopped" });
+        });
+        const reset = bot.pathfinder.setMovements;
+        await expect(
+          adapter.moveTo(cell(2), signal, route, undefined, () => allowed),
+        ).rejects.toMatchObject({ name: "PathStopped" });
+        expect(resets).toEqual(
+          ["partial", "empty", "throw"].includes(kind) ? [bot.pathfinder.movements] : [],
+        );
+        expect(bot.pathfinder.goto).toHaveBeenCalledOnce();
+        expect(bot.pathfinder.setMovements).toBe(reset);
+      },
+    );
+    it("rejects an unsafe timber approach before goto", async () => {
+      const { bot, adapter, signal } = await dryFixture();
+      const route = [cell(0), cell(1), cell(2)];
+      await expect(
+        adapter.moveTo(cell(2), signal, route, undefined, () => false),
+      ).rejects.toThrow();
+      expect(bot.pathfinder.goto).not.toHaveBeenCalled();
+    });
+    it.each(["deny", "throw"])("latches timber veto on a goal tick (%s)", async (mode) => {
+      const { bot, adapter, signal } = await dryFixture();
+      const route = [cell(0), cell(1), cell(2)];
+      const allowed: boolean[] = [];
+      let danger = false;
+      const safe = () => {
+        if (danger && mode === "throw") throw new Error("lost observation");
+        return !danger;
+      };
+      bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+        if (!(goal instanceof GoalBlock)) throw new Error("missing corridor");
+        allowed.push(goal.isValid());
+        bot.entity.position = cell(1);
+        danger = true;
+        allowed.push(goal.isValid());
+        danger = false;
+        bot.entity.position = cell(2);
+        allowed.push(goal.isValid());
+      });
+      await expect(adapter.moveTo(cell(2), signal, route, undefined, safe)).rejects.toThrow();
+      expect(allowed).toEqual([true, false, false]);
+      expect(bot.pathfinder.goto).toHaveBeenCalledOnce();
+      expect(bot.pathfinder.setGoal).toHaveBeenCalledWith(null);
+      expect(bot.clearControlStates).toHaveBeenCalled();
+    });
+    it.each([true, false])("checks timber safety again at arrival (%s)", async (safeAtEnd) => {
+      const { bot, adapter, signal } = await dryFixture();
+      const route = [cell(0), cell(1), cell(2)];
+      let safe = true;
+      bot.pathfinder.goto.mockImplementationOnce(async () => {
+        bot.entity.position = cell(2);
+        safe = safeAtEnd;
+      });
+      const walk = adapter.moveTo(cell(2), signal, route, undefined, () => safe);
+      if (safeAtEnd) await expect(walk).resolves.toBeUndefined();
+      else await expect(walk).rejects.toThrow();
+      expect(bot.pathfinder.goto).toHaveBeenCalledOnce();
+    });
+    it("keeps retreat independent of the approach veto", async () => {
+      const { bot, adapter, signal } = await dryFixture();
+      const route = [cell(0), cell(1), cell(2), cell(3), cell(4)];
+      bot.entities["7"] = { id: 7, type: "hostile", name: "zombie", position: cell(-2) };
+      const veto = vi.fn(() => false);
+      bot.pathfinder.goto.mockImplementationOnce(async () => {
+        bot.entity.position = cell(4);
+      });
+      await adapter.moveTo(cell(4), signal, route, "retreat", veto);
+      expect(veto).not.toHaveBeenCalled();
     });
     it("uses a fixed dry corridor and refuses a fresh hazard before dispatch", async () => {
       const { bot, adapter, signal } = await dryFixture();
@@ -8633,6 +8851,49 @@ describe("MineflayerAdapter", () => {
         sdkBot.stopDigging();
         await adapter.disconnect();
       }
+    },
+  );
+
+  it.each(["cancel", "unsafe", "safe"] as const)(
+    "checks the camp swing after the asynchronous look: %s",
+    async (mode) => {
+      const bot = new FakeBot();
+      const position = new Vec3(1, 64, 1);
+      const block = { name: "oak_log", type: 17, stateId: 42, position };
+      Object.assign(bot.registry.blocksByName, { oak_log: { id: 17, name: "oak_log" } });
+      bot.blockAt.mockReturnValue(block);
+      createBot.mockReturnValue(bot);
+      const adapter = createOwnedAdapter(config());
+      const connecting = adapter.connect();
+      await flush();
+      bot.emit("spawn");
+      await connecting;
+      const looking = Promise.withResolvers<undefined>();
+      bot.lookAt.mockImplementationOnce(() => looking.promise);
+      const controller = new AbortController();
+      const safe = vi.fn(() => mode !== "unsafe");
+      const work = adapter.digBlock(position, "oak_log", controller.signal, undefined, safe);
+      const outcome = work.catch((error: unknown) => error);
+      await flush();
+      expect(bot.lookAt).toHaveBeenCalledWith(position.offset(0.5, 0.5, 0.5));
+      expect(bot.dig).not.toHaveBeenCalled();
+      if (mode === "cancel") {
+        controller.abort();
+        await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
+        Object.assign(bot, { targetDigBlock: { position: new Vec3(2, 64, 1) } });
+        bot.stopDigging.mockClear();
+      }
+      looking.resolve(undefined);
+      await flush();
+      if (mode === "safe") {
+        await work;
+        expect(bot.dig).toHaveBeenCalledExactlyOnceWith(block, "ignore");
+      } else {
+        await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
+        expect(bot.dig).not.toHaveBeenCalled();
+        expect(bot.stopDigging).not.toHaveBeenCalled();
+      }
+      expect(safe).toHaveBeenCalledTimes(mode === "cancel" ? 0 : 1);
     },
   );
 

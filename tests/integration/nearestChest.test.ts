@@ -239,7 +239,7 @@ describe("chest lid clearance", () => {
       f.hooks.onOpen = () => {
         opened = true;
       };
-      expect(await f.run()).toBe("unavailable");
+      expect(await f.run()).toBe(scenario === "incomplete" ? "unavailable" : "lid_blocked");
       expect(opened).toBe(false);
       expect(f.ctx.retireWindowSession).not.toHaveBeenCalled();
       expect(f.clicks).toEqual([]);
@@ -632,7 +632,7 @@ describe("chest selection during asynchronous SDK work", () => {
     const f = fixture();
     f.setBlock(new Vec3(1, 65, 0), "stone");
     f.setBlock(new Vec3(1, 64, 0), "stone");
-    expect(await f.run()).toBe("unavailable");
+    expect(await f.run()).toBe("out_of_sight");
     expect(f.clicks).toEqual([]);
     expect(f.closed).toEqual([]);
   });

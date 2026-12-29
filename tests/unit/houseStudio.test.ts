@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { runHouseConstruction } from "../../src/companion/houseConstruction.js";
-import { HouseStudio, type HouseDraft } from "../../src/companion/houseStudio.js";
+import { HouseStudio, houseControl, type HouseDraft } from "../../src/companion/houseStudio.js";
 import type { Terrain } from "../../src/companion/journeyRoute.js";
 import type { ScoutContext } from "../../src/companion/resourceExploration.js";
 
@@ -22,6 +22,47 @@ const flat: Terrain = ({ y }) => ({
 const valid = () => true;
 const live = { isCurrent: valid, signal: new AbortController().signal } as ScoutContext;
 const starter = { style: "starter" } as const;
+
+it("binds timber gathering to a reviewed open-window design, never a normal approval", async () => {
+  const { studio, last } = setup();
+  expect(houseControl("从零建房")).toBe("survival");
+  expect(houseControl("从0建房。")).toBe("survival");
+  expect(houseControl("从零建房！")).toBe("survival");
+  expect(houseControl("从零建房？")).toBeUndefined();
+  expect(houseControl("从0建房，确认建造")).toBeUndefined();
+  expect(houseControl("不要从零建房")).toBeUndefined();
+  const reply = await studio.propose(starter, false, owner, flat, valid, true);
+  expect(reply).toContain("32");
+  expect(last().blocks).toHaveLength(99);
+  expect(last().blocks.every((b) => /^(oak_log|oak_planks)$/.test(b.block))).toBe(true);
+  expect(studio.needsTimber(1)).toBe(true);
+  expect(construct).not.toHaveBeenCalled();
+  await studio.propose(starter, false, owner, flat, valid);
+  expect(studio.needsTimber(1)).toBe(false);
+  expect(studio.needsTimber(2)).toBe(false);
+  expect(last().blocks).toHaveLength(109);
+  expect((await studio.run(live, 1)).status).toBe("stopped");
+  expect(construct).not.toHaveBeenCalled();
+});
+
+it("chooses a buildable site outside spawn protection before requesting consent", async () => {
+  const { studio, last } = setup();
+  const spawn = { x: 0, y: 64, z: 0 };
+  const nearby = { ...spawn, z: 15 };
+  await studio.propose(starter, false, nearby, flat, valid, true, spawn);
+  expect(last().note).toContain("（-3，64，17）");
+  expect(studio.authorize(false)).toBe(1);
+  await studio.propose({}, true, spawn, flat, valid, false, spawn);
+  expect(last().siteReady).toBe(true);
+  expect(last().note).toContain("（-3，64，-23）");
+  expect(studio.needsTimber(2)).toBe(true);
+  const onlyProtected: Terrain = (p) => (Math.hypot(p.x, p.z) <= 16 ? flat(p) : undefined);
+  await studio.propose({}, true, spawn, onlyProtected, valid, false, spawn);
+  expect(last().siteReady).toBe(false);
+  expect(studio.show()).toContain("出生点");
+  expect(studio.authorize(false)).toContain("空地");
+  expect(construct).not.toHaveBeenCalled();
+});
 
 function setup() {
   const history: HouseDraft[] = [];
@@ -53,6 +94,7 @@ it("reports verified live progress without another approval and keeps the locati
   }
   expect(last()).toMatchObject({ status: "paused", built: 9 });
   expect(last().note).toContain("请求暂停");
+  expect(studio.authorize(false)).toMatch(/已暂停.*9\s*\/\s*109.*继续建造/);
   expect(studio.authorize(true)).toBe(1);
   construct.mockResolvedValueOnce({ status: "completed", built: 109, reply: "已完成。" });
   await studio.run(live, 1);
@@ -62,6 +104,46 @@ it("reports verified live progress without another approval and keeps the locati
     expect(draft.note).toContain(initialLocation);
     expect(draft.note.split(initialLocation)).toHaveLength(2);
   }
+});
+
+it("clears earlier progress only after a verified zero on resume", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid);
+  construct.mockResolvedValueOnce({ status: "stopped", built: 9, reply: "请求暂停。" });
+  await studio.run(live, 1);
+  expect(studio.authorize(true)).toBe(1);
+  construct.mockResolvedValueOnce({ status: "stopped", built: 0, reply: "地形尚未加载。" });
+  await studio.run(live, 1);
+  expect(last()).toMatchObject({ status: "paused", built: 9 });
+  expect(studio.show()).toContain("9/109");
+  expect(await studio.propose(starter, false, owner, flat, valid, true)).toContain("已有施工进度");
+  expect(last().revision).toBe(1);
+  expect(studio.authorize(true)).toBe(1);
+  construct.mockResolvedValueOnce({
+    status: "stopped",
+    built: 0,
+    verifiedZero: true,
+    reply: "地板下缺少稳固支撑。",
+  });
+  await studio.run(live, 1);
+  expect(last()).toMatchObject({ status: "paused", built: 0 });
+  expect(studio.show()).toContain("已核实 0/109 块");
+  await studio.propose(starter, false, owner, flat, valid, true);
+  expect(last()).toMatchObject({ revision: 2, built: 0, status: "preview" });
+  expect(studio.authorize(true)).toContain("还没有开工");
+  expect(construct).toHaveBeenCalledTimes(3);
+});
+
+it("explains a zero-progress pause on a second approval and waits for explicit resume", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid);
+  construct.mockResolvedValueOnce({ status: "stopped", built: 0, reply: "箱子挡住了。" });
+  await studio.run(live, 1);
+  expect(studio.authorize(false)).toMatch(/已暂停.*已核实 0\/109 块.*继续建造/);
+  expect(studio.show()).toMatch(/已暂停.*已核实 0\/109 块.*继续建造/);
+  expect(last()).toMatchObject({ status: "paused", built: 0, revision: 1 });
+  expect(studio.authorize(true)).toBe(1);
+  expect(construct).toHaveBeenCalledOnce();
 });
 
 it("keeps the north-west corner after walking away and resizing until asked to relocate", async () => {
@@ -151,4 +233,68 @@ it("keeps a failed revision from authorizing either an invisible design or its p
   await studio.propose(starter, false, owner, flat, valid);
   expect(await studio.propose({ height: 9 }, true, owner, flat, valid)).toMatch(/预览.*保存.*开工/);
   expect(studio.authorize(false)).toContain("没有");
+});
+
+it("creates a new preview without carrying a workshop or its grant into a starter", async () => {
+  const { studio, last } = setup();
+  await studio.propose(starter, false, owner, flat, valid, true);
+  await studio.propose(
+    { width: 15, depth: 16, height: 12 },
+    true,
+    owner,
+    flat,
+    valid,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    valid,
+  );
+  expect(studio.needsWorkshop(2)).toBe(true);
+  expect(houseControl("查看房子")).toBe("show");
+  expect(houseControl("从零建房")).toBe("survival");
+  await studio.propose(starter, false, owner, flat, valid, true);
+  expect(last()).toMatchObject({ revision: 3, status: "preview", width: 7, depth: 7, height: 6 });
+  expect(studio.needsWorkshop(2)).toBe(false);
+  expect(studio.needsWorkshop(3)).toBe(false);
+  expect(studio.campTask(2)).toBeUndefined();
+  expect(studio.authorize(true)).toContain("还没有开工");
+  expect((await studio.run(live, 2)).status).toBe("stopped");
+  expect(construct).not.toHaveBeenCalled();
+});
+it("keeps a terminal camp failure visible without offering another grant", async () => {
+  const { studio } = setup();
+  await studio.propose(starter, false, owner, flat, valid, true);
+  await studio.propose(
+    { width: 15, depth: 16, height: 12 },
+    true,
+    owner,
+    flat,
+    valid,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    valid,
+  );
+  const draft = studio["current"]!;
+  const night = draft.workshop!.night;
+  const why = "南柱上层掉落物尚未核实，暂停回收。";
+  const run = vi.fn();
+  const camp = { c: { x: 777, y: 64, z: 888 }, remaining: 9, sealedRecord: false, run };
+  Object.assign(night, { pending: { phase: "recover", camp }, failed: why });
+  draft.view.status = "paused";
+  expect(studio.campTask(2)).toBeUndefined();
+  for (const message of [
+    studio.show(),
+    studio.authorize(true),
+    studio.authorize(false),
+    (await studio.run(live, 2)).reply,
+  ]) {
+    expect(message).toContain("南柱上层");
+    expect(message).not.toMatch(/说“继续建造”|777|888/u);
+  }
+  expect(construct).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
+  expect(studio["current"]).toBe(draft);
 });

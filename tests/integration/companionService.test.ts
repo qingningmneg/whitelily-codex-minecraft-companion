@@ -2843,6 +2843,8 @@ describe("CompanionService lifecycle", () => {
           });
           return begin(taskLease, authorization);
         };
+        if (allowedActions.includes("dig_block"))
+          value.minecraft.world.nearbyBlocks = [{ name: "stone", position: { x: 1, y: 64, z: 0 } }];
         await value.start();
 
         await startPlayerTurn(value, ownerText);
@@ -2925,6 +2927,41 @@ describe("CompanionService lifecycle", () => {
       return value;
     }
 
+    it.each([
+      ["search_resources", "资源"],
+      ["get_crafting_plan", "配方"],
+    ])(
+      "clarifies idle local %s without publishing unrelated observations",
+      async (tool, subject) => {
+        const value = await harness({
+          deferredTurns: [0],
+          intentResponses: [
+            taskDecision({
+              naturalReply: null,
+              goal: "研究玩法",
+              allowedActions: [
+                "get_state",
+                "get_inventory",
+                tool,
+                ...(tool === "get_crafting_plan" ? ["move_to", "follow_owner"] : []),
+              ],
+            }),
+          ],
+          executionResponses: [taskExecutionOutcome("背包里没有胡萝卜", "active")],
+        });
+        value.minecraft.resourceReader = reportReader();
+        await value.service.start("qwen3:8b");
+        await startPlayerTurn(value, "研究一下玩法");
+        await readInventory(value);
+        value.codex.releaseTurnResult(0);
+        await value.untilTurnSettled();
+        expect(value.minecraft.chatLog).toHaveLength(1);
+        expect(value.minecraft.chatLog[0]).toContain(subject);
+        expect(value.minecraft.chatLog[0]).not.toMatch(/胡萝卜|背包/);
+        expect(value.taskController.current()).toBeFalsy();
+        expect(value.budget.snapshot().totalCalls).toBe(1);
+      },
+    );
     async function readInventory(value: Awaited<ReturnType<typeof beginReport>>) {
       const result = await value.executeRawTool("minecraft_get_inventory", {
         turnLease: value.budgetLeases.at(-1),
@@ -3110,6 +3147,13 @@ describe("CompanionService lifecycle", () => {
     it("packs several short query facts into the stopped report packet without losing its failure notice", async () => {
       const value = await beginReport(
         {
+          intentResponses: [
+            taskDecision({
+              naturalReply: null,
+              goal: "只读检查背包与附近的鱼",
+              allowedActions: ["get_inventory", "get_state"],
+            }),
+          ],
           executionResponses: [taskExecutionOutcome("private", "stopped")],
         },
         ["get_inventory", "get_state"],
@@ -4270,6 +4314,7 @@ describe("CompanionService lifecycle", () => {
       ],
       executionResponses: [taskExecutionOutcome("dangerous checks complete", "active")],
     });
+    value.minecraft.world.inventorySummary = [{ name: "stone", count: 1 }];
     await value.start();
     await startPlayerTurn(value, "perform bounded dangerous checks");
     const task = value.taskController.current();
@@ -7217,6 +7262,34 @@ describe("CompanionService recovery", () => {
 });
 
 describe("CompanionService output and commands", () => {
+  it("records threat conditions without player, entity or location details", async () => {
+    const value = await harness();
+    await value.start();
+    await emitCommand(value, "!pause");
+    const events: Record<string, unknown>[] = [];
+    const internal = value.service as unknown as {
+      logger: { info(event: string, fields: Record<string, unknown>): Promise<void> };
+    };
+    internal.logger.info = async (event, fields) => {
+      if (event === "game_session") events.push(fields);
+    };
+    value.minecraft.emit({
+      kind: "hostile_nearby",
+      entityId: 73,
+      entityKind: "zombie",
+      position: { x: 11, y: 64, z: 2 },
+    });
+    expect(value.autonomy.threats).toBe(1);
+    expect(events).toEqual([
+      {
+        kind: "hostile_nearby",
+        mode: value.mode.snapshot().mode,
+        paused: true,
+        taskActive: false,
+        survivalAvailable: expect.any(Boolean),
+      },
+    ]);
+  });
   it("routes hostile events and every local mode command to the scheduler without resuming", async () => {
     const value = await harness();
     await value.start();
@@ -8944,6 +9017,112 @@ describe("CompanionService output and commands", () => {
     },
   );
 
+  it.each([
+    ["请把末影龙打死。", "击杀末影龙", "末影龙"],
+    ["帮我消灭凋灵骷髅。", "攻击凋灵骷髅", "凋灵骷髅"],
+    ["别攻击这只骷髅，消灭苦力怕。", "击杀苦力怕", "苦力怕"],
+    ["别攻击骷髅，消灭苦力怕。", "别攻击骷髅，消灭苦力怕", "苦力怕"],
+    ["别攻击骷髅，消灭苦力怕。", "攻击骷髅", "骷髅"],
+    ["别攻击骷髅，消灭苦力怕。", "消灭目标", "骷髅"],
+  ])(
+    "does not walk as a substitute for an absent combat target in %s",
+    async (message, goal, name) => {
+      const value = await harness({
+        intentResponses: [
+          taskDecision({
+            naturalReply: null,
+            goal,
+            allowedActions: ["move_to", "follow_owner", "equip_item", "attack_hostile"],
+          }),
+        ],
+        executionResponses: [taskExecutionOutcome("没有行动", "stopped")],
+      });
+      value.minecraft.world.nearbyHostiles = [
+        { entityId: 12, kind: "skeleton", position: { x: 2, y: 64, z: 0 } },
+      ];
+      await value.start();
+      await value.emitOwnerText(message);
+      await vi.waitFor(() => expect(value.minecraft.chatLog.length).toBeGreaterThan(0));
+      expect(value.taskAuditEvents).toEqual([]);
+      expect(value.budgetEvents).toEqual([]);
+      expect(value.codex.turnsFor("execution")).toHaveLength(0);
+      expect(value.minecraft.calls).toEqual([]);
+      expect(value.minecraft.chatLog[0]).toContain(name);
+    },
+  );
+
+  it.each([
+    ["别打牛，目标是这只骷髅，立即攻击。", "攻击骷髅", "attack_hostile"],
+    ["马上攻击骷髅", "马上攻击骷髅", "attack_hostile"],
+    ["别打僵尸，只攻击骷髅。", "别打僵尸，只攻击骷髅", "attack_hostile"],
+    ["先杀骷髅，不要打僵尸", "击杀骷髅，不要打僵尸", "attack_hostile"],
+    ["别打僵尸，你跟随我。", "跟随主人", "follow_owner"],
+  ] as const)(
+    "preserves an independently requested action in %s",
+    async (message, goal, action) => {
+      const value = await harness({
+        intentResponses: [taskDecision({ naturalReply: null, goal, allowedActions: [action] })],
+        executionResponses: [taskExecutionOutcome("没有行动", "stopped")],
+      });
+      value.minecraft.world.nearbyHostiles = [
+        { entityId: 12, kind: "skeleton", position: { x: 2, y: 64, z: 0 } },
+      ];
+      await value.start();
+      await startPlayerTurn(value, message);
+      await untilExecutionSettled(value);
+      expect(value.taskAuditEvents[0]).toBe("task_started");
+      expect(value.codex.turnsFor("execution")).toHaveLength(1);
+    },
+  );
+
+  it("reports only verified follow steps on an idle batch continuation", async () => {
+    const value = await harness({
+      deferredTurns: [0, 1, 2],
+      intentResponses: [
+        taskDecision({
+          naturalReply: null,
+          goal: "跟随主人到村庄",
+          allowedActions: ["move_to", "follow_owner"],
+        }),
+      ],
+      executionResponses: [
+        taskExecutionOutcome("正在跟随", "active"),
+        taskExecutionOutcome("准备继续", "active"),
+        taskExecutionOutcome("已经到村庄，正在规划下一步", "active"),
+      ],
+    });
+    value.minecraft.world.ownerPosition = { ...value.minecraft.world.botPosition, x: 2 };
+    await value.start();
+    await startPlayerTurn(value, "跟随我去村庄，保持两格距离。");
+    for (const turn of [0, 1]) {
+      const queued = await value.executeRawTool("minecraft_enqueue_actions", {
+        turnLease: value.budgetLeases[turn],
+        actions: [{ kind: "follow_owner", distance: 2, summary: "跟随主人" }],
+      });
+      expect(queued.isError).not.toBe(true);
+      await value.actionRunner.waitForIdle();
+      value.codex.releaseTurnResult(turn);
+      await value.untilCodexTurns(turn + 2);
+      expect(value.minecraft.chatLog).toEqual([]);
+    }
+    const queue = await value.executeRawTool("minecraft_get_action_queue", {
+      turnLease: value.budgetLeases[2],
+    });
+    expect(queue.isError).not.toBe(true);
+    expect(value.minecraft.calls.filter((c) => c.method === "followOwner")).toEqual([
+      { method: "followOwner", args: ["TestOwner", 2] },
+      { method: "followOwner", args: ["TestOwner", 2] },
+    ]);
+    value.codex.releaseTurnResult(2);
+    await untilExecutionSettled(value);
+    expect(value.minecraft.chatLog).toEqual([
+      "“跟随”这一步已经执行，但还没核实整个目标。请在附近安全的平地等我，再让我跟上。",
+    ]);
+    expect(value.taskController.current()).toBeNull();
+    expect(value.taskAuditEvents).toEqual(["task_started", "task_stopped:failed"]);
+    expect(value.codex.turnsFor("execution")).toHaveLength(3);
+  });
+
   it("uses a distant sighting only to search, then follows the newly visible owner after approval", async () => {
     const value = await harness({
       deferredTurns: [0, 1],
@@ -10083,7 +10262,7 @@ describe("CompanionService task state", () => {
         taskDecision({
           naturalReply: null,
           goal: "collect oak",
-          allowedActions: ["move_to", "dig_block"],
+          allowedActions: ["find_blocks", "move_to", "dig_block"],
         }),
       ],
       codexResponses: [taskExecutionOutcome("", "active")],

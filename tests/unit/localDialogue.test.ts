@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { heldItemReply } from "../../src/companion/heldItemReply.js";
-import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
+import { HARD_TASK_LIMITS } from "../../src/safety/taskBudget.js";
+import { buildLocalFollowUp, unsupportedBuildReply } from "../../src/companion/localDialogue.js";
 import {
   buildOwnerIntentTurn,
   parseOwnerIntentDecision,
@@ -680,3 +681,111 @@ it("does not treat an old, owner-quoted or superseded stock question as the curr
     expect(complete.mock.calls[1]![0]).toContain(prompt);
   }
 });
+
+it.each(["Pause the wall for a moment.", "先别放石砖了。", "hold on"])(
+  "leaves interruption %s to the active task router",
+  (ownerMessage) => {
+    const input: OwnerIntentContext = {
+      ...current,
+      ownerMessage,
+      activeTask: {
+        goal: "Make a border",
+        allowedActions: ["get_state", "place_block"],
+        limits: { ...HARD_TASK_LIMITS },
+      },
+    };
+    expect(buildLocalFollowUp(input, buildOwnerIntentTurn(input))).toBeUndefined();
+  },
+);
+it.each([
+  ["I will inspect the spacing.", true],
+  ["我马上面向石桥。", true],
+  ["I'll look towards the arch.", true],
+  ["石桥朝向哪一边？", false],
+  ["The arch could face south.", false],
+] as const)("checks unverified action claims in %s", (line, unsupported) => {
+  expect(unsupportedBuildReply(line)).toBe(unsupported);
+});
+
+it.each([
+  unsafeTask,
+  { reply: "保留这个选择。", memoryCandidates: [{}] },
+  { reply: "这就去。", extra: "move" },
+])("stops after one rejected speech repair %j", async (invalid) => {
+  const complete = vi.fn(async (p: string) =>
+    p.startsWith("你在审阅")
+      ? text({ ...hint, type: "talk" })
+      : text({ reply: "废弃的句子", sideEffect: "jump" }),
+  );
+  const repair = vi.fn(async (_p: string) => text(invalid));
+  const result = JSON.parse(await run(complete, repair));
+  expect(result).toEqual({ kind: "clarify", question: expect.any(String) });
+  expect(complete).toHaveBeenCalledTimes(2);
+  expect(repair).toHaveBeenCalledOnce();
+  expect(repair.mock.calls[0]![0]).not.toMatch(/废弃的句子|sideEffect|inventorySummary|你在审阅/u);
+});
+
+it("keeps the original order when a classifier reverses the offered food", async () => {
+  const complete = vi.fn(async () => text({ ...hint, subject: "熟鳕鱼" }));
+  const answer = JSON.parse(await run(complete));
+  expect(answer.kind).toBe("chat");
+  expect(answer.reply).toContain("面包");
+  expect(answer.reply).not.toContain("熟鳕鱼");
+  expect(complete).toHaveBeenCalledOnce();
+});
+
+it("routes a relayed building request with the full plan and approval context", () => {
+  const ctx: OwnerIntentContext = {
+    ...current,
+    ownerMessage: "邻居说要把小屋改成两层。",
+    houseDraft: {
+      width: 8,
+      depth: 9,
+      height: 7,
+      style: "cottage",
+      garden: false,
+      balcony: false,
+      chimney: false,
+      skylight: false,
+      revision: 2,
+      status: "preview",
+      built: 0,
+    },
+  };
+  const prompt = buildOwnerIntentTurn(ctx);
+  expect(prompt).toContain(ctx.ownerMessage);
+  expect(buildLocalFollowUp(ctx, prompt)).toBeUndefined();
+});
+
+it.each(["给我一块石头。", "把苹果递给我。"])(
+  "keeps an unavailable handoff local for %s",
+  async (ownerMessage) => {
+    const ctx = { ...current, ownerMessage };
+    const complete = vi.fn(async () => text({ ...hint, subject: "面包" }));
+    const answer = JSON.parse(await buildLocalFollowUp(ctx, buildOwnerIntentTurn(ctx))!(complete));
+    expect(answer).toMatchObject({ kind: "chat", memoryCandidates: [] });
+    expect(answer.reply).not.toContain("面包");
+    expect(complete).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["I can see it clearly.", "我看得见。"])(
+  "clarifies an unsupported visual claim %s",
+  async (reply) => {
+    const ctx: OwnerIntentContext = {
+      ...current,
+      ownerMessage: "Can you see it?",
+      dialogue: {
+        ...dialogue,
+        recent: [
+          { role: "owner", text: "Hello!" },
+          { role: "companion", text: "你好！" },
+        ],
+      },
+    };
+    const complete = vi.fn(async () => text({ kind: "chat", reply }));
+    const answer = JSON.parse(await buildLocalFollowUp(ctx, buildOwnerIntentTurn(ctx))!(complete));
+    expect(answer).toEqual({ kind: "clarify", question: expect.any(String) });
+    expect(complete.mock.calls.length).toBeGreaterThan(1);
+  },
+);

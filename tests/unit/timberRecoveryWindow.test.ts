@@ -1,0 +1,677 @@
+import { expect, it, vi } from "vitest";
+import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
+import { HouseNight } from "../../src/companion/houseNight.js";
+import type { HouseShelter } from "../../src/companion/houseShelter.js";
+import type { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
+import type { ScoutContext } from "../../src/companion/resourceExploration.js";
+import { TimberCamp, campDisclosure, recoveryFits } from "../../src/companion/timberCamp.js";
+
+vi.mock("node:timers/promises", async (load) => ({
+  ...(await load<typeof import("node:timers/promises")>()),
+  setTimeout: async () => undefined,
+}));
+
+it("reserves time for pickup, reporting and the approval round trip", () => {
+  expect(recoveryFits(5375, 10, false, true)).toBe(true);
+  expect(recoveryFits(6180, 6, false, true)).toBe(false);
+  expect(recoveryFits(6230, 6, false)).toBe(false);
+  expect(recoveryFits(6486, 1, false)).toBe(false);
+  expect(recoveryFits(6500, 0, false)).toBe(false);
+  expect(recoveryFits(599, 1, false)).toBe(false);
+  expect(recoveryFits(600, 10, true, true)).toBe(true);
+  expect(recoveryFits(6350, 1, false)).toBe(true);
+  expect(recoveryFits(6350, 1, true)).toBe(false);
+  expect(recoveryFits(6350, 1, false, true)).toBe(false);
+});
+
+function scenario(remaining = 1, pickup = false, columnOnly = false) {
+  const c = { x: 100, y: 64, z: 100 },
+    site = { x: 60, y: 64, z: 80 };
+  const owner = { x: 60.5, y: 64, z: 60.5 },
+    bot = { x: 100.5, y: 64, z: 100.5 };
+  const key = (p: Vec3) => [p.x, p.y, p.z].join();
+  const order = [
+    [0, 1, 1],
+    [0, 0, 1],
+    [0, 2, 0],
+    [1, 1, 0],
+    [1, 0, 0],
+    [0, 1, -1],
+    [0, 0, -1],
+    [-1, 1, 0],
+    [-1, 0, 0],
+    [-1, 2, 0],
+  ];
+  const installed = new Map<string, Vec3>();
+  for (const [x, y, z] of order.slice(-remaining)) {
+    const p = { x: c.x + x!, y: c.y + y!, z: c.z + z! };
+    installed.set(key(p), p);
+  }
+  const terrain = new Set(installed.keys());
+  const data = {
+    time: 3000,
+    stock: 99 - remaining,
+    witnessed: true,
+    cuts: 0,
+    moves: [] as Vec3[],
+    blocked: [] as Vec3[],
+    collectAt: undefined as Vec3 | undefined,
+    travel: 0,
+    disposed: 0,
+    late: false,
+    loose: undefined as Vec3 | undefined,
+    events: [] as Record<string, unknown>[],
+    breakObserver: false,
+    change: {} as Partial<WorldSnapshot>,
+  };
+  const snapshot = () => ({
+    botPosition: bot,
+    ownerPosition: owner,
+    worldSpawn: owner,
+    weather: "clear",
+    health: 20,
+    food: 20,
+    nearbyHostiles: [],
+    timeOfDay: data.time,
+    inventorySummary: [{ name: "oak_log", count: data.stock }],
+  });
+  const kit = {
+    ready: true,
+    remaining: 59,
+    isCurrent: () => true,
+    usedOne() {
+      this.remaining--;
+    },
+  };
+  const notes: Record<string, unknown>[] = [];
+  const camp = new TimberCamp(
+    c,
+    kit as unknown as HouseWoodTools,
+    () => true,
+    (n) => notes.push(n),
+    columnOnly ? "cleared-column" : "surveyed-route",
+  );
+  Object.assign(camp, {
+    before: 99,
+    installed,
+    recovered: new Set(Array.from({ length: 10 - remaining }, (_, i) => i + 1)),
+  });
+  const night = new HouseNight(
+    { ready: true, protects: async () => true } as unknown as HouseShelter,
+    kit as unknown as HouseWoodTools,
+    () => true,
+  );
+  Object.assign(night, { pending: { phase: "recover", camp } });
+  if (pickup) {
+    // South pillar cleared, one collected and one stationary witnessed drop.
+    if (remaining !== 8) throw Error("expected eight installed logs");
+    const side = { x: 100, y: 64, z: 101 };
+    const at = { x: 100.5, y: 64, z: 101.5 };
+    const watch = {
+      liveDrop: () => ({ id: 22, position: { ...at } }),
+      matches: (id: number) => id === 22,
+      resume: () => true,
+      suspend: () => true,
+      collectedId: () => undefined,
+      collected: () => false,
+      dispose: () => {
+        data.disposed++;
+      },
+    };
+    data.stock--;
+    Object.assign(camp, {
+      recovered: new Set([1]),
+      loose: { watch, id: 22, at, side, source: side },
+    });
+  }
+  const disclosure = campDisclosure("recover", c, remaining, pickup);
+  let prepared = false;
+  const minecraft = {
+    snapshot: async () => snapshot(),
+    campSafetySnapshot: () => ({ ...snapshot(), ...(prepared ? data.change : {}) }),
+    journeyCell: (p: Vec3) => ({
+      name: terrain.has(key(p)) ? "oak_log" : "air",
+      ground: p.y === 63,
+      clear: !terrain.has(key(p)) && !data.blocked.some((q) => key(p) === key(q)),
+    }),
+    probeDryPath: async (a: Vec3, b: Vec3) => [a, b],
+    followPositions: () => ({ owner, bot }),
+    woodenAxeUses: () => ({ remaining: kit.remaining, held: kit.remaining }),
+    currentMainHand: () => "wooden_axe",
+    canSeeTarget: () => true,
+    inspectBlock: async (p: Vec3) => ({ name: "oak_log", position: p }),
+    watchLogDrop: () => {
+      const id = 100 + data.cuts;
+      return {
+        removed: () => {
+          if (!data.loose) data.stock++;
+        },
+        liveDrop: () => (data.loose ? { id, position: { ...data.loose } } : undefined),
+        collectedId: () => (data.witnessed && !data.loose ? id : undefined),
+        collected: (n: number) => data.witnessed && n === id,
+        dispose: () => {
+          data.disposed++;
+        },
+      };
+    },
+  };
+  const ctx = {
+    trace: (event: string, fields: Record<string, unknown>) => {
+      if (data.breakObserver) throw Error("test observer unavailable");
+      data.events.push({ event, ...fields });
+    },
+    minecraft,
+    signal: new AbortController().signal,
+    isCurrent: () => true,
+    taskController: {
+      budgetSnapshot: () => ({ limits: disclosure.limits, horizontalTravel: data.travel }),
+      current: () => ({ disclosure }),
+      isLeaseLive: () => true,
+      allowsTaskAction: () => true,
+    },
+    budget: {
+      begin: () => true,
+      end: () => {},
+      snapshot: () => ({}),
+      checkLease: () => ({ ok: true }),
+      consume: () => ({ ok: true }),
+      recordHorizontalTravel: (travel: number) => {
+        data.travel += travel;
+      },
+      unconfirmedTravel: () => 0,
+    },
+    executor: {
+      isBusy: () => false,
+      execute: async (
+        a: { kind: string; position: Vec3 },
+        _: unknown,
+        fence: { roadStillSafe(): boolean },
+      ) => {
+        prepared = true;
+        if (!fence.roadStillSafe()) return { status: "denied" };
+        if (a.kind === "move_to") {
+          data.moves.push({ ...a.position });
+          Object.assign(bot, { x: a.position.x + 0.5, y: a.position.y, z: a.position.z + 0.5 });
+          if (data.loose && data.collectAt && key(a.position) === key(data.collectAt)) {
+            data.stock++;
+            data.loose = undefined;
+          }
+          return { status: "completed" };
+        }
+        data.cuts++;
+        terrain.delete(key(a.position));
+        if (data.late) data.time = 6534;
+        return { status: "completed" };
+      },
+    },
+  } as unknown as ScoutContext;
+  const ask = vi.fn(async () => true);
+  return { data, notes, ask, ctx, minecraft, kit, bot, run: () => night.execute(ctx, site, ask) };
+}
+
+it.each([
+  [10, 6200, false],
+  [9, 5850, false],
+  [8, 5800, true], // 700 ticks left, 712 required with pickup, 612 without
+] as const)("explains the morning limit for %i logs at %i (pickup %s)", async (n, time, pickup) => {
+  const { data, run, ask } = scenario(n, pickup);
+  data.time = time;
+  const before = data.stock;
+  const reply = await run();
+  expect(reply).toContain("上午剩余时间不足");
+  expect(reply).toContain("今天上午不再请求拆回许可");
+  expect(reply).toContain("掩体还剩 " + n + " 根原木");
+  expect(reply.includes("地上另有 1 根待拾取")).toBe(pickup);
+  expect(reply).not.toMatch(/明天|明早|继续建造|全部未拆|已拆|同意拆掩体/);
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+  expect(data.moves).toEqual([]);
+  expect(data.stock).toBe(before);
+});
+
+it("withholds the six remaining cuts before asking when the window is too short", async () => {
+  const { data, run, ask } = scenario(6);
+  data.time = 6180;
+  expect(await run()).toContain("时间不足");
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+});
+it("does not dispatch after an approval consumes the remaining reserve", async () => {
+  const { data, run, ask } = scenario(6);
+  ask.mockImplementation(async () => {
+    data.time = 6230;
+    return true;
+  });
+  const reply = await run();
+  expect(reply).toContain("时间不足");
+  expect(reply).toContain("确认后");
+  expect(reply).not.toContain("不再请求");
+  expect(reply).toContain("掩体还剩 6 根原木");
+  expect(data.moves).toEqual([]);
+  expect(ask).toHaveBeenCalledOnce();
+  expect(data.cuts).toBe(0);
+});
+it.each([
+  [{ timeOfDay: 6486 }, "剩余时间不足"],
+  [{ timeOfDay: 6500 }, "超出掩体回收时段"],
+  [{ weather: "rain" }, "天气变化"],
+  [
+    { nearbyHostiles: [{ entityId: 8, kind: "skeleton", position: { x: 60, y: 64, z: 61 } }] },
+    "敌对生物",
+  ],
+] as const)("refuses an unsafe dispatch after preparation %j", async (change, reason) => {
+  const { data, run, notes } = scenario();
+  data.change = change as Partial<WorldSnapshot>;
+  await run();
+  expect(data.cuts).toBe(0);
+  expect(data.disposed).toBe(1);
+  expect(notes.at(-1)?.reason).toContain(reason);
+});
+it("accounts for the last witnessed pickup after closing without releasing the build", async () => {
+  const { data, run, notes } = scenario();
+  data.late = true;
+  const reply = await run();
+  expect(reply).toContain("事后核实已收回 10 根");
+  expect(reply).toContain("背包共 99 根");
+  expect(reply).not.toContain("继续建造");
+  expect(notes.at(-1)?.event).toBe("stopped");
+  expect(data.cuts).toBe(1);
+  expect(data.disposed).toBe(1);
+});
+it("never infers receipt solely from inventory", async () => {
+  const { data, run, notes } = scenario();
+  data.late = true;
+  data.witnessed = false;
+  expect(await run()).toContain("未能在时限内核实全部回收");
+  expect(data.stock).toBe(99);
+  expect(notes.at(-1)?.event).toBe("stopped");
+});
+it("retains timely independent receipts for all ten logs", async () => {
+  const { data, run, notes } = scenario(10);
+  expect(await run()).toContain("核实收回 10 根");
+  expect(data.disposed).toBe(10);
+  expect(data.cuts).toBe(10);
+  expect(notes.at(-1)?.event).toBe("done");
+});
+
+it.each([
+  [{ x: 98.2, y: 64, z: 98.95 }, "out_of_range", "1.75 格"],
+  [{ x: 99.5, y: 64.3, z: 100.5 }, "height_unconfirmed", "同层"],
+  [{ x: 99.5, y: 63, z: 100.5 }, "height_unconfirmed", "同层"],
+] as const)(
+  "reports a final uncovered drop without extending pickup scope (%s)",
+  async (pos, status, hint) => {
+    const { data, run, notes } = scenario();
+    data.loose = { ...pos };
+    const reply = await run();
+    expect(reply).toContain(hint);
+    expect(reply).toContain("还缺 1 根");
+    expect(reply).not.toContain("继续建造");
+    expect(data.events).toHaveLength(1);
+    expect(data.events[0]).toMatchObject({ event: "camp_pickup", dropState: status, count: 1 });
+    expect(data.events[0]).not.toHaveProperty("position");
+    expect(data.events[0]).not.toHaveProperty("id");
+    expect(data.stock).toBe(98);
+    expect(data.cuts).toBe(1);
+    expect(data.disposed).toBe(1);
+    expect(notes.at(-1)?.event).toBe("stopped");
+  },
+);
+
+const side = { x: 99, y: 64, z: 100 };
+const west = { x: 98, y: 64, z: 100 };
+const south = { x: 99, y: 64, z: 101 };
+const centre = { x: 100, y: 64, z: 100 };
+
+it.each([
+  { label: "both edges dry", blocked: [], target: west },
+  { label: "near edge obstructed", blocked: [west], target: south },
+  { label: "near edge missing headroom", blocked: [{ ...west, y: 65 }], target: south },
+])("recovers via a single safe cardinal edge when $label", async ({ blocked, target }) => {
+  const { data, run, notes } = scenario();
+  data.loose = { x: 98.67, y: 64, z: 101.25 };
+  data.blocked = blocked;
+  data.collectAt = target;
+  const reply = await run();
+  expect(data.moves).toEqual([side, target, side, centre]);
+  expect(reply).toContain("核实收回 10 根");
+  expect(notes.at(-1)?.event).toBe("done");
+  expect(data.stock).toBe(99);
+});
+
+it.each([
+  { label: "two obstructions", x: 98.67, blocked: [west, south] },
+  { label: "other edge out of reach", x: 98.4, blocked: [west] },
+  { label: "drop on unsafe terrain", x: 98.67, blocked: [{ ...west, z: 101 }] },
+])("refuses a diagonal extension with $label", async ({ blocked, x }) => {
+  const { data, run, notes } = scenario();
+  data.loose = { x, y: 64, z: 101.25 };
+  data.blocked = blocked;
+  await run();
+  expect(data.moves).toEqual([side, centre]);
+  expect(data.stock).toBe(98);
+  expect(notes.at(-1)?.event).toBe("stopped");
+});
+
+it("stops even when the observer cannot record a distant drop", async () => {
+  const { data, run } = scenario();
+  data.loose = { x: 99.5, y: 64, z: 102.251 };
+  data.breakObserver = true;
+  expect(await run()).toContain("1.75 格");
+  expect(data.cuts).toBe(1);
+  expect(data.stock).toBe(98);
+});
+
+function dawnWatch(
+  distances: number[],
+  change?: (sample: number) => Partial<WorldSnapshot>,
+  remaining = 10,
+) {
+  const trial = scenario(remaining);
+  const read = trial.minecraft.campSafetySnapshot;
+  let reads = 0;
+  trial.ctx.minecraft.campSafetySnapshot = () => {
+    const i = reads++;
+    const d = distances[i] ?? distances.at(-1)!;
+    return {
+      ...read(),
+      nearbyHostiles: [
+        { entityId: 31, kind: "creeper", position: { x: 100.5 + d, y: 64, z: 100.5 } },
+      ],
+      ...change?.(i),
+    } as WorldSnapshot;
+  };
+  return { ...trial, reads: () => reads };
+}
+
+it("holds all ten posts when the same hostile keeps closing outside the original limit", async () => {
+  const { run, data, ask, reads } = dawnWatch([31, 30, 29]);
+  const line = await run();
+  expect(line).toContain("靠近掩体");
+  expect(line).not.toContain("24 格内");
+  expect(reads()).toBe(3);
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+  expect(data.moves).toEqual([]);
+  expect(data.events).toEqual([
+    {
+      event: "camp_watch",
+      watchPhase: "survey",
+      botBand: "near",
+      campBand: "near",
+      motion: "unknown",
+      standing: 10,
+    },
+    {
+      event: "camp_watch",
+      watchPhase: "probe",
+      botBand: "near",
+      campBand: "near",
+      motion: "closing",
+      standing: 10,
+    },
+    {
+      event: "camp_watch",
+      watchPhase: "probe",
+      botBand: "near",
+      campBand: "near",
+      motion: "closing",
+      standing: 10,
+    },
+  ]);
+});
+
+it.each([
+  [{ timeOfDay: 5900 }, "时间不足"],
+  [{ weather: "rain" }, "放晴"],
+  [{ health: 19 }, "生命值"],
+  [{ ownerPosition: { x: 58, y: 64, z: 60 } }, "位置已变化"],
+  [{ inventorySummary: [] }, "库存"],
+  [
+    { nearbyHostiles: [{ entityId: 6, kind: "skeleton", position: { x: 60, y: 64, z: 62 } }] },
+    "你周围 18 格",
+  ],
+] as const)("rechecks the complete recovery contract before asking %j", async (change, reason) => {
+  const { run, ask, data } = dawnWatch([29, 28], (i) =>
+    i ? (change as Partial<WorldSnapshot>) : {},
+  );
+  expect(await run()).toContain(reason);
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+});
+
+it("uses the existing refusal on actual re-entry, even if logging fails", async () => {
+  const { run, data, ask, reads } = dawnWatch([25, 24]);
+  data.breakObserver = true;
+  expect(await run()).toContain("我周围 24 格内有敌对生物");
+  expect(reads()).toBe(2);
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+});
+
+it.each([
+  [[41], 1, "unknown", "unseen"],
+  [[33], 1, "unknown", "far"],
+  [[32, 32], 2, "steady", "near"],
+  [[30, 29, 34], 3, "receding", "far"],
+  [[26, 28], 2, "receding", "near"],
+] as const)("asks once on stable or clearing approaches %j", async (d, count, motion, band) => {
+  const { run, data, ask, reads } = dawnWatch([...d]);
+  ask.mockResolvedValue(false);
+  expect(await run()).toContain("没有拆除许可");
+  expect(reads()).toBe(count);
+  expect(ask).toHaveBeenCalledOnce();
+  expect(data.cuts).toBe(0);
+  expect(data.events.at(-1)).toMatchObject({ event: "camp_watch", motion, botBand: band });
+});
+
+it("does not link two distinct hostiles as one approach", async () => {
+  const { run, data, ask, reads } = dawnWatch([31, 29], (i) =>
+    i
+      ? {
+          nearbyHostiles: [
+            { entityId: 32, kind: "creeper", position: { x: 129.5, y: 64, z: 100.5 } },
+          ],
+        }
+      : {},
+  );
+  ask.mockResolvedValue(false);
+  await run();
+  expect(reads()).toBe(2);
+  expect(ask).toHaveBeenCalledOnce();
+  expect(data.events.at(-1)).toMatchObject({ motion: "unknown" });
+});
+
+it("refuses a vanished lease between samples", async () => {
+  const { ctx, run, ask, data, reads } = dawnWatch([31, 30]);
+  ctx.isCurrent = () => reads() < 2;
+  expect(await run()).toContain("中止");
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+});
+
+it("never uses the sealed preflight or its pause for partial recovery", async () => {
+  const { run, data, ask, reads } = dawnWatch([27, 26, 25], undefined, 6);
+  ask.mockResolvedValue(false);
+  await run();
+  expect(reads()).toBe(1);
+  expect(data.events).toEqual([]);
+});
+
+it("records consent and each distinct cut without changing inventory or permission", async () => {
+  const { run, data, ask } = dawnWatch([36]);
+  expect(await run()).toContain("核实收回 10 根");
+  expect(ask).toHaveBeenCalledOnce();
+  expect(data.cuts).toBe(10);
+  expect(data.stock).toBe(99);
+  expect(
+    data.events.filter((e) => e.event === "camp_watch").map((e) => [e.watchPhase, e.standing]),
+  ).toEqual([
+    ["survey", 10],
+    ["consent", 10],
+    ...Array.from({ length: 10 }, (_, i) => ["swing", 10 - i]),
+  ]);
+});
+
+it("does not start a probe when the window cannot cover the sample and the original reserve", async () => {
+  const { data, run, ask, reads } = dawnWatch([30]);
+  data.time = 5756;
+  expect(recoveryFits(data.time, 10, false, true)).toBe(true);
+  expect(await run()).toContain("时间不足");
+  expect(reads()).toBe(1);
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.cuts).toBe(0);
+});
+it("does not issue a second request when a hostile enters during consent", async () => {
+  const { run, ask, reads, data } = dawnWatch([34, 23]);
+  expect(await run()).toContain("我周围 24 格内有敌对生物");
+  expect(ask).toHaveBeenCalledOnce();
+  expect(reads()).toBe(2);
+  expect(data.events.at(-1)).toMatchObject({ watchPhase: "halt", botBand: "inner", standing: 10 });
+  expect(data.cuts).toBe(0);
+});
+it("reports the bot and camp centre distance bands separately on an inner sighting", async () => {
+  const { run, ask, data } = dawnWatch([24.1], () => ({
+    botPosition: { x: 100.7, y: 64, z: 100.5 },
+  }));
+  expect(await run()).toContain("我周围 24 格内有敌对生物");
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.events.at(-1)).toMatchObject({ botBand: "inner", campBand: "near" });
+});
+it("honours an abort during a probe without waiting for a permit", async () => {
+  const abort = new AbortController();
+  const { run, ctx, ask, data } = dawnWatch([32, 30], (i) => {
+    if (i) abort.abort();
+    return {};
+  });
+  ctx.signal = abort.signal;
+  expect(await run()).toContain("中止");
+  expect(ask).not.toHaveBeenCalled();
+  expect(data.moves).toEqual([]);
+  expect(data.cuts).toBe(0);
+});
+
+it("records an approach in the outer band without holding the original permit check", async () => {
+  const { run, ask, data } = dawnWatch([39, 35]);
+  data.breakObserver = false;
+  await run();
+  expect(ask).toHaveBeenCalledOnce();
+  expect(data.events[1]).toMatchObject({
+    watchPhase: "consent",
+    campBand: "far",
+    motion: "closing",
+  });
+});
+
+function diagonalSurvey(swap = false) {
+  const { ctx, minecraft, data, ask, kit, bot } = scenario();
+  const at = (x: number, z: number) => (swap ? { x: z, y: 64, z: x } : { x, y: 64, z });
+  const c = at(100, 100);
+  const site = { ...at(60, 80), width: 15, depth: 16 };
+  Object.assign(bot, at(94.5, 101.5));
+  data.time = 10500;
+  const night = new HouseNight(
+    { ready: true, protects: async () => true } as unknown as HouseShelter,
+    kit as unknown as HouseWoodTools,
+    () => true,
+  );
+  const disclosure = campDisclosure("raise", c);
+  Object.assign(ctx.taskController, {
+    current: () => ({ disclosure }),
+    budgetSnapshot: () => ({ limits: disclosure.limits, horizontalTravel: data.travel }),
+  });
+  const probe = vi.fn(async (a: Vec3, b: Vec3) =>
+    b.x === c.x && b.z === c.z
+      ? [a, ...[95, 96, 97, 98, 99, 100].map((x) => at(x, 100))]
+      : "blocked",
+  );
+  // Only this pad has a full set of six natural supports. The route
+  // itself remains dry. The diagonal corners are (94,100) and (95,101).
+  const natural = (p: Vec3) =>
+    Math.abs(p.x - 100) + Math.abs(p.z - 100) <= 1 || (p.x === 100 && p.z === 102);
+  Object.assign(minecraft, {
+    probeDryPath: probe,
+    journeyCell: (p: Vec3) => ({
+      name: p.y === 63 ? (natural(p) ? "stone" : "bricks") : "air",
+      ground: p.y === 63,
+      clear: p.y > 63,
+      sky: 15,
+    }),
+  });
+  const hostiles = [{ entityId: 9, kind: "skeleton", position: at(77.6, 83.6) }];
+  const plan = async (change: Partial<WorldSnapshot> = {}) =>
+    night.plan(ctx, { ...(await ctx.minecraft.snapshot("Owner")), ...change }, site, 0);
+  return { at, hostiles, plan, night, data, probe, run: () => night.execute(ctx, site, ask) };
+}
+
+it.each([false, true])(
+  "rejects a hostile beside one diagonal corner, transpose=%s",
+  async (swap) => {
+    const f = diagonalSurvey(swap);
+    await f.plan({ nearbyHostiles: f.hostiles });
+    expect(f.probe).toHaveBeenCalledOnce();
+    expect(f.data.events.at(-1)).toMatchObject({
+      diagonalStep: 1,
+      campResult: "no_site_by_sunset",
+    });
+    expect(f.night.disclosure).toBeUndefined();
+  },
+);
+
+it.each(["owner", "spawn"])("checks the %s exclusion at the diagonal corner", async (kind) => {
+  const f = diagonalSurvey();
+  await f.plan(
+    kind === "owner" ? { ownerPosition: f.at(77.5, 83.5) } : { worldSpawn: f.at(83, 89) },
+  );
+  expect(f.data.events.at(-1)).toMatchObject({ diagonalStep: 1, campResult: "no_site_by_sunset" });
+});
+
+it("rechecks a previously clear corner after move preparation, before dispatch", async () => {
+  const f = diagonalSurvey();
+  await f.plan();
+  expect(f.data.events.at(-1)).toMatchObject({ campResult: "selected" });
+  f.data.change = { nearbyHostiles: f.hostiles };
+  await f.run();
+  expect(f.probe).toHaveBeenCalledTimes(2);
+  expect(f.data.travel).toBeGreaterThan(0);
+  expect(f.data.moves).toHaveLength(0);
+  expect(f.data.cuts).toBe(0);
+});
+
+it("returns to the centre instead of walking to an empty neighbour of a diagonal drop", async () => {
+  const { data, run, notes } = scenario(1, false, true);
+  data.loose = { x: 98.67, y: 64, z: 101.25 };
+  data.collectAt = west;
+  await run();
+  expect(data.moves).toEqual([side, centre]);
+  expect(data.stock).toBe(98);
+  expect(notes.at(-1)?.event).toBe("stopped");
+});
+
+it("never renews the same loose ticket after a completed round trip interrupted at camp", async () => {
+  const { data, run, notes, minecraft } = scenario(8, true, true);
+  const take = minecraft.snapshot;
+  Object.assign(minecraft, {
+    snapshot: async () => {
+      const w = await take();
+      if (data.moves.length >= 2)
+        return {
+          ...w,
+          nearbyHostiles: [
+            {
+              entityId: 8123,
+              kind: "skeleton",
+              position: { ...w.botPosition, x: w.botPosition.x + 10 },
+            },
+          ],
+        };
+      return w;
+    },
+  });
+  await run();
+  expect(data.moves).toEqual([{ x: 100, y: 64, z: 101 }, centre]);
+  expect(data.cuts).toBe(0);
+  expect(notes.at(-1)?.event).toBe("stopped");
+  expect(notes.some((v) => v.event === "checkpoint")).toBe(false);
+  expect(data.disposed).toBe(1);
+});

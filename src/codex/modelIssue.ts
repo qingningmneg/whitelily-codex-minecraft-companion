@@ -19,6 +19,8 @@ export const modelIssueSchema = z
       "service",
       "request",
       "invalid",
+      "local_order",
+      "local_limit",
       "stopped",
       "unavailable",
     ]),
@@ -125,6 +127,8 @@ export function gameModelNotice(issue: ModelIssue, paused: boolean): string {
     service: " 服务端出错，请稍后重试。",
     request: " 未接受这次请求，请检查模型设置。",
     invalid: " 回复格式异常，请重试。",
+    local_order: " 的请求顺序有误，白百合已停止处理这条指令。请重新发送。",
+    local_limit: " 的本轮请求次数已达上限。请把剩余任务分步发送。",
     stopped: local
       ? " 推理进程已停止，请检查本机资源并重启白百合。"
       : " 服务已断开，请检查登录状态。",

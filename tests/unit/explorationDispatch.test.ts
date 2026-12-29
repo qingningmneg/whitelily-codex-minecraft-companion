@@ -32,6 +32,25 @@ describe("local corridor dispatch", () => {
     await executor.execute(model, { spawn: a, owner: a });
     expect(move).toHaveBeenLastCalledWith(b, expect.any(AbortSignal));
   });
+  it("forwards only a fenced approach veto with its private ordinary corridor", async () => {
+    const { move, executor } = fixture();
+    const action = { kind: "move_to" as const, position: b };
+    const context = { spawn: a, owner: a };
+    const timberApproachSafe = vi.fn(() => true);
+    const fence = { isLive: () => true, timberApproachSafe };
+    await executor.execute(action, context, { ...fence, corridor: [a, b] });
+    expect(move).toHaveBeenLastCalledWith(
+      b,
+      expect.any(AbortSignal),
+      [a, b],
+      undefined,
+      timberApproachSafe,
+    );
+    await executor.execute(action, context, fence);
+    expect(move).toHaveBeenLastCalledWith(b, expect.any(AbortSignal));
+    await executor.execute(action, context, { ...fence, corridor: [a, b], isLive: () => false });
+    expect(move).toHaveBeenCalledTimes(2);
+  });
   it("refuses a revoked local corridor", async () => {
     const { move, executor } = fixture();
     expect(

@@ -723,6 +723,14 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
       });
     }
   };
+  const blockObservationIsFresh = (token: TrustedObservationToken) => () => {
+    try {
+      assertTrustedObservation(token, "world changed during block report");
+      return true;
+    } catch {
+      return false;
+    }
+  };
   const observeSnapshot = (
     snapshot: WorldSnapshot,
     token: TrustedObservationToken,
@@ -781,6 +789,17 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
     const result = dependencies.budget.consumeQueueControl(lease);
     if (!result.ok) return errorResult(result.reason);
     beginObservationEpoch(lease);
+    return undefined;
+  };
+  // Charge the admitted call first. A mismatch produces neither a game request
+  // nor an observation. Only the model may issue a corrected call under this lease.
+  const checkBlockFilter = (lease: string, names?: readonly string[]): ToolResult | undefined => {
+    const expected = dependencies.budget.queryBlockFilter(lease);
+    if (expected && (names?.length !== 1 || canonicalIdentifier(names[0]!) !== expected)) {
+      return errorResult(
+        `BLOCK_QUERY_MISMATCH: 本次只查 ${expected}，尚未执行查询。请按当前原话核对种类与距离，在剩余额度内重新选择参数。之前的结果不能证明本次有无。`,
+      );
+    }
     return undefined;
   };
   const checkLease = (
@@ -1427,7 +1446,7 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
     },
     minecraft_find_block: {
       description:
-        "Find one loaded block by its exact Minecraft identifier within maxDistance from the exact current bot position. An incomplete search error is not proof of absence; use a bounded plural query for truncated coverage.",
+        "Find one loaded block by its exact Minecraft identifier within maxDistance from the exact current bot position. Use the bare registry name for vanilla blocks, with no category prefix. An incomplete search error is not proof of absence; use a bounded plural query for truncated coverage.",
       schema: z
         .object({
           blockName: identifier,
@@ -1446,6 +1465,8 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
       }): Promise<ToolResult> => {
         const exhausted = consume("find_block", lease);
         if (exhausted) return exhausted;
+        const mismatch = checkBlockFilter(lease, [blockName]);
+        if (mismatch) return mismatch;
         try {
           const observation = captureTrustedObservation();
           const snapshot = await takeSnapshot(observation);
@@ -1456,7 +1477,16 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
             maxDistance,
           );
           assertTrustedObservation(observation, "world changed during block observation");
-          if (rawPosition === null) return { text: stringify({ position: null }) };
+          if (rawPosition === null) {
+            reportQuery(
+              "minecraft_find_block",
+              { blockName, maxDistance },
+              { position: null },
+              lease,
+              blockObservationIsFresh(observation),
+            );
+            return { text: stringify({ position: null }) };
+          }
           const position = parseStrictPosition(rawPosition);
           if (!position || !positionIsWithinDistance(position, snapshot.botPosition, maxDistance)) {
             return errorResult("trusted block search is unavailable");
@@ -1465,6 +1495,13 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
             [{ name: canonicalBlockName, position, properties: {} }],
             observation,
             "world changed during block observation",
+          );
+          reportQuery(
+            "minecraft_find_block",
+            { blockName, maxDistance },
+            { position },
+            lease,
+            blockObservationIsFresh(observation),
           );
           return { text: stringify({ position }) };
         } catch (error) {
@@ -1513,7 +1550,13 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
           const farmObservationScheduled =
             block !== null && scheduleImmatureWheatObservations([block]);
           assertTrustedObservation(observation, "world changed during block observation");
-          reportQuery("minecraft_inspect_block", {}, { block }, lease);
+          reportQuery(
+            "minecraft_inspect_block",
+            {},
+            { block },
+            lease,
+            blockObservationIsFresh(observation),
+          );
           return {
             text: stringify({
               block,
@@ -1527,12 +1570,14 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
     },
     minecraft_find_blocks: {
       description:
-        "Find 1 to 32 loaded blocks by 1 to 8 exact identifiers or one supported narrow tag. maxDistance is three-dimensional Euclidean distance from the exact current bot position. truncated:true means candidate coverage is incomplete, even if blocks is empty; it is not proof of absence. No unloaded chunks are read.",
+        "Find 1 to 32 loaded blocks by 1 to 8 exact identifiers or one supported narrow tag. For vanilla names use bare registry IDs. Colours are part of the ID (e.g. red_concrete), never a namespace. maxDistance is three-dimensional Euclidean distance from the exact current bot position. truncated:true means candidate coverage is incomplete, even if blocks is empty; it is not proof of absence. No unloaded chunks are read.",
       schema: findBlocksSchema,
       execute: async (input: z.infer<typeof findBlocksSchema>): Promise<ToolResult> => {
         const { maxDistance, maxResults, turnLease: lease } = input;
         const exhausted = consume("find_blocks", lease);
         if (exhausted) return exhausted;
+        const mismatch = checkBlockFilter(lease, "names" in input ? input.names : undefined);
+        if (mismatch) return mismatch;
         const query =
           "names" in input
             ? { names: input.names.map(canonicalIdentifier), maxDistance, maxResults }
@@ -1572,7 +1617,13 @@ export function createToolRegistry(dependencies: ToolRegistryDependencies) {
           }
           const farmObservationScheduled = scheduleImmatureWheatObservations(result.blocks);
           assertTrustedObservation(observation, "world changed during block observation");
-          reportQuery("minecraft_find_blocks", input, result, lease);
+          reportQuery(
+            "minecraft_find_blocks",
+            input,
+            result,
+            lease,
+            blockObservationIsFresh(observation),
+          );
           return {
             text: stringify({
               ...result,

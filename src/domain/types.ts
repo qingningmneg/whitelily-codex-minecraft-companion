@@ -11,7 +11,11 @@ export interface WorldSnapshot {
   worldSpawn?: Vec3;
   botYaw?: number;
   botPitch?: number;
+  /** Current pose's eye height above the feet, used to preserve pitch when turning. */
+  botEyeHeight?: number;
   ownerPosition?: Vec3;
+  /** Horizontal heading in Mineflayer radians for the currently tracked owner. */
+  ownerYaw?: number;
   /** Search hint only when the owner is out of sight. Never authorizes follow_owner. */
   ownerLastSeenPosition?: Vec3;
   ownerLastSeenAt?: string;

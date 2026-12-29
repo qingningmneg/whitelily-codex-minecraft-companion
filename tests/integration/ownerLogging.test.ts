@@ -1,13 +1,19 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ActionExecutor } from "../../src/actions/actionExecutor.js";
+import { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
 import {
   loggingActions,
   requestsLogging,
   runOwnerLogging,
+  stemEdgeSupport,
 } from "../../src/companion/ownerLogging.js";
 import { TaskController } from "../../src/companion/taskController.js";
 import type { Vec3 } from "../../src/domain/types.js";
 import { TurnToolBudget } from "../../src/mcp/toolBudget.js";
+import {
+  createWorldSnapshot,
+  loadedHostileWithin,
+} from "../../src/minecraft/mineflayerObservation.js";
 import { FakeMinecraftPort } from "../../src/minecraft/fakeMinecraftPort.js";
 import type { InspectedBlock } from "../../src/minecraft/minecraftPort.js";
 import { horizontal, sameCell } from "../../src/resources/explorationRoute.js";
@@ -119,10 +125,133 @@ function setup(
     safetyContextProvider: async () => ({ ...safety, botPosition: mc.world.botPosition }),
   };
   const run = (text = command) => runOwnerLogging(text, ctx, async () => "allowed");
-  return { mc, run, tree, put, move, dig, probe, see, inspect, ctx, abort, safety };
+  return {
+    mc,
+    run,
+    tree,
+    put,
+    move,
+    dig,
+    probe,
+    see,
+    inspect,
+    ctx,
+    abort,
+    safety,
+    get: (p: Vec3) => map.get(key(p)),
+  };
 }
 
 describe("one owner-directed tree", () => {
+  it("locates only a unique positive-width contact under a log above the cleared stem", () => {
+    const base = { x: -4, y: 63, z: 7 };
+    const leaf = { x: -5, y: 66, z: 7 };
+    const pos = { x: -3.9375, y: 67, z: 7.125 };
+    expect(stemEdgeSupport(base, pos, [leaf])).toBe(leaf);
+    expect(stemEdgeSupport(base, pos, [])).toBeUndefined();
+    for (const change of [{ x: -3.875 }, { z: 7.0625 }, { x: -4.5 }, { y: 67.01 }, { y: 64 }])
+      expect(stemEdgeSupport(base, { ...pos, ...change }, [leaf])).toBeUndefined();
+  });
+
+  it.each([
+    "collect",
+    "deny",
+    "gone",
+    "moving",
+    "unrelated",
+    "duplicate",
+    "wet",
+    "crowded",
+    "unconfirmed",
+    "threat",
+  ] as const)("requires an independent leaf grant for a witnessed rim drop: %s", async (reason) => {
+    const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 });
+    f.tree(root, 6, "oak");
+    const support = { x: root.x - 1, y: root.y + 3, z: root.z };
+    const leaf = "oak_leaves";
+    const properties = { persistent: false, distance: 1, waterlogged: false };
+    f.put(support, leaf, properties);
+    const { world } = f.mc;
+    Object.assign(world, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: [],
+      weather: "clear",
+      timeOfDay: 3500,
+      worldSpawn: f.safety.spawn,
+      botPosition: { x: 4.5, y: 64, z: 0.5 },
+      ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+      inventorySummary: [],
+    });
+    f.safety.owner = world.ownerPosition!;
+    const position = { x: root.x + 0.08, y: root.y + 4, z: root.z + 0.125 };
+    let live = false,
+      got = false,
+      approved = false;
+    const item = { id: 37, position };
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: () => world,
+      currentDroppedLogs: () => (live ? [item] : []),
+      watchLogDrop: (p: Vec3) => {
+        const valid = reason !== "unrelated" && (reason === "duplicate" || p.y === 69);
+        return {
+          matches: (id: number) => valid && id === item.id && live,
+          liveDrop: () => (valid && live ? item : undefined),
+          collected: (id: number) => valid && id === item.id && got && reason !== "unconfirmed",
+          removed: () => {},
+          dispose: () => {},
+        };
+      },
+    });
+    f.see.mockImplementation((p) => p.y <= 65 || Math.floor(world.botPosition.x) === root.x);
+    const original = f.dig.getMockImplementation()!;
+    f.dig.mockImplementation(async (p, n, s) => {
+      if (n === leaf) {
+        expect(approved).toBe(true);
+        f.put(p, "air");
+        live = false;
+        got = true;
+        world.inventorySummary.push({ name: "oak_log", count: 1 });
+      } else if (p.y === 69) {
+        f.put(p, "air");
+        live = true;
+        f.put(support, leaf, { ...properties, distance: 7, waterlogged: reason === "wet" });
+      } else await original(p, n, s);
+    });
+    const result = await runOwnerLogging(
+      "砍一棵橡树",
+      { ...f.ctx, timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 } },
+      async (targets) => {
+        if (targets[0]?.blockName === leaf) {
+          expect(targets).toEqual([{ position: support, blockName: leaf }]);
+          if (reason === "deny") return "denied";
+          if (reason === "gone") live = false;
+          if (reason === "moving") position.x += 0.03;
+          if (reason === "crowded")
+            world.nearbyEntities = [{ id: 92, kind: "player", position: world.botPosition }];
+          if (reason === "threat")
+            world.nearbyHostiles = [
+              { entityId: 98, kind: "skeleton", position: world.botPosition },
+            ];
+          approved = true;
+        }
+        return "allowed";
+      },
+    );
+    expect(
+      f.dig.mock.calls.filter(([, n]) => n === "oak_log"),
+      result.reply,
+    ).toHaveLength(6);
+    expect(
+      f.dig.mock.calls.filter(([, n]) => n === leaf),
+      result.reply,
+    ).toHaveLength(["collect", "unconfirmed"].includes(reason) ? 1 : 0);
+    expect(result.status, result.reply).toBe(reason === "collect" ? "completed" : "stopped");
+  });
   it.each([
     command,
     "帮我砍一棵我旁边的树",
@@ -643,5 +772,1087 @@ describe("one owner-directed tree", () => {
     });
     expect((await f.run()).status).toBe("stopped");
     expect(f.dig).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("construction timber selection before approval", () => {
+  it.each([
+    [80, 60, false, 12],
+    [128, 8, false, 8],
+    [128, 7, false, 0],
+    [80, 60, true, 0],
+  ] as const)(
+    "stages walking without telemetry (calls %i, travel %i, withdrawn %s)",
+    async (maxToolCalls, maxHorizontalTravel, withdrawn, steps) => {
+      const f = setup({ maxToolCalls, maxHorizontalTravel, maxBlockChanges: 14 }, [
+        ...loggingActions,
+        "equip_item",
+      ]);
+      f.tree({ ...root, x: -13 }, 6, "oak");
+      Object.assign(f.mc.world, {
+        health: 20,
+        food: 20,
+        nearbyHostiles: [],
+        weather: "clear",
+        timeOfDay: 1800,
+        worldSpawn: f.safety.spawn,
+      });
+      Object.assign(f.mc, {
+        journeyCell: (p: Vec3) => {
+          const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+        },
+        woodenAxeUses: () => ({ count: 1, remaining: 59, held: 59 }),
+      });
+      const woodTools = new HouseWoodTools(async () => false, f.ctx.isCurrent, vi.fn());
+      vi.spyOn(woodTools, "ready", "get").mockReturnValue(true);
+      vi.spyOn(woodTools, "remaining", "get").mockReturnValue(59);
+      const approve = vi.fn(async () => "denied" as const);
+      const stillApproved = vi.fn(async () => !withdrawn).mockResolvedValueOnce(true);
+      const result = await runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          woodTools,
+          stillApproved,
+          timberSite: { x: -40, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+        },
+        approve,
+      );
+      expect(result.status).toBe("stopped");
+      expect(f.move, result.reply).toHaveBeenCalledTimes(Math.ceil(steps / 8));
+      expect(f.mc.world.botPosition.x).toBe(0.5 - steps);
+      expect(approve).not.toHaveBeenCalled();
+      expect(f.dig).not.toHaveBeenCalled();
+      const audit = f.ctx.taskController.budgetSnapshot();
+      expect(audit).toMatchObject({ horizontalTravel: steps, blockChanges: 0 });
+      expect(audit.toolCalls).toBeLessThanOrEqual(maxToolCalls);
+      if (steps) expect(result.reply).toMatch(/本段.*还没有动树.*继续建造/u);
+      else expect(result.reply).toContain(withdrawn ? "已关闭" : "额度不足");
+    },
+  );
+
+  it.each([39, 40])(
+    "charges the local ring at the 128-call boundary after %i reads",
+    async (used) => {
+      const f = setup({ maxToolCalls: 128, maxHorizontalTravel: 60, maxBlockChanges: 14 }, [
+        ...loggingActions,
+        "equip_item",
+      ]);
+      f.tree({ ...root, x: -13 }, 6, "oak");
+      Object.assign(f.mc.world, {
+        health: 20,
+        food: 20,
+        nearbyHostiles: [],
+        weather: "clear",
+        timeOfDay: 1800,
+        worldSpawn: f.safety.spawn,
+      });
+      Object.assign(f.mc, {
+        journeyCell: (p: Vec3) => {
+          const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+        },
+        woodenAxeUses: () => ({ count: 1, remaining: 59, held: 59 }),
+      });
+      const woodTools = new HouseWoodTools(async () => false, f.ctx.isCurrent, vi.fn());
+      vi.spyOn(woodTools, "ready", "get").mockReturnValue(true);
+      vi.spyOn(woodTools, "remaining", "get").mockReturnValue(59);
+      const { budget, taskLease } = f.ctx;
+      const prior = budget.begin(taskLease, { allowedActions: ["get_state"] });
+      for (let i = 0; i < used; i++) expect(budget.consume("get_state", prior).ok).toBe(true);
+      budget.end();
+      const approve = vi.fn(async () => "denied" as const);
+      // Opening snapshot + ring + two legs + six-log reserve = 2 + 4 + 83.
+      // Keep the 250 ms search refresh independent of machine load.
+      const now = vi.spyOn(performance, "now").mockReturnValue(1000);
+      try {
+        const result = await runOwnerLogging(
+          "砍一棵橡树",
+          {
+            ...f.ctx,
+            woodTools,
+            stillApproved: async () => true,
+            timberSite: { x: -40, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+          },
+          approve,
+        );
+        expect(f.move, result.reply).toHaveBeenCalledTimes(2);
+        expect(approve, result.reply).toHaveBeenCalledTimes(used === 39 ? 1 : 0);
+        expect(result.reply).toContain(used === 39 ? "已取消" : "还没有动树");
+        expect(f.dig).not.toHaveBeenCalled();
+        expect(f.ctx.taskController.budgetSnapshot().toolCalls).toBeLessThanOrEqual(128);
+      } finally {
+        now.mockRestore();
+      }
+    },
+  );
+
+  it.each(["preferred", "failed crown", "throwing trace", "exact pair"] as const)(
+    "keeps the original first-ring ranks and respects denial with %s",
+    async (mode) => {
+      const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 }, [
+        ...loggingActions,
+        "equip_item",
+      ]);
+      const second = { ...root, x: 3 };
+      f.tree(root, 6, "oak");
+      f.tree(second, 5, "oak");
+      if (mode === "failed crown")
+        f.put(offset(second, 5), "oak_leaves", { persistent: true, distance: "1" });
+      const { world } = f.mc;
+      Object.assign(world, {
+        health: 20,
+        food: 20,
+        nearbyHostiles: [],
+        weather: "clear",
+        timeOfDay: 1800,
+        worldSpawn: f.safety.spawn,
+        // Both trunks share a stand, slightly closer to the first.
+        botPosition: { x: 4.7, y: 64, z: 0.5 },
+        ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+        inventorySummary: [],
+      });
+      f.safety.owner = world.ownerPosition!;
+      Object.assign(f.mc, {
+        journeyCell: (p: Vec3) => {
+          const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+        },
+        campSafetySnapshot: () => world,
+        woodenAxeUses: () => ({ count: 1, remaining: 59, held: 59 }),
+      });
+      const woodTools = new HouseWoodTools(async () => false, f.ctx.isCurrent, vi.fn());
+      vi.spyOn(woodTools, "ready", "get").mockReturnValue(true);
+      vi.spyOn(woodTools, "remaining", "get").mockReturnValue(59);
+      const preferTimberRoot = vi.fn((_world: unknown, roots: readonly Vec3[]) => roots[1]);
+      const order: string[] = [];
+      const trace = vi.fn((event: string, _fields: Record<string, unknown>) => {
+        if (event !== "timber_selection") return;
+        order.push(event);
+        if (mode === "throwing trace") throw Error("observer unavailable");
+      });
+      const approve = vi.fn(async () => {
+        order.push("approval");
+        return "denied" as const;
+      });
+      const result = await runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          woodTools,
+          timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+          ...(mode === "exact pair" ? { timberGoal: 11 } : {}),
+          preferTimberRoot,
+          trace,
+        },
+        approve,
+      );
+      // Refusal must precede the approval-time log query. The failed crown
+      // below still has to be inspected, even without an SDK leaf search.
+      expect(f.mc.findBlocks).not.toHaveBeenCalled();
+      const first = mode === "failed crown" || mode === "exact pair";
+      expect(approve, result.reply).toHaveBeenCalledTimes(1);
+      expect(approve).toHaveBeenCalledWith(
+        Array.from({ length: first ? 6 : 5 }, (_, y) => ({
+          position: offset(first ? root : second, y),
+          blockName: "oak_log",
+        })),
+      );
+      if (mode === "exact pair") {
+        expect(preferTimberRoot).not.toHaveBeenCalled();
+        expect(order).toEqual(["approval"]);
+      } else {
+        expect(preferTimberRoot).toHaveBeenCalledTimes(1);
+        expect(preferTimberRoot.mock.calls[0]![1]).toEqual([root, second]);
+        if (mode === "failed crown")
+          expect(f.inspect.mock.calls.map(([p]) => p)).toContainEqual(offset(second, 5));
+        expect(order).toEqual(["timber_selection", "approval"]);
+        expect(trace).toHaveBeenCalledWith(
+          "timber_selection",
+          expect.objectContaining({
+            shortRoots: 2,
+            preferredRank: 2,
+            submittedRank: first ? 1 : 2,
+          }),
+        );
+      }
+      expect(result.status).toBe("stopped");
+      expect(result.reply).toContain("已取消");
+      expect(f.dig).not.toHaveBeenCalled();
+    },
+  );
+});
+
+describe("construction timber interruptions with an approved tree", () => {
+  it.each(["inside", "outside", "ordinary", "withdrawn"] as const)(
+    "checks the hazard radius after the third cut: %s",
+    async (mode) => {
+      const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 });
+      f.tree(root, 6, "oak");
+      const { world } = f.mc;
+      Object.assign(world, {
+        health: 20,
+        food: 20,
+        nearbyHostiles: [],
+        weather: "clear",
+        timeOfDay: 1800,
+        worldSpawn: f.safety.spawn,
+        botPosition: { x: 4.5, y: 64, z: 0.5 },
+        ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+        inventorySummary: [],
+      });
+      f.safety.owner = world.ownerPosition!;
+      Object.assign(f.mc, {
+        journeyCell: (p: Vec3) => {
+          const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+        },
+        campSafetySnapshot: () => world,
+      });
+      f.see.mockImplementation((p) => p.y <= 65 || Math.floor(world.botPosition.x) === root.x);
+      // Use an off-centre stance on the cleared trunk.
+      const feet = {
+        x: root.x + 0.5,
+        y: 64,
+        z: root.z + 0.375,
+      };
+      const outside = mode === "outside" || mode === "withdrawn";
+      const position = {
+        x: feet.x - 12,
+        y: feet.y - 6,
+        z: feet.z + (outside ? 21 : 18),
+      };
+      const original = f.dig.getMockImplementation()!;
+      f.dig.mockImplementation(async (p, n, s) => {
+        await original(p, n, s);
+        if (f.dig.mock.calls.length !== 3) return;
+        expect(world.botPosition).toEqual({ x: 5.5, y: 64, z: 0.5 });
+        world.botPosition = feet;
+        world.nearbyHostiles = [{ entityId: 47, kind: "creeper", position }];
+      });
+      const danger = vi.fn();
+      const consent = vi.fn(async () => "allowed" as const);
+      const stillApproved = vi.fn(async () => mode !== "withdrawn" || f.dig.mock.calls.length < 3);
+      const result = await runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          stillApproved,
+          onTimberHazard: danger,
+          ...(mode === "ordinary"
+            ? {}
+            : { timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 } }),
+        },
+        consent,
+      );
+      const searches = vi.mocked(f.mc.findBlocks).mock.calls.map(([q]) => q);
+      expect(searches.some((q) => q.names?.includes("oak_leaves"))).toBe(mode === "ordinary");
+      expect(searches.at(-1)).toMatchObject({ names: ["oak_log"], maxDistance: 8 });
+      expect(f.inspect.mock.calls.map(([p]) => p)).toContainEqual(offset(root, 6));
+      const stop = mode === "inside" || mode === "withdrawn";
+      expect(consent).toHaveBeenCalledTimes(1);
+      expect(result.status, result.reply).toBe(stop ? "stopped" : "completed");
+      expect(f.dig.mock.calls.map(([p]) => p.y)).toEqual(
+        stop ? [65, 64, 66] : [65, 64, 66, 67, 68, 69],
+      );
+      expect(world.inventorySummary).toHaveLength(stop ? 3 : 6);
+      if (stop) {
+        expect(f.get(offset(root, 3))?.name).toBe("oak_log");
+        expect(f.move).toHaveBeenCalledTimes(1);
+        expect(result.reply).toContain(mode === "withdrawn" ? "已关闭" : "敌对生物");
+      }
+      if (mode === "inside") {
+        expect(danger).toHaveBeenCalledWith(expect.objectContaining({ radius: 24 }));
+      } else expect(danger).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [1, 22.6, 0, true],
+    [2, 18.9, 0, true],
+    [2, 24, 0, true],
+    [2, 24.1, 0, false],
+    [2, 19, -10, true],
+    [2, 22, -10, false],
+  ] as const)("after cut %i a hostile at %f, dy %i, stop %s", async (cut, range, dy, stop) => {
+    const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 });
+    f.tree(root, 6, "oak");
+    const { world } = f.mc;
+    Object.assign(world, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: [],
+      weather: "clear",
+      timeOfDay: 1800,
+      worldSpawn: f.safety.spawn,
+      botPosition: { x: 4.5, y: 64, z: 0.5 },
+      ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+      inventorySummary: [],
+    });
+    f.safety.owner = world.ownerPosition!;
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: () => world,
+    });
+    f.see.mockImplementation((p) => p.y <= 65 || Math.floor(world.botPosition.x) === root.x);
+    const original = f.dig.getMockImplementation()!;
+    f.dig.mockImplementation(async (p, n, s) => {
+      await original(p, n, s);
+      if (f.dig.mock.calls.length === cut)
+        world.nearbyHostiles = [
+          { entityId: 19, kind: "zombie", position: { x: 4.5 - range, y: 64 + dy, z: 0.5 } },
+        ];
+    });
+    const danger = vi.fn();
+    const consent = vi.fn(async () => "allowed" as const);
+    const result = await runOwnerLogging(
+      "砍一棵橡树",
+      {
+        ...f.ctx,
+        onTimberHazard: danger,
+        timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+      },
+      consent,
+    );
+    expect(consent).toHaveBeenCalledTimes(1);
+    expect(result.status, result.reply).toBe(stop ? "stopped" : "completed");
+    expect(f.dig, result.reply).toHaveBeenCalledTimes(stop ? cut : 6);
+    expect(world.inventorySummary).toHaveLength(stop ? cut : 6);
+    if (stop) {
+      expect(f.move).not.toHaveBeenCalled();
+      expect(result.reply).toContain("敌对生物");
+      expect(danger).toHaveBeenCalledWith(expect.objectContaining({ radius: 24 }));
+    } else expect(danger).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["before final read", "after final read", "still pending", "unavailable"] as const)(
+  "a tree hazard interrupts a second pickup (%s)",
+  async (arrival) => {
+    const { prepareHouseTimber, timberActions } =
+      await import("../../src/companion/houseTimber.js");
+    const f = setup(
+      { maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 },
+      timberActions,
+    );
+    f.tree(root, 5, "oak");
+    const w = f.mc.world;
+    Object.assign(w, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: [],
+      weather: "clear",
+      timeOfDay: 5100,
+      worldSpawn: f.safety.spawn,
+      botPosition: { x: 4.5, y: 64, z: 0.5 },
+      ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+      inventorySummary: [64, 64, 34].map((count) => ({ name: "oak_log", count })),
+    });
+    f.safety.owner = w.ownerPosition!;
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: () => w,
+    });
+    f.see.mockImplementation((p) => p.y <= 65 || Math.floor(w.botPosition.x) === root.x);
+    const cut = f.dig.getMockImplementation()!;
+    f.dig.mockImplementation(async (p, name, signal) => {
+      await cut(p, name, signal);
+      // Fake port normally credits inventory on every cut. Withhold only the second log.
+      if (f.dig.mock.calls.length === 2) w.inventorySummary.pop();
+    });
+    const move = f.move.getMockImplementation()!;
+    f.move.mockImplementation(async (...args) => {
+      await move(...args);
+      if (f.dig.mock.calls.length === 2)
+        w.nearbyHostiles = [
+          { entityId: 19, kind: "zombie", position: { x: -13.5, y: 64, z: 0.5 } },
+        ];
+    });
+    const credit = () => w.inventorySummary.push({ name: "oak_log", count: 1 });
+    const danger = vi.fn(() => {
+      if (arrival === "before final read") credit();
+    });
+    let readsAfterStop = 0;
+    const snap = f.mc.snapshot.bind(f.mc);
+    vi.spyOn(f.mc, "snapshot").mockImplementation(async (owner) => {
+      const snapshot = await snap(owner);
+      if (danger.mock.calls.length) readsAfterStop++;
+      if (readsAfterStop && arrival === "unavailable") throw Error("inventory unavailable");
+      return snapshot;
+    });
+    const confirm = vi.fn(async () => "allowed" as const);
+    // Use a log-only plan to isolate the inventory calculation.
+    const blocks = Array.from({ length: 249 }, (_, i) => ({
+      x: i % 15,
+      z: Math.floor(i / 15) % 16,
+      y: Math.floor(i / 240),
+      block: "oak_log",
+    }));
+    const reply = await prepareHouseTimber(
+      f.ctx,
+      { x: -25, y: 64, z: 0 },
+      blocks,
+      { confirm, stillApproved: async () => true, onTimberHazard: danger },
+      async () => {},
+    );
+    // The report is already frozen when the server credits the second item.
+    if (arrival === "after final read") credit();
+    expect(w.inventorySummary.reduce((n, s) => n + s.count, 0)).toBe(
+      arrival === "still pending" || arrival === "unavailable" ? 163 : 164,
+    );
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(f.dig.mock.calls.map(([p]) => p.y)).toEqual([65, 64]);
+    expect(f.move).toHaveBeenCalledTimes(1);
+    expect(danger).toHaveBeenCalledTimes(1);
+    expect(readsAfterStop).toBeLessThanOrEqual(1);
+    expect(reply).toMatch(/敌对生物.*停止砍树/u);
+    expect(reply).toMatch(/砍下\s*2/u);
+    expect(reply).not.toMatch(/背包现有\s*163|还需采集\s*86/u);
+    if (arrival !== "before final read") {
+      expect(reply).toMatch(
+        /(?:当时|截至|停砍时|停下时|最后一次|至少|暂|待核|待复|尚未|还没|未确认|再核|复核)/u,
+      );
+      expect(reply).not.toMatch(/新增\s*2|164|还需采集\s*85/u);
+    }
+  },
+);
+
+it.each(["before approach", "at tree"] as const)(
+  "does not ask for a construction cut when a creeper is within the work radius %s",
+  async (when) => {
+    const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 });
+    f.tree(root, 6, "oak");
+    const { world } = f.mc;
+    const threat = { entityId: 91, kind: "creeper", position: { x: 26.5, y: 64, z: 0.5 } };
+    Object.assign(world, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: when === "before approach" ? [threat] : [],
+      weather: "clear",
+      timeOfDay: 4100,
+      worldSpawn: f.safety.spawn,
+      botPosition: { x: 0.5, y: 64, z: 0.5 },
+      ownerPosition: { x: -25.5, y: 64, z: 0.5 },
+      inventorySummary: [],
+    });
+    f.safety.owner = world.ownerPosition!;
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: () => world,
+    });
+    const move = f.move.getMockImplementation()!;
+    f.move.mockImplementation(async (p, s) => {
+      await move(p, s);
+      world.nearbyHostiles = [threat];
+    });
+    const approve = vi.fn(async () => "allowed" as const);
+    const result = await runOwnerLogging(
+      "砍一棵橡树",
+      {
+        ...f.ctx,
+        timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+      },
+      approve,
+    );
+    expect(result.status, result.reply).toBe("stopped");
+    if (when === "before approach") expect(f.move).not.toHaveBeenCalled();
+    else expect(f.move).toHaveBeenCalled();
+    expect(approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  },
+);
+
+describe("worksite timber checks the full approach and approval sphere", () => {
+  function worksite(maxHorizontalTravel = 60) {
+    const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel });
+    f.tree(root, 6, "oak");
+    const { world } = f.mc;
+    Object.assign(world, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: [],
+      weather: "clear",
+      timeOfDay: 5000,
+      worldSpawn: f.safety.spawn,
+      botPosition: { x: 0.5, y: 64, z: 0.5 },
+      ownerPosition: { x: -25.5, y: 64, z: 0.5 },
+      inventorySummary: [],
+    });
+    f.safety.owner = world.ownerPosition!;
+    const safety = vi.fn(() => world);
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: safety,
+    });
+    const hazard = vi.fn();
+    const approve = vi.fn(async () => "allowed" as const);
+    const run = () =>
+      runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          onTimberHazard: hazard,
+          timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+        },
+        approve,
+      );
+    return { ...f, world, safety, hazard, approve, run };
+  }
+
+  const creeper = (x: number, y: number, z: number) => ({
+    entityId: 91,
+    kind: "creeper",
+    position: { x, y, z },
+  });
+
+  it("separates a budget stop with a rejected tree from a plain budget stop", async () => {
+    const f = worksite(1);
+    f.world.nearbyHostiles = [creeper(16.5, 43, 0.5)];
+    f.tree({ x: -5, y: 64, z: 0 }, 5, "oak");
+    const result = await f.run();
+    expect(result).toMatchObject({ status: "stopped", approachLimitedWithHazard: true });
+    expect(result.approachLimited).toBeUndefined();
+    expect(result.reply).toContain("未开始砍这棵树");
+    expect(f.hazard).not.toHaveBeenCalled();
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("separates a deep hostile near one root from an unverified approach", async () => {
+    const f = worksite();
+    // 21 below ground, outside the bot sphere and inside only the east root sphere.
+    f.world.nearbyHostiles = [creeper(16.5, 43, 0.5)];
+    f.tree({ x: -5, y: 64, z: 0 }, 5, "oak");
+    f.probe.mockResolvedValue("blocked");
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(result.reply).toContain("部分候选树旁发现敌对生物");
+    expect(result.reply).toContain("还无法确认能安全走到");
+    expect(result.reply).not.toMatch(/候选路线附近|我所在的位置|没找到其他安全路线/);
+    expect(f.hazard).toHaveBeenCalledWith(expect.objectContaining({ kind: "tree", radius: 24 }));
+    expect(f.probe).toHaveBeenCalled();
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it.each([0, 1])(
+    "records search rejection history at a stationary budget stop (%i)",
+    async (bit) => {
+      const f = worksite();
+      const trace = vi.fn();
+      Object.assign(f.ctx, { trace });
+      const { taskController, taskLease } = f.ctx;
+      expect(
+        taskController.consume({
+          leaseId: taskLease.id,
+          now: Date.now(),
+          kind: "move_to",
+          horizontalTravel: 59,
+        }).ok,
+      ).toBe(true);
+      if (bit) f.world.nearbyHostiles = [creeper(16.5, 43, 0.5)];
+      f.tree({ x: -5, y: 64, z: 0 }, 5, "oak");
+      const result = await f.run();
+      expect(result.status).toBe("stopped");
+      expect(result.reply).toContain("未开始砍这棵树");
+      expect(trace.mock.calls.filter(([event]) => event === "timber_approach")).toEqual([
+        ["timber_approach", expect.objectContaining({ movedLegs: 0, hadHazardRejection: bit })],
+      ]);
+      expect(f.hazard).not.toHaveBeenCalled();
+      expect(f.move).not.toHaveBeenCalled();
+      expect(f.approve).not.toHaveBeenCalled();
+      expect(f.dig).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["route", creeper(2.5, 40.05, 0.5), "候选路线附近", "我所在的位置"],
+    ["felling", creeper(-14.5, 64, 17.5), "我所在的位置", "候选路线附近"],
+  ] as const)("distinguishes a %s hazard from a root veto", async (kind, mob, seen, absent) => {
+    const f = worksite();
+    f.world.nearbyHostiles = [mob];
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(result.reply).toContain("敌对生物");
+    expect(result.reply).toContain(seen);
+    expect(result.reply).not.toContain(absent);
+    expect(result.reply).not.toContain("候选树旁");
+    expect(f.hazard).toHaveBeenCalledWith(expect.objectContaining({ kind, radius: 24 }));
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("reports both root and route evidence while keeping the nearest point callback", async () => {
+    const f = worksite();
+    f.tree({ x: 8, y: 64, z: 5 }, 5, "oak");
+    f.world.nearbyHostiles = [
+      creeper(2.5, 40.05, 0.5),
+      { ...creeper(19.5, 43, 5.5), entityId: 92 },
+    ];
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(result.reply).toContain("部分候选树旁、部分候选路线附近发现敌对生物");
+    expect(f.hazard).toHaveBeenCalledTimes(1);
+    expect(f.hazard).toHaveBeenCalledWith(expect.objectContaining({ kind: "route" }));
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("does not infer a hostile from failed probes alone", async () => {
+    const f = worksite();
+    f.probe.mockResolvedValue("blocked");
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(result.reply).toContain("没能核实通往树旁的安全干路");
+    expect(result.reply).not.toContain("敌对");
+    expect(f.hazard).not.toHaveBeenCalled();
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it.each([-10, 10])("avoids a tree across a %i-block height difference", async (dy) => {
+    const f = worksite();
+    // 25.08 from the start, 21.02 from the root. The height does not
+    // establish an occluding wall or excuse a hostile in the work sphere.
+    f.world.nearbyHostiles = [creeper(23.5, 64 + dy, 0.5)];
+    const outcome = await f.run();
+    expect(outcome.status).toBe("stopped");
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+    expect(f.hazard).toHaveBeenCalledWith(expect.objectContaining({ radius: 24 }));
+    expect(outcome.reply).toContain("部分候选树旁发现敌对生物");
+    expect(outcome.reply).not.toMatch(/候选路线附近|还无法确认能安全走到|我所在的位置/);
+  });
+
+  it("one nearby hostile cannot mask another within a four-step corridor", async () => {
+    const f = worksite();
+    f.world.nearbyHostiles = [creeper(-14.5, 64, 17.5), creeper(2.5, 40.05, 0.5)];
+    const outcome = await f.run();
+    expect(outcome.status).toBe("stopped");
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it.each(["visible", "outside the entity page"] as const)(
+    "vetoes the approach before moving when the live threat is %s",
+    async (kind) => {
+      const f = worksite();
+      f.safety.mockImplementation(() =>
+        kind === "visible"
+          ? { ...f.world, nearbyHostiles: [creeper(4.5 - 12, 54, 0.5 + 16)] }
+          : paged(f, [{ x: 4.5, y: 40, z: 0.5 }]),
+      );
+      const outcome = await f.run();
+      expect(outcome.status).toBe("stopped");
+      expect(outcome.reply).toContain("24 格");
+      expect(f.safety).toHaveBeenCalled();
+      expect(f.move).not.toHaveBeenCalled();
+      expect(f.approve).not.toHaveBeenCalled();
+      expect(f.dig).not.toHaveBeenCalled();
+    },
+  );
+
+  it("checks the live position immediately before asking, not just on arrival", async () => {
+    const f = worksite();
+    // The earlier departure check must see the original clear scene.
+    f.safety.mockImplementation(() =>
+      f.world.botPosition.x === 4.5
+        ? { ...f.world, nearbyHostiles: [creeper(4.5 - 12, 54, 0.5 + 16)] }
+        : f.world,
+    );
+    const outcome = await f.run();
+    expect(outcome.status).toBe("stopped");
+    expect(f.safety).toHaveBeenCalled();
+    expect(f.move).toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+    expect(outcome.reply).toContain("24 格");
+  });
+
+  it("rechecks the approved site before swinging", async () => {
+    const f = worksite();
+    f.approve.mockImplementation(async () => {
+      f.world.nearbyHostiles = [creeper(23.5, 54, 0.5)];
+      return "allowed" as const;
+    });
+    const outcome = await f.run();
+    expect(outcome.status).toBe("stopped");
+    expect(f.approve).toHaveBeenCalledTimes(1);
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("keeps the full 18-block radius around the owner even at a different level", async () => {
+    const f = worksite();
+    f.world.nearbyHostiles = [creeper(-25.5, 46, 0.5)];
+    const outcome = await f.run();
+    expect(outcome.status).toBe("stopped");
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("a deep mob just beyond both spheres does not veto the proposal", async () => {
+    const f = worksite();
+    f.world.nearbyHostiles = [creeper(5.5, 39.99, 0.5)];
+    await f.run();
+    expect(f.approve).toHaveBeenCalledTimes(1);
+  });
+
+  // Keep the actual snapshot object. Its extra hostile positions are stored
+  // privately by mineflayerObservation and are lost by structuredClone.
+  function paged(f: ReturnType<typeof worksite>, positions: Vec3[]) {
+    const { world } = f;
+    const entities = [
+      ...Array.from({ length: 64 }, (_, i) => ({
+        id: 100 + i,
+        type: "animal",
+        position: { ...world.botPosition, z: 2.5 },
+      })),
+      ...positions.map((position, i) => ({ id: 91 + i, type: "hostile", position })),
+    ];
+    const bot = {
+      entity: { id: 1, type: "player", position: world.botPosition },
+      players: { Owner: { entity: { id: 2, type: "player", position: world.ownerPosition } } },
+      entities,
+      health: 20,
+      food: 20,
+      time: { timeOfDay: 5000 },
+      inventory: { items: () => world.inventorySummary },
+    } as unknown as Parameters<typeof createWorldSnapshot>[0];
+    const result = createWorldSnapshot(bot, "Owner", {
+      worldSpawn: world.worldSpawn!,
+      hostileEntityIds: new Set(positions.map((_, i) => 91 + i)),
+      droppedItemEntityIds: new Set<number>(),
+    });
+    expect(result.nearbyHostiles).toEqual([]);
+    expect(result.nearbyEntities).toHaveLength(64);
+    return result;
+  }
+
+  function pickupSite() {
+    const f = worksite();
+    f.world.botPosition = { x: 4.5, y: 64, z: 0.5 };
+    f.world.inventorySummary.push({ name: "oak_log", count: 12 });
+    f.see.mockImplementation((p) => p.y <= 65 || Math.floor(f.world.botPosition.x) === root.x);
+    return f;
+  }
+
+  it("honours withdrawal between cutting the trunk and taking the pickup step", async () => {
+    const f = pickupSite();
+    const allowed = vi.fn(async () => f.dig.mock.calls.length < 2);
+    Object.assign(f.ctx, { stillApproved: allowed });
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(f.dig).toHaveBeenCalledTimes(2);
+    expect(f.move).not.toHaveBeenCalled();
+    expect(result.reply).toContain("关闭");
+    expect(f.hazard).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "tree",
+    "credited",
+    "failed inventory",
+    "before dispatch",
+    "feet",
+    "owner",
+    "offline",
+    "missing",
+    "cancel",
+    "clear",
+  ] as const)("guards the step into a newly cleared trunk (%s)", async (when) => {
+    const f = pickupSite();
+    const cut = f.dig.getMockImplementation()!;
+    const hidden = { x: 24.95, y: 50, z: 0.5 };
+    f.dig.mockImplementation(async (p, n, signal) => {
+      await cut(p, n, signal);
+      if (f.dig.mock.calls.length !== 2) return;
+      if (when !== "clear") f.world.inventorySummary.pop();
+      if (when === "missing") Object.assign(f.mc, { campSafetySnapshot: undefined });
+      if (when === "before dispatch") f.safety.mockImplementation(() => paged(f, [hidden]));
+    });
+    const checks: boolean[] = [];
+    const snap = vi.spyOn(f.mc, "snapshot");
+    let reads = 0;
+    const step = vi.fn(
+      async (p: Vec3, _: AbortSignal, _c?: Vec3[], _r?: string, safe?: () => boolean) => {
+        if (!safe) throw Error("unguarded pickup");
+        checks.push(safe());
+        if (when === "offline")
+          f.safety.mockImplementationOnce(() => {
+            throw Error("offline");
+          });
+        if (when === "cancel") f.abort.abort();
+        if (when === "credited") f.world.inventorySummary.push({ name: "oak_log", count: 1 });
+        reads = snap.mock.calls.length;
+        if (when === "failed inventory") snap.mockRejectedValueOnce(Error("inventory unavailable"));
+        if (when === "tree" || when === "credited" || when === "failed inventory")
+          f.safety.mockImplementationOnce(() => paged(f, [hidden]));
+        if (when === "owner")
+          f.safety.mockImplementationOnce(() => paged(f, [offset(f.world.ownerPosition!, 18)]));
+        if (when === "feet")
+          f.safety.mockImplementationOnce(() => paged(f, [offset(f.world.botPosition, 24)]));
+        checks.push(safe(), safe());
+        if (checks.includes(false)) throw Error("stopped");
+        f.world.botPosition = { ...p, x: p.x + 0.5, z: p.z + 0.5 };
+      },
+    );
+    Object.assign(f.mc, { moveTo: step });
+    const result = await f.run();
+    const clear = when === "clear";
+    const before = when === "before dispatch" || when === "missing";
+    expect(f.approve).toHaveBeenCalledTimes(1);
+    expect(f.dig, result.reply).toHaveBeenCalledTimes(clear ? 6 : 2);
+    expect(step).toHaveBeenCalledTimes(before ? 0 : 1);
+    expect(checks).toEqual(before ? [] : [true, clear, clear]);
+    expect(result.status, result.reply).toBe(clear ? "completed" : "stopped");
+    if (!before && !clear) expect(snap.mock.calls.length - reads).toBe(when === "cancel" ? 0 : 1);
+    if (["tree", "credited", "failed inventory", "before dispatch", "feet"].includes(when)) {
+      expect(f.hazard).toHaveBeenCalledTimes(1);
+      expect(f.hazard).toHaveBeenCalledWith({
+        kind: when === "feet" ? "felling" : "tree",
+        point: { x: when === "feet" ? 4.5 : 5.5, y: 64, z: 0.5 },
+        radius: 24,
+      });
+      expect(result.reply).toContain("敌对生物");
+      expect(result.reply).toContain(when === "credited" ? "确认新增 2" : "确认新增 1");
+    } else expect(f.hazard).not.toHaveBeenCalled();
+    if (when === "owner") expect(result.reply).toContain("18 格");
+    if (when === "offline" || when === "missing") expect(result.reply).toContain("无法复核");
+    if (when === "cancel") expect(result.reply).toContain("任务已停止");
+  });
+
+  it.each([
+    ["touch", -1.25, 1.625, -1, true],
+    ["outside", -1.25, 1.626, -1, false],
+    ["falling", 0, 0, 0.25, false],
+    ["past edge", -1.25, 1.75, -1, false],
+    ["unwitnessed", 1.75, -1.25, 0, false],
+    ["mirror", 1.75, -1.25, 0, false],
+  ] as const)("keeps the original log footprint (%s)", async (kind, dx, dz, dy, inRange) => {
+    const f = pickupSite();
+    const item = {
+      id: 61,
+      position: { x: root.x + 0.5 + dx, y: root.y + dy, z: root.z + 0.5 + dz },
+    };
+    const observed = vi.fn();
+    const trace = vi.fn((event: string) => {
+      if (event === "timber_pickup" && kind === "mirror") throw Error("no disk");
+    });
+    Object.assign(f.ctx, { onTimberDrop: observed, trace });
+    let dropped = false;
+    Object.assign(f.mc, {
+      currentDroppedLogs: () => (dropped ? [item] : []),
+      watchLogDrop: (p: Vec3) => ({
+        matches: (id: number) => kind !== "unwitnessed" && p.y === 69 && dropped && id === item.id,
+        collected: () => false,
+        removed: () => {},
+        dispose: () => {},
+      }),
+    });
+    const cut = f.dig.getMockImplementation()!;
+    f.dig.mockImplementation(async (p, n, signal) => {
+      await cut(p, n, signal);
+      if (p.y !== 69) return;
+      f.world.inventorySummary.pop();
+      dropped = true;
+      f.probe.mockImplementation(async () => "blocked");
+    });
+    const result = await f.run();
+    expect(f.approve).toHaveBeenCalledTimes(1);
+    expect(f.dig).toHaveBeenCalledTimes(6);
+    expect(f.move).toHaveBeenCalledTimes(1);
+    expect(observed).toHaveBeenCalledWith(
+      expect.objectContaining({
+        phase: "search",
+        candidates: [{ ...item, old: false, inRange, witnesses: kind === "unwitnessed" ? 0 : 1 }],
+      }),
+    );
+    if (!inRange)
+      expect(observed).not.toHaveBeenCalledWith(expect.objectContaining({ phase: "route" }));
+    expect(result).toMatchObject({ status: "stopped", pickupPending: true });
+    const seen = kind !== "unwitnessed";
+    expect(trace).toHaveBeenCalledWith("timber_pickup", {
+      pickupStage: "search",
+      inFootprint: inRange ? 1 : 0,
+      witnessedInside: seen && inRange ? 1 : 0,
+      witnessedOutside: seen && !inRange ? 1 : 0,
+    });
+    if (kind === "falling") {
+      expect(result.reply).not.toContain("落在");
+      expect(result.reply).toContain("高度");
+    } else if (seen && !inRange)
+      expect(result.reply).toContain("复核时有一根原木超出水平安全拾取范围");
+    else expect(result.reply).not.toContain("水平安全拾取范围");
+    expect(result.reply).toContain("背包里还没收齐原木");
+  });
+
+  it.each(["route", "tree", "collected", "inventory only"] as const)(
+    "guards each leg to a witnessed diagonal drop (%s)",
+    async (when) => {
+      const f = pickupSite();
+      if (when === "collected")
+        Object.assign(f.ctx, {
+          trace: (event: string) => {
+            if (event === "timber_pickup") throw Error("write failed");
+          },
+        });
+      const item = { id: 37, position: { x: 6.9, y: 64, z: 1.9 } };
+      let dropped = false;
+      let collected = false;
+      Object.assign(f.mc, {
+        currentDroppedLogs: () => (dropped ? [item] : []),
+        watchLogDrop: (p: Vec3) => ({
+          matches: (id: number) => p.y === 69 && dropped && id === item.id,
+          collected: (id: number) => collected && id === item.id,
+          removed: () => {},
+          dispose: () => {},
+        }),
+      });
+      const cut = f.dig.getMockImplementation()!;
+      f.dig.mockImplementation(async (p, n, signal) => {
+        await cut(p, n, signal);
+        if (p.y === 69) {
+          f.world.inventorySummary.pop();
+          dropped = true;
+          f.probe.mockImplementation(async (from, to) => [from, to]);
+        }
+      });
+      const checks: boolean[][] = [];
+      const step = vi.fn(
+        async (p: Vec3, _: AbortSignal, _c?: Vec3[], _r?: string, safe?: () => boolean) => {
+          const target = { ...p, x: p.x + 0.5, z: p.z + 0.5 };
+          if (dropped) {
+            if (!safe) throw Error("unguarded pickup");
+            const leg = [safe()];
+            checks.push(leg);
+            if (when === "route")
+              f.safety.mockImplementationOnce(() => paged(f, [offset(target, 24)]));
+            if (when === "tree" && checks.length === 2)
+              f.safety.mockImplementationOnce(() => paged(f, [{ x: -11.45, y: 64, z: -16.45 }]));
+            leg.push(safe(), safe());
+            if (leg.includes(false)) throw Error("stopped");
+            if (when === "collected" || when === "inventory only") {
+              collected = when === "collected";
+              dropped = false;
+              f.world.inventorySummary.push({ name: "oak_log", count: 1 });
+            }
+          }
+          f.world.botPosition = target;
+        },
+      );
+      Object.assign(f.mc, { moveTo: step });
+      const result = await f.run();
+      expect(f.approve).toHaveBeenCalledTimes(1);
+      expect(f.dig, result.reply).toHaveBeenCalledTimes(6);
+      expect(step, result.reply).toHaveBeenCalledTimes(when === "tree" ? 3 : 2);
+      expect(result.status).toBe(when === "collected" ? "completed" : "stopped");
+      if (when === "tree" || when === "route") {
+        expect(checks.at(-1)).toEqual([true, false, false]);
+        expect(f.hazard).toHaveBeenCalledTimes(1);
+        expect(f.hazard).toHaveBeenCalledWith(expect.objectContaining({ kind: when, radius: 24 }));
+      } else {
+        expect(checks).toEqual([[true, true, true]]);
+        expect(f.hazard).not.toHaveBeenCalled();
+        if (!collected) expect(result.reply).toContain("未能同时确认");
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "checks a four-edge approach with an extra starting mob: %s",
+    async (extra) => {
+      const f = worksite();
+      const crossing = { x: 2.5, y: 40.05, z: 0.5 };
+      const start = { x: -14.5, y: 64, z: 17.5 };
+      vi.spyOn(f.mc, "snapshot").mockImplementation(async () =>
+        paged(f, extra ? [crossing, start] : [crossing]),
+      );
+      const single = paged(f, [crossing]);
+      expect(loadedHostileWithin(single, f.world.botPosition, 24)).toBe(false);
+      expect(loadedHostileWithin(single, { x: 2.5, y: 64, z: 0.5 }, 24)).toBe(true);
+      expect(loadedHostileWithin(single, { x: 4.5, y: 64, z: 0.5 }, 24)).toBe(false);
+      const result = await f.run();
+      expect(result.status).toBe("stopped");
+      expect(f.move).not.toHaveBeenCalled();
+      expect(f.approve).not.toHaveBeenCalled();
+      expect(f.dig).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not let a visible starting mob mask a second hazard on a long leg", async () => {
+    const f = worksite();
+    f.world.nearbyHostiles = [
+      creeper(-14.5, 64, 17.5),
+      { ...creeper(2.5, 40.05, 0.5), entityId: 92 },
+    ];
+    await f.run();
+    expect(f.move).not.toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("checks a paged-out hostile arriving only at the final preview check", async () => {
+    const f = worksite();
+    // Reveal the hidden mob only at the tree stand, after the approach.
+    f.safety.mockImplementation(() =>
+      f.world.botPosition.x === 4.5 ? paged(f, [{ x: 4.5, y: 40, z: 0.5 }]) : f.world,
+    );
+    await f.run();
+    expect(f.move).toHaveBeenCalled();
+    expect(f.safety).toHaveBeenCalled();
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
+  });
+
+  it("rechecks the four-edge last leg when a hidden mob arrives after the initial probe", async () => {
+    const f = worksite();
+    const at = (x: number, z: number) => ({ x, y: 64, z });
+    const path = [
+      at(0, 0),
+      at(0, -1),
+      at(0, -2),
+      at(0, -3),
+      at(0, -4),
+      at(1, -4),
+      at(2, -4),
+      at(3, -4),
+      at(4, -4),
+      at(4, -3),
+      at(4, -2),
+      at(4, -1),
+      at(4, 0),
+    ];
+    f.probe.mockImplementation(async (_from, to) => (sameCell(to, at(4, 0)) ? path : "blocked"));
+    vi.spyOn(f.mc, "snapshot").mockImplementation(async () =>
+      f.world.botPosition.x === 4.5 && f.world.botPosition.z === -3.5
+        ? paged(f, [{ x: 4.5, y: 40.05, z: -1.5 }])
+        : structuredClone(f.world),
+    );
+    const result = await f.run();
+    expect(result.status).toBe("stopped");
+    expect(f.move.mock.calls.map(([p]) => p)).toEqual([at(0, -4), at(4, -4)]);
+    expect(f.approve).not.toHaveBeenCalled();
+    expect(f.dig).not.toHaveBeenCalled();
   });
 });

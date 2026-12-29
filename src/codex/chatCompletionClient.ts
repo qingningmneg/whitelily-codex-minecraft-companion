@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { apiReason, ModelTransportError, networkReason } from "./modelIssue.js";
 import type { CodexPort, CodexTurnResult, LocalFollowUp } from "./codexPort.js";
@@ -108,7 +109,14 @@ const repairRequest =
 // A self-contained game prompt already includes the public conversation.
 // Replaying prior decision JSON would bypass filtering and resurrect stale choices.
 function hasDialogue(prompt: string): boolean {
-  return prompt.includes("\nDIALOGUE\n") && prompt.includes("\nEND_DIALOGUE\n");
+  if (prompt.includes("\nDIALOGUE\n") && prompt.includes("\nEND_DIALOGUE\n")) return true;
+  // Studio turns carry a filtered history and the current draft even when
+  // that draft has been cancelled. A previous design is not part of either.
+  return (
+    prompt.includes("\n近期对话 [") &&
+    prompt.includes("\nOWNER_MESSAGE\n") &&
+    prompt.includes("\nEND_OWNER_MESSAGE\n")
+  );
 }
 function remember(t: Thread, prompt: string, content: string) {
   // Never keep a tool lease, raw tool result or private reasoning across turns.
@@ -150,6 +158,23 @@ function messagesFor(t: Thread, prompt: string, tools: boolean) {
   return [...(tools || hasDialogue(prompt) ? [] : t.history), { role: "user", content: prompt }];
 }
 
+// Only single, read-only local queries can form a consecutive validation failure.
+const retryCheckedQueries = new Set([
+  "minecraft_get_state",
+  "minecraft_find_block",
+  "minecraft_find_blocks",
+  "minecraft_inspect_block",
+  "minecraft_get_furnace_state",
+  "minecraft_get_action_queue",
+]);
+const invalidArguments = JSON.stringify({ error: "invalid Minecraft tool arguments" });
+
+class RepeatedQueryArguments extends Error {
+  constructor(readonly missingLimit: boolean) {
+    super("Repeated invalid query arguments");
+  }
+}
+
 function badReply() {
   return Object.assign(new Error("Invalid model response"), { name: "CodexInvalidStructureError" });
 }
@@ -159,6 +184,16 @@ function interrupted(signal: AbortSignal): Promise<never> {
     if (signal.aborted) reject(invalid());
     else signal.addEventListener("abort", () => reject(invalid()), { once: true });
   });
+}
+
+// Preserve the typed reason used by the companion, but never count a local
+// callback contract violation as a failed connection to the model service.
+class LocalFollowUpError extends ModelTransportError {
+  constructor(reason: "local_order" | "local_limit") {
+    super(reason);
+    this.name = "LocalFollowUpError";
+    this.message = "local follow-up rejected";
+  }
 }
 
 async function runLocalFollowUp(
@@ -172,33 +207,31 @@ async function runLocalFollowUp(
     pending = undefined;
   };
   let repairAvailable = true;
-  const requestOnce = (prompt: string) => {
+  let closed = false;
+  const requestOnce = (prompt: string, repair: boolean) => {
+    if (signal.aborted) return Promise.reject(signal.reason);
+    if (closed || pending || (repair && remaining !== 0))
+      return Promise.reject(new LocalFollowUpError("local_order"));
+    if (repair ? !repairAvailable : remaining === 0)
+      return Promise.reject(new LocalFollowUpError("local_limit"));
+    if (repair) repairAvailable = false;
+    else remaining--;
     const request = execute(prompt);
     pending = request.then(settled, settled);
     return request;
   };
-  const complete = (prompt: string) => {
-    if (signal.aborted || pending || remaining === 0) return Promise.reject(invalid());
-    remaining--;
-    return requestOnce(prompt);
-  };
+  const complete = (prompt: string) => requestOnce(prompt, false);
   // Classification and speech can spend both normal calls. A single correction
   // stays inside the original tool-free flight, interruption and deadline.
-  const repairSpeech = (prompt: string) => {
-    if (signal.aborted || pending || !repairAvailable || remaining !== 0)
-      return Promise.reject(invalid());
-    repairAvailable = false;
-    return requestOnce(prompt);
-  };
+  const repairSpeech = (prompt: string) => requestOnce(prompt, true);
   try {
     const content = await Promise.race([followUp(complete, repairSpeech), interrupted(signal)]);
-    if (pending) throw invalid();
+    if (pending) throw new LocalFollowUpError("local_order");
     if (typeof content !== "string" || !content.trim() || content.length > 131072) throw badReply();
     return content;
   } finally {
     // Close retained callbacks and drain any unfinished inference before releasing the queue.
-    remaining = 0;
-    repairAvailable = false;
+    closed = true;
     await pending;
   }
 }
@@ -306,6 +339,14 @@ export class ChatCompletionClient implements CodexPort {
       return { ...result, status: "completed", text: answer };
     } catch (error) {
       if (controller.signal.aborted) return { ...result, status: "interrupted" };
+      if (this.provider === "local" && signal.aborted) throw new ModelTransportError("timeout");
+      if (error instanceof LocalFollowUpError) throw error;
+      if (error instanceof RepeatedQueryArguments) {
+        // Preserve only a bounded cause. Never send tool arguments or leases to chat.
+        throw Object.assign(badReply(), {
+          queryProblem: error.missingLimit ? "missingSearchLimit" : "invalidQueryArguments",
+        });
+      }
       if (
         this.provider === "local" &&
         error instanceof Error &&
@@ -327,6 +368,17 @@ export class ChatCompletionClient implements CodexPort {
           return { ...result, status: "failed", failureKind: "server_overloaded", modelReason };
         throw new ModelTransportError(modelReason);
       }
+      // An isolated inference worker can retain the HTTP status across
+      // IPC, but not the Error subclass. Accept only a bounded status code.
+      if (
+        this.provider === "deepseek" &&
+        error instanceof Error &&
+        "code" in error &&
+        typeof error.code === "string"
+      ) {
+        const status = /^DEEPSEEK_HTTP_([45]\d{2})$/u.exec(error.code);
+        if (status) throw new ModelTransportError(apiReason(Number(status[1])));
+      }
       if (this.provider === "deepseek")
         throw new ModelTransportError(
           signal.aborted ? "timeout" : (networkReason(error) ?? "unavailable"),
@@ -345,25 +397,33 @@ export class ChatCompletionClient implements CodexPort {
   ): Promise<string> {
     const lease = thread.tools ? currentLease(prompt) : undefined;
     const registry = this.tools;
-    const specs = lease
-      ? registry?.specs.flatMap((t) =>
-          t.type === "function"
-            ? [
-                {
-                  type: "function",
-                  function: {
-                    name: t.name,
-                    description: t.description.split(/\nINPUT_(?:JSON_SCHEMA|CONTRACT)=/u)[0],
-                    parameters: t.inputSchema,
+    const specs =
+      lease && registry
+        ? (registry.specsForTurn?.(lease) ?? registry.specs).flatMap((t) =>
+            t.type === "function"
+              ? [
+                  {
+                    type: "function",
+                    function: {
+                      name: t.name,
+                      description: t.description.split(/\nINPUT_(?:JSON_SCHEMA|CONTRACT)=/u)[0],
+                      parameters: t.inputSchema,
+                    },
                   },
-                },
-              ]
-            : [],
-        )
-      : undefined;
+                ]
+              : [],
+          )
+        : undefined;
     if (lease && !specs?.length) throw invalid();
-    const messages: unknown[] = messagesFor(thread, prompt, !!specs);
+    // JSON mode requires an explicit JSON instruction even on an isolated
+    // review turn. Braces or an example object alone do not satisfy it.
+    const content =
+      this.provider === "deepseek" && !specs && !/\bjson\b/iu.test(prompt)
+        ? "Reply with a single JSON object.\n" + prompt
+        : prompt;
+    const messages: unknown[] = messagesFor(thread, content, !!specs);
     const issued = new Set<string>();
+    let previousInvalid: { tool: string; arguments: JsonValue } | undefined;
     for (let step = 0; step < 12; step++) {
       signal.throwIfAborted();
       const reasoning = thread.model === "deepseek-reasoner";
@@ -415,13 +475,38 @@ export class ChatCompletionClient implements CodexPort {
         signal.throwIfAborted();
         const result = await registry.call(request);
         signal.throwIfAborted();
+        const item = result.contentItems[0];
+        const invalidQuery =
+          this.provider === "local" &&
+          requests.length === 1 &&
+          retryCheckedQueries.has(request.tool) &&
+          result.success === false &&
+          result.contentItems.length === 1 &&
+          item?.type === "inputText" &&
+          item.text === invalidArguments;
+        const missingLimit =
+          invalidQuery &&
+          request.tool === "minecraft_find_blocks" &&
+          !Object.hasOwn(request.arguments, "maxResults");
+        if (
+          invalidQuery &&
+          previousInvalid?.tool === request.tool &&
+          isDeepStrictEqual(previousInvalid.arguments, request.arguments)
+        )
+          throw new RepeatedQueryArguments(missingLimit);
+        previousInvalid = invalidQuery ? request : undefined;
         const content = result.contentItems
           .map((i) => (i.type === "inputText" ? i.text : ""))
           .join("\n");
         messages.push({
           role: "tool",
           tool_call_id: request.callId,
-          content: content || '{"error":"unavailable"}',
+          content: missingLimit
+            ? JSON.stringify({
+                error: "invalid Minecraft tool arguments",
+                hint: "maxResults is required (integer 1–32).",
+              })
+            : content || '{"error":"unavailable"}',
         });
       }
     }

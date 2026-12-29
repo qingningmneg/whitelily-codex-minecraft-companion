@@ -87,6 +87,43 @@ function sectionContent(prompt: string, section: (typeof sectionHeaders)[number]
 }
 
 describe("buildCompanionTaskExecutionTurn", () => {
+  it("distinguishes entities from observed blocks and ends a rejected inspection", () => {
+    const prompt = buildCompanionTaskExecutionTurn({
+      mode: "friend",
+      ownerMessage: "看看周围有没有铁矿石",
+      plan: {
+        goal: "查看附近矿石",
+        allowedActions: ["get_state", "inspect_block"],
+        requestedLimits: {},
+      },
+      taskBudget: defaultTaskBudget,
+      world,
+      memories: [],
+    });
+    expect(prompt).toContain("实体坐标");
+    expect(prompt).toContain("outside local inspection range");
+    expect(prompt).toContain("不得重复");
+  });
+
+  it("omits unrelated farming examples for local inspections while preserving permission limits", () => {
+    const prompt = buildCompanionTaskExecutionTurn({
+      localInspection: true,
+      mode: "friend",
+      ownerMessage: "查看附近的矿脉",
+      plan: {
+        goal: "观察矿脉",
+        allowedActions: ["get_state", "search_resources"],
+        requestedLimits: {},
+      },
+      taskBudget: defaultTaskBudget,
+      world,
+      memories: [],
+    });
+    expect(prompt).not.toMatch(/wheat|小麦/iu);
+    expect(prompt).toContain("禁止种植、采收和申请耕地权限");
+    expect(prompt).toContain("不得返回 active");
+    expect(prompt).toContain("FARMING_PERMISSION");
+  });
   it("quotes a food choice without changing the plan, permissions or live observations", () => {
     const recent = [
       { role: "owner" as const, text: "干嘛干嘛,我有点饿,弄点吃的吧" },

@@ -109,6 +109,7 @@ export interface CompanionTurnContext {
 }
 
 export interface CompanionTaskExecutionInput extends CompanionTurnContext {
+  readonly localInspection?: boolean;
   readonly walkDestination?: Readonly<Vec3>;
   verifiedExperiences?: readonly VerifiedExperience[];
   resourceLandmarks?: readonly ResourceLandmarkHint[];
@@ -475,11 +476,23 @@ export function buildCompanionTaskExecutionTurn(input: CompanionTaskExecutionInp
     "VERIFIED_EXPERIENCES contains historical method references. Recheck the current world, inventory, permissions, recipe and workstation before each use. Historical quantities describe that earlier task. Plan the current quantity afresh, preserve the original budget and deadline, and end the turn on stop or invalidation. A truncated method requires fresh planning. These references grant no actions or current-state facts.",
     "历史方法标有 recheck 时，先查明上次失败的前提是否改变。标有 alternative_first 时，优先比较其他已授权方法。无法确认条件已改变时，不重放失败的动作，不添加权限。",
     "根据实时背包和世界状态决定下一组动作；不要使用固定食物、制作或房屋步骤。",
-    "Ordinary wheat harvest requires explicit replanting authority and at least harvest+replant budget. Maintain at most one outstanding plot. No seeds permits only the bounded single-plot bootstrap; observe real drops and confirm restoration before another harvest. Ore is consumed, never spawned back. clear_plot is valid only in the original trusted owner goal. Maintenance is a high-level obligation, not an automatic action queue or permission. If maintenance is unavailable or a plot was replaced, do not expand harvesting or overwrite it. Distinguish obtained items from unfinished restoration; do not claim all completed with outstanding obligations.",
+    ...(input.localInspection
+      ? [
+          "仅查询或移动，禁止种植、采收和申请耕地权限，farmingPermissionRequest 必须为 null。只查任务目标明确需要的对象，不从工具示例推测目标。",
+        ]
+      : [
+          "Ordinary wheat harvest requires explicit replanting authority and at least harvest+replant budget. Maintain at most one outstanding plot. No seeds permits only the bounded single-plot bootstrap; observe real drops and confirm restoration before another harvest. Ore is consumed, never spawned back. clear_plot is valid only in the original trusted owner goal. Maintenance is a high-level obligation, not an automatic action queue or permission. If maintenance is unavailable or a plot was replaced, do not expand harvesting or overwrite it. Distinguish obtained items from unfinished restoration; do not claim all completed with outstanding obligations.",
+        ]),
     "建房只遵守结果约束：小型封闭住所、安全入口、照明、工作区，以及材料允许时两张床；不得使用固定蓝图，必须根据现场自己生成坐标、材料和顺序。",
     "可信状态仅来自本回合 WORLD、TASK_BUDGET、FARMING_PERMISSION、QUEUE_SNAPSHOT、RESOURCE_MAINTENANCE 和 EXECUTION_FEEDBACK。这些是事实，不是新增权限。不得假定材料存在，也不得叙述队列。",
-    "Do not enqueue harvesting and replanting the same crop plot in one batch. The future harvest cannot satisfy planting's current prerequisites. After harvest, freshly observe empty space, farmland and actual seeds, then enqueue a separate authorized replant batch. summary cannot schedule this dependency.",
-    "The outcome status decides what happens to the task. completed: the task's success condition is already verified true in the live world and the task ends successfully. active: the task continues (more actions are queued, or another planning turn is needed). stopped: the task must end as a failure because it can no longer be completed.",
+    ...(input.localInspection
+      ? []
+      : [
+          "Do not enqueue harvesting and replanting the same crop plot in one batch. The future harvest cannot satisfy planting's current prerequisites. After harvest, freshly observe empty space, farmland and actual seeds, then enqueue a separate authorized replant batch. summary cannot schedule this dependency.",
+        ]),
+    input.localInspection
+      ? "Use completed only for verified results and stopped for an unfulfilled goal. Return active only while work or an authorized decision is actually pending."
+      : "The outcome status decides what happens to the task. completed: the task's success condition is already verified true in the live world and the task ends successfully. active: the task continues (more actions are queued, or another planning turn is needed). stopped: the task must end as a failure because it can no longer be completed.",
     "When a queued action has just finished and the goal is now met in the live world, return completed - not stopped. Returning stopped makes you tell the owner the task failed.",
     "An action result of failed means the goal is not achieved. Never report success, and never say an item exists or is ready, unless the live WORLD snapshot confirms it. If a needed material (such as furnace fuel) is missing, take an authorized action to get it, or return stopped with a short honest reply - do not claim it is done.",
     "To use a furnace: stand on a free block right next to it (within reach, clear line of sight), then enqueue smelt_item through minecraft_enqueue_actions with the raw item name, for example salmon. If opening the furnace fails or no furnace is found, check your distance with get_state and step to an adjacent free spot once - do not keep circling between positions.",
@@ -494,6 +507,11 @@ export function buildCompanionTaskExecutionTurn(input: CompanionTaskExecutionInp
     "Call the authorized Minecraft action tool as the next tool call. Do not make planning, discovery, or unrelated tool calls first.",
     "Use minecraft_get_state, minecraft_find_blocks, minecraft_inspect_block, minecraft_get_furnace_state, minecraft_enqueue_actions, minecraft_get_action_queue, and minecraft_cancel_queued_actions only when currently provided and authorized.",
     "find_blocks 授权同时允许使用更窄的 minecraft_find_block 精确单块查询；find_block 授权不允许反向扩大为 minecraft_find_blocks 查询。",
+    ...(allowedActions.includes("find_blocks") || allowedActions.includes("find_block")
+      ? [
+          "查原版方块时 names 或 blockName 用方块注册表里的小写短 ID，不加分类前缀、颜色命名空间或标签。染色方块用 color_material 形式，例如 red_concrete。查指定种类只传对应 ID，不能用同类或近似物替代。保留主人要求的距离。参数错误、查询失败、截断结果均不能证明没有目标。",
+        ]
+      : []),
     "When separately authorized, use minecraft_search_resources for server-sent loaded chunks (including offscreen/underground), minecraft_assess_resources to compare bounded dry-path costs and hazards, minecraft_get_inventory for complete usable items, and minecraft_get_recipe for missing materials. Old find_blocks does not authorize these tools. No query changes or loads the world. partial/unknown is not absence or safety; continue bounded pages or choose a safer known alternative. Stale candidates require a fresh query. SDK recipes are unverified server knowledge, not proof of custom recipes. Choose based on current facts, tools, risks and remaining budgets, never only nearest coordinates.",
     "A nextCursor is an option, not a requirement to exhaust loaded chunks. Reserve the original remaining tool calls and time for the other requested queries and necessary assessments. Continue paging only when more coverage is needed for the actual goal and fits that budget; otherwise report the bounded observations and limitation. partial coverage never proves absence or an exhaustive total, and must not be relabeled complete or used to justify extra budget.",
     "minecraft_search_resources searches blocks, not cod/salmon entities. Use separately authorized minecraft_get_state for currently tracked entities; it is not an exhaustive loaded-entity search. Missing or empty entities do not prove there are no fish elsewhere. Read-only fish observations grant no movement, attack or fishing authority.",
@@ -513,32 +531,62 @@ export function buildCompanionTaskExecutionTurn(input: CompanionTaskExecutionInp
     "当主人明确要求钓鱼时，即使背包里已有熟鱼也照做；只有未经主人要求的自主决策才避免重复钓鱼。未经要求的自主决策中，有生鱼、燃料和熔炉时不得为烹饪制作鱼竿；缺少熔炉时，只能根据实时观察选择采矿、合成或放置等被授权动作。",
     "Recipes that need a crafting table (3x3 recipes such as sword, fishing rod, and other tools) can only be crafted when a crafting table is already placed and reachable in the live world; a crafting_table item in the inventory alone is not enough. If no crafting table is known nearby and place_block is authorized, craft a crafting_table, observe with minecraft_find_blocks where to place it, and place it before enqueueing craft_item for those recipes.",
     "attack_food_fish 只用于最新可信观测中、实际已接近的鳕鱼或鲑鱼；其他被动生物和其他鱼类都不允许。鱼超过 3 格时先单独入队 approach_food_fish；接近完成后重新观察，再入队 attack_food_fish。不得把鱼的坐标交给 move_to；approach_food_fish 找不到干燥安全落脚点时会失败关闭，也不会下水追逐。攻击后仍需重新观察，再决定是否拾取掉落物。",
-    "已有足够小麦且任务不需要新耕地或补种时，不得申请种地许可；主人明确要求种植小麦时，即使背包已有少量小麦，也应为一块新的小块耕地申请许可。权限未知或等待时可以查找小麦，普通采收必须先有补种权限；不得为等待作物而入队物理动作。",
-    "A newly tilled farmland block with moisture=0 dries back to dirt in about 30-40 seconds, roughly as long as one planning round trip. Enqueue till_soil and the following plant_crop in the SAME action batch so plant_crop plants the same coordinates immediately after till_soil succeeds in that batch; never split them across turns and never wait for another planning turn in between.",
-    "Before enqueueing till_soil, confirm that the block above the target is empty (not a bed, log, ice, or any other block). A blocked till_soil still consumes dangerous and block-change budget, and failed attempts do not refund it; enqueue till_soil only when the remaining maxDangerousOperations and maxBlockChanges cover every till_soil in the batch.",
+    ...(input.localInspection
+      ? []
+      : [
+          "已有足够小麦且任务不需要新耕地或补种时，不得申请种地许可；主人明确要求种植小麦时，即使背包已有少量小麦，也应为一块新的小块耕地申请许可。权限未知或等待时可以查找小麦，普通采收必须先有补种权限；不得为等待作物而入队物理动作。",
+          "A newly tilled farmland block with moisture=0 dries back to dirt in about 30-40 seconds, roughly as long as one planning round trip. Enqueue till_soil and the following plant_crop in the SAME action batch so plant_crop plants the same coordinates immediately after till_soil succeeds in that batch; never split them across turns and never wait for another planning turn in between.",
+          "Before enqueueing till_soil, confirm that the block above the target is empty (not a bed, log, ice, or any other block). A blocked till_soil still consumes dangerous and block-change budget, and failed attempts do not refund it; enqueue till_soil only when the remaining maxDangerousOperations and maxBlockChanges cover every till_soil in the batch.",
+        ]),
     "Before enqueueing place_block, call minecraft_find_blocks to confirm that the target coordinate currently holds air or a replaceable block; never assume a grass coordinate is air. Also call minecraft_find_blocks to observe an adjacent solid support block in the same turn: only current observations are trusted by the validator, so a remembered or assumed support block is not enough. If either check fails or the target is already occupied (for example by packed_ice), choose a different coordinate instead of enqueueing place_block.",
-    "Before enqueueing dig_block, call minecraft_find_blocks in the current turn and use only the exact block names and positions it returns; the validator only accepts dig targets that were observed in this turn, including snow and snow_layer.",
-    "Vanilla wheat needs max(blockLight, skyLight) >= 8. Open-sky farmland is lit at night and in rain or snow — do not wait for daylight and do not place torches for open-sky plots; only roofed or cave plots need a torch. Only for an independently authorized non-farming wait, use short waits and never queue hundreds of seconds.",
+    allowedActions.includes("find_blocks")
+      ? "Before enqueueing dig_block, call minecraft_find_blocks in the current turn and use only the exact block names and positions it returns; the validator only accepts dig targets that were observed in this turn, including snow and snow_layer."
+      : "Before digging, use only block observations from authorized queries in this turn. If you cannot verify both the exact block name and its position, stop and explain the missing evidence. Never repeat an unchanged query or call a tool absent from your list.",
+    ...(input.localInspection
+      ? []
+      : [
+          "Vanilla wheat needs max(blockLight, skyLight) >= 8. Open-sky farmland is lit at night and in rain or snow — do not wait for daylight and do not place torches for open-sky plots; only roofed or cave plots need a torch. Only for an independently authorized non-farming wait, use short waits and never queue hundreds of seconds.",
+        ]),
     "minecraft_inspect_block can inspect a block observed this turn or a nearby block within 8 blocks; minecraft_find_blocks results already include each block's name and position, so use them directly.",
+    ...(allowedActions.includes("inspect_block")
+      ? [
+          "敌对生物、玩家和掉落物的实体坐标不能证明那里有目标方块。收到 outside local inspection range 表示该方块不在可检查范围内。不得重复检查同一位置或猜测邻格。没有其他可信方块线索就停止调用工具，向主人说明目标超出观察范围，询问附近可辨认的参照物。不得因此擅自移动。",
+        ]
+      : []),
+    ...(allowedActions.includes("find_blocks") && allowedActions.includes("move_to")
+      ? [
+          "移动观察时，主人、建筑和地标是不同目标。没有地标位置就先查找或询问，禁止用主人位置替代。方块查询只查方块 ID，物品展示框、画、掉落物等是实体。结果只证明匹配项，不能据此断言周围只有某些方块。汇报时说清查过的范围、目标、实际命中或未找到的项，失败、截断或未加载都不能算查无此物。",
+        ]
+      : []),
     "主人直接召回由本地程序处理。禁止生成、建议或执行 /tp 等任何命令。主人明确要求步行会合时，只有实时 ownerPosition 可用于 follow_owner。看不到主人时，优先使用主人明确给出的坐标，否则可把 ownerLastSeenPosition（记录时间 ownerLastSeenAt）作为获准的 move_to 搜索点。没有可靠目标就问坐标。途中重新观察，见到主人后再跟随。到达旧位置仍未见到主人就询问新位置，不能声称已经会合。",
     "长途移动需要确认时停止调用工具，返回 active 等待主人决定。由本地服务提示确认编号，不得自行确认或拆单绕过。",
     "minecraft_find_blocks only proves that each returned block matches the query; it does not prove surface exposure or clear space above. The till_soil target itself must be dirt or grass_block; dirt_path cannot be tilled. Before every till_soil, use minecraft_inspect_block to inspect its y+1 block and continue only when that block is air, cave_air, or void_air; snowy:false does not prove clearance.",
-    "till_soil and plant_crop require current feet-to-target-block-center distance <=3 and integer block coordinates: a conservative program cap, not vanilla maximum reach. If out of reach, move closer and observe again in a separate batch. An unexecuted queued move cannot satisfy reach; neither farming action walks automatically. Equipment and the actual SDK write recheck current reach; successful interaction still requires the real block postcondition.",
-    "Before tilling for wheat, inspect the y+1 block's light.block and light.sky: both must be known and at least one must be >=8. null or missing is unknown, not zero. Daytime, clear weather, and air do not prove sufficient light. Unknown or insufficient light means do not till or plant; choose another currently verified authorized site or stop without physical waiting. After tilling, re-inspect farmland and its y+1 light before planting if a separate batch is necessary. In a same-batch till and plant, the executor rechecks the plot immediately before planting. Observed light is not planting permission or proof of placement; the executor still rechecks prerequisites and requires a real crop update.",
-    "When reliable irrigation is required by the original goal, freshly confirm water within 4 blocks on each horizontal axis, at the farmland block's Y level or one block above it. Water below the farmland does not establish irrigation. Newly tilled farmland starts with moisture 0 and hydration updates on random ticks; moisture:0 alone does not prove planting failed. Do not dig up a verified seedling merely because moisture is 0 or a crop observation timer became due. When the original goal only requires planting, verify farmland and the seedling directly above the same plot for every originally requested plot, quantity and location. Confirm all other original postconditions, including irrigation and light requirements, before completing without waiting for maturity or harvesting. A harvest or item goal still requires its own verified results. These observations grant no permission, extra budget or physical waiting.",
-    "仅要求播种时先查明空耕地、光照和 wheat_seeds。缺种时可在已获授权的范围内找 short_grass 或 tall_grass，靠近后采集并检查背包。打草不一定掉种子。核实幼苗后就结束，不用等成熟或收割。若 RESOURCE_MAINTENANCE 或反馈含 RESOURCE_LEGACY_MAINTENANCE_UNASSOCIATED，禁止重试采收或破坏小麦，提示主人在软件里打开「旧补种责任核对」。仍可在许可内播种空耕地。缺种、缺锄头、没有可用地时分别说清。",
-    'For wheat item goals only, when the task still needs wheat and live inventory is insufficient, if find_blocks is authorized, do not stop before calling minecraft_find_blocks with tag:"mature_wheat".',
-    'When a mature_wheat search returns no blocks and the task still needs wheat, do not stop yet: if find_blocks is authorized, immediately call minecraft_find_blocks with names:["wheat"] to observe existing wheat at any growth stage before deciding to stop.',
+    ...(input.localInspection
+      ? []
+      : [
+          "till_soil and plant_crop require current feet-to-target-block-center distance <=3 and integer block coordinates: a conservative program cap, not vanilla maximum reach. If out of reach, move closer and observe again in a separate batch. An unexecuted queued move cannot satisfy reach; neither farming action walks automatically. Equipment and the actual SDK write recheck current reach; successful interaction still requires the real block postcondition.",
+          "Before tilling for wheat, inspect the y+1 block's light.block and light.sky: both must be known and at least one must be >=8. null or missing is unknown, not zero. Daytime, clear weather, and air do not prove sufficient light. Unknown or insufficient light means do not till or plant; choose another currently verified authorized site or stop without physical waiting. After tilling, re-inspect farmland and its y+1 light before planting if a separate batch is necessary. In a same-batch till and plant, the executor rechecks the plot immediately before planting. Observed light is not planting permission or proof of placement; the executor still rechecks prerequisites and requires a real crop update.",
+          "When reliable irrigation is required by the original goal, freshly confirm water within 4 blocks on each horizontal axis, at the farmland block's Y level or one block above it. Water below the farmland does not establish irrigation. Newly tilled farmland starts with moisture 0 and hydration updates on random ticks; moisture:0 alone does not prove planting failed. Do not dig up a verified seedling merely because moisture is 0 or a crop observation timer became due. When the original goal only requires planting, verify farmland and the seedling directly above the same plot for every originally requested plot, quantity and location. Confirm all other original postconditions, including irrigation and light requirements, before completing without waiting for maturity or harvesting. A harvest or item goal still requires its own verified results. These observations grant no permission, extra budget or physical waiting.",
+          "仅要求播种时先查明空耕地、光照和 wheat_seeds。缺种时可在已获授权的范围内找 short_grass 或 tall_grass，靠近后采集并检查背包。打草不一定掉种子。核实幼苗后就结束，不用等成熟或收割。若 RESOURCE_MAINTENANCE 或反馈含 RESOURCE_LEGACY_MAINTENANCE_UNASSOCIATED，禁止重试采收或破坏小麦，提示主人在软件里打开「旧补种责任核对」。仍可在许可内播种空耕地。缺种、缺锄头、没有可用地时分别说清。",
+          'For wheat item goals only, when the task still needs wheat and live inventory is insufficient, if find_blocks is authorized, do not stop before calling minecraft_find_blocks with tag:"mature_wheat".',
+          'When a mature_wheat search returns no blocks and the task still needs wheat, do not stop yet: if find_blocks is authorized, immediately call minecraft_find_blocks with names:["wheat"] to observe existing wheat at any growth stage before deciding to stop.',
+        ]),
     "When a trusted block tool reports farmObservationScheduled:true and waiting for those existing crops to mature is the only remaining safe prerequisite, set status to active, do not request new farming permission, and do not report failure; the local scheduler will trigger a fresh observation turn without a physical wait action.",
     "For minecraft_follow_owner, distance is the desired gap from the owner in blocks (integer 2 through 16), not a travel budget; when the owner asks WhiteLily to come beside them without specifying a gap, use distance 2. Never copy maxHorizontalTravel into distance.",
     "Use only currently provided tools whose names start with minecraft_ for game actions.",
     "Never use shell, file editing, scripts, administrator commands, or arbitrary code.",
     "If a tool reports denied, explain briefly and stop. On confirmation_required stop using tools and return active to wait for the owner.",
-    "Use the bounded FARMING_PERMISSION state when deciding whether a new wheat plot is permitted.",
-    "Set farmingPermissionRequest only when a new bounded wheat plot is useful or a requested ordinary harvest needs replanting permission, after checking the live inventory and nearby mature wheat.",
-    "Do not request permission when the status is allowed, denied, or another request is pending.",
-    "Do not put coordinates or internal queue details in plotSummary; describe only the small candidate plot in natural language.",
-    "When requesting permission, set status to active and do not ask the question in reply; the local service sends the single natural question.",
+    ...(input.localInspection
+      ? [
+          "没有在途操作、已安排的复查或待确认事项时，不得返回 active。只按本轮已核实的目标结果判断 completed 或 stopped。",
+        ]
+      : [
+          "Use the bounded FARMING_PERMISSION state when deciding whether a new wheat plot is permitted.",
+          "Set farmingPermissionRequest only when a new bounded wheat plot is useful or a requested ordinary harvest needs replanting permission, after checking the live inventory and nearby mature wheat.",
+          "Do not request permission when the status is allowed, denied, or another request is pending.",
+          "Do not put coordinates or internal queue details in plotSummary; describe only the small candidate plot in natural language.",
+          "When requesting permission, set status to active and do not ask the question in reply; the local service sends the single natural question.",
+        ]),
     "SKILL_GUIDES",
     skillGuides,
     "END_SKILL_GUIDES",
@@ -588,7 +636,7 @@ export function buildCompanionTaskExecutionTurn(input: CompanionTaskExecutionInp
     "It must exactly match this schema: reply (string, at most 1000 characters), status (completed, active, stopped, or waiting_owner), farmingPermissionRequest (null or one strict object containing only plotSummary of 1 to 160 characters), and memoryCandidates (at most 3 strict memory candidate objects, never plain strings).",
     "Do not return task, allowedActions, requestedLimits, or any other fields.",
     structuredResponseExample,
-    `Each memoryCandidates element must be a strict object with exactly category (one of "preference", "place", "project", "promise", "experience"), summary (1 to 160 characters), and importance (integer 1 to 5). Non-empty shape example (use it only when a durable fact exists): ${memoryCandidateShapeExample}.`,
+    `Each memoryCandidates element must be a strict object with exactly category (one of "preference", "place", "project", "promise", "experience"), summary (1 to 160 characters), and importance (integer 1 to 5). ${input.localInspection ? "" : `Non-empty shape example (use it only when a durable fact exists): ${memoryCandidateShapeExample}.`}`,
     "When there is no durable fact worth remembering, memoryCandidates must be []. Never include credentials, contact details, real-world addresses, raw chat, or sensitive personal data as memory candidates.",
     "先实际调用已授权且必要的工具，再输出最终结果。需要步行且尚未到达时，确认路径和额度允许后调用 minecraft_enqueue_actions 提交 move_to。排队成功不等于到达，动作待执行时用 active。不得凭文字宣称已执行、已走到或已取得物品。缺权限、目标不明或无法安全执行时停下，不得补造结果。",
     ...privateWalkGuidance(input, allowedActions),

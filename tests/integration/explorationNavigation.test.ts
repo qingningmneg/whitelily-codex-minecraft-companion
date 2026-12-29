@@ -6,6 +6,7 @@ import pathfinderPackage from "mineflayer-pathfinder";
 import { Vec3 } from "vec3";
 import {
   probePath,
+  campMovements,
   visibleTarget,
   corridorGoal,
   dryFeetCell,
@@ -44,6 +45,67 @@ function fixture() {
   return { bot, set, policy };
 }
 describe("installed Java 1.21.5 resource navigation dependencies", () => {
+  it("finds a dry camp detour in one search when the shortest path crosses a fern", async () => {
+    const { bot, set, policy } = fixture();
+    const from = new Vec3(5, 64, 5),
+      to = new Vec3(10, 64, 5);
+    set(7, 64, 5, "fern");
+    const reason = vi.fn(() => {
+      throw Error("observer failed");
+    });
+    expect(await probePath(bot, from, to, policy(), () => {}, reason)).toBe("blocked");
+    expect(reason).toHaveBeenCalledWith("dryRecheckBlocked");
+    const search = vi.spyOn(bot.pathfinder, "getPathFromTo");
+    const result = await probePath(
+      bot,
+      from,
+      to,
+      () => campMovements(bot, policy()),
+      () => {},
+    );
+    expect(search).toHaveBeenCalledTimes(1);
+    if (typeof result === "string") throw Error(result);
+    expect(result.length).toBeLessThanOrEqual(11);
+    expect(result.some((p) => p.z !== 5)).toBe(true);
+    expect(corridorGoal(bot, to, result, policy()).isValid()).toBe(true);
+    set(10, 64, 5, "water");
+    expect(
+      await probePath(
+        bot,
+        from,
+        to,
+        () => campMovements(bot, policy()),
+        () => {},
+      ),
+    ).toBe("blocked");
+    expect(search).toHaveBeenCalledTimes(1);
+  });
+  it("checks both corners before committing to a diagonal under a low canopy", async () => {
+    const { bot, set, policy } = fixture();
+    const from = new Vec3(5, 64, 5);
+    const to = new Vec3(13, 64, 4);
+    for (let x = 7; x <= 10; x++) set(x, 65, 5, "oak_leaves");
+    const search = vi.spyOn(bot.pathfinder, "getPathFromTo");
+    const result = await probePath(
+      bot,
+      from,
+      to,
+      () => campMovements(bot, policy()),
+      () => {},
+    );
+    expect(search).toHaveBeenCalledTimes(1);
+    if (typeof result === "string") throw Error(result);
+    expect(result.length).toBeLessThanOrEqual(11);
+    for (const [i, p] of result.entries()) {
+      if (i === 0) continue;
+      const previous = result[i - 1]!;
+      bot.entity.position.set(previous.x + 0.5, previous.y, previous.z + 0.5);
+      const goal = corridorGoal(bot, p, [previous, p], policy());
+      expect(goal.isValid()).toBe(true);
+      bot.entity.position.set(p.x + 0.5, p.y, p.z + 0.5);
+      expect(goal.isValid()).toBe(true);
+    }
+  });
   it("keeps a checked ice-to-dirt_path corridor valid at the measured 15/16 foot height", async () => {
     const { bot, set, policy } = fixture();
     const route = [

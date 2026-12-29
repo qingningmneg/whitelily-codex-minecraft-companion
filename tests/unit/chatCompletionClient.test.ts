@@ -6,6 +6,7 @@ import {
 } from "../../src/codex/chatCompletionClient.js";
 import type { MinecraftDynamicTools } from "../../src/codex/minecraftDynamicTools.js";
 
+const deepSeekJsonPrefix = "Reply with a single JSON object.\n";
 const lease = "L".repeat(43);
 const leased =
   "walk\n本回合工具租约\n每次 minecraft_ 工具调用都必须把 turnLease 设置为 " +
@@ -37,6 +38,7 @@ const open = async (
   complete: CompletionEngine["complete"],
   toolAccess: "none" | "minecraft" = "none",
   provider: "local" | "deepseek" = "local",
+  registry?: MinecraftDynamicTools,
 ) => {
   const engine = { start: async () => {}, complete, stop: async () => {} };
   const client = new ChatCompletionClient(provider, engine);
@@ -55,7 +57,7 @@ const open = async (
       return { success: true, contentItems: [{ type: "inputText", text: "in-world" }] };
     },
   };
-  client.configureDynamicTools(tools);
+  client.configureDynamicTools(registry ?? tools);
   await client.start();
   const args = {
     model: provider === "local" ? "qwen3:8b" : "deepseek-reasoner",
@@ -68,6 +70,106 @@ const open = async (
 };
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("local query validation retries", () => {
+  const find = "minecraft_find_blocks";
+  const state = "minecraft_get_state";
+  const query = { names: ["sand", "gravel"], maxDistance: 10, turnLease: lease };
+  const invalid = JSON.stringify({ error: "invalid Minecraft tool arguments" });
+  const failure = JSON.stringify({ error: "Minecraft tool execution failed" });
+  const bad = { name: find, args: query, error: invalid };
+  const ok = { name: state, args: { turnLease: lease } };
+
+  type Step = { name: string; args: object; error?: string };
+  async function replay(steps: (Step | undefined)[]) {
+    const bodies: string[] = [];
+    const dispatched: object[] = [];
+    const tools: MinecraftDynamicTools = {
+      specs: [...new Set(steps.map((step) => step?.name ?? state))].map((name) => ({
+        type: "function" as const,
+        name,
+        description: "fixture",
+        inputSchema: { type: "object" },
+      })),
+      call: async (request) => {
+        dispatched.push({ name: request.tool, args: request.arguments });
+        const error = steps[bodies.length - 1]?.error;
+        return {
+          success: !error,
+          contentItems: [{ type: "inputText", text: error ?? "ok" }],
+        };
+      },
+    };
+    const { client, thread } = await open(
+      async (body) => {
+        const step = steps[bodies.length];
+        bodies.push(body);
+        if (!step) return answer();
+        const response = call(lease, step.name);
+        const tool = response.choices[0]!.message.tool_calls[0]!;
+        tool.id = "query-" + bodies.length;
+        tool.function.arguments = JSON.stringify(step.args);
+        return response;
+      },
+      "minecraft",
+      "local",
+      tools,
+    );
+    return { run: () => client.sendTurn(thread, leased), bodies, dispatched };
+  }
+
+  it("stops after two identical invalid searches following a state check", async () => {
+    const { run, bodies, dispatched } = await replay([ok, ...Array<Step>(5).fill(bad)]);
+    await expect(run()).rejects.toMatchObject({
+      name: "CodexInvalidStructureError",
+      message: "Invalid model response",
+      queryProblem: "missingSearchLimit",
+    });
+    expect(bodies).toHaveLength(3);
+    expect(dispatched).toEqual([ok, { name: find, args: query }, { name: find, args: query }]);
+    const feedback = JSON.parse(bodies[2]!).messages.at(-1).content;
+    expect(feedback).toContain("maxResults");
+    expect(feedback).not.toContain(lease);
+  });
+
+  it("compares parsed objects independently of key order and forgets failures between turns", async () => {
+    const reordered = { ...bad, args: { turnLease: lease, maxDistance: 10, names: query.names } };
+    const { run, bodies } = await replay([bad, undefined, bad, reordered]);
+    await expect(run()).resolves.toMatchObject({ status: "completed" });
+    await expect(run()).rejects.toMatchObject({ name: "CodexInvalidStructureError" });
+    expect(bodies).toHaveLength(4);
+  });
+
+  it("does not blame the search limit when it is present", async () => {
+    const invalidName = { ...bad, args: { ...query, names: [], maxResults: 5 } };
+    const { run, bodies } = await replay([invalidName, invalidName]);
+    await expect(run()).rejects.toMatchObject({
+      name: "CodexInvalidStructureError",
+      queryProblem: "invalidQueryArguments",
+    });
+    expect(bodies).toHaveLength(2);
+    expect(JSON.parse(bodies[1]!).messages.at(-1).content).not.toContain("maxResults");
+  });
+
+  it("allows correction, changed queries, polling, other failures and non-query tools", async () => {
+    const changed = { ...bad, args: { ...query, names: [...query.names].reverse() } };
+    const corrected = { name: find, args: { ...query, maxResults: 4 } };
+    const failed = { ...bad, error: failure };
+    const write = { ...bad, name: "minecraft_enqueue_actions" };
+    for (const steps of [
+      [bad, corrected, corrected],
+      [bad, changed, bad],
+      [bad, ok, ok, bad],
+      [bad, { ...bad, name: "minecraft_inspect_block" }, bad],
+      [bad, failed, failed, bad],
+      [write, write],
+    ]) {
+      const { run, dispatched } = await replay(steps);
+      await expect(run()).resolves.toMatchObject({ status: "completed" });
+      expect(dispatched).toEqual(steps.map(({ name, args }) => ({ name, args })));
+    }
+  });
 });
 
 describe("local follow-up inference", () => {
@@ -138,7 +240,10 @@ describe("local follow-up inference", () => {
       expect(result.text).toBe("normal answer");
       expect(followUp).not.toHaveBeenCalled();
       expect(engine).toHaveBeenCalledOnce();
-      expect(JSON.parse(engine.mock.calls[0]![0]).messages[0].content).toBe(prompt);
+      const expected = provider === "deepseek" ? deepSeekJsonPrefix + prompt : prompt;
+      expect(JSON.parse(engine.mock.calls[0]![0]).messages).toEqual([
+        { role: "user", content: expected },
+      ]);
     },
   );
 
@@ -490,12 +595,15 @@ describe("non-account game inference", () => {
       await client.sendTurn(thread, prompt("熟鳕鱼还是面包？"));
       await client.sendTurn(thread, "Correct the previous assistant JSON response");
       await client.sendTurn(thread, prompt("鱼吧"));
+      const prefix = provider === "deepseek" ? deepSeekJsonPrefix : "";
       expect(JSON.parse(bodies[1]!).messages).toEqual([
-        { role: "user", content: prompt("熟鳕鱼还是面包？") },
+        { role: "user", content: prefix + prompt("熟鳕鱼还是面包？") },
       ]);
       expect(bodies[2]).toContain("private invalid prior");
       expect(bodies[2]).toContain("熟鳕鱼还是面包？");
-      expect(JSON.parse(bodies[3]!).messages).toEqual([{ role: "user", content: prompt("鱼吧") }]);
+      expect(JSON.parse(bodies[3]!).messages).toEqual([
+        { role: "user", content: prefix + prompt("鱼吧") },
+      ]);
       await client.stop();
     },
   );

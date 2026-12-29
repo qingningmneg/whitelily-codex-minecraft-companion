@@ -1,0 +1,652 @@
+import { expect, it, vi } from "vitest";
+import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
+import type { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
+import type { ScoutContext } from "../../src/companion/resourceExploration.js";
+import { TimberCamp, campDisclosure } from "../../src/companion/timberCamp.js";
+
+vi.mock("node:timers/promises", async (load) => ({
+  ...(await load<typeof import("node:timers/promises")>()),
+  setTimeout: async () => undefined,
+}));
+
+const c = { x: -48, y: 66, z: 47 };
+const south = { ...c, z: 48 };
+const corner = { ...south, x: -47 };
+const east = { ...c, x: -47 };
+const upper = { ...east, y: 67 };
+const cuts = [
+  upper,
+  east,
+  { ...c, z: 46, y: 67 },
+  { ...c, z: 46 },
+  { ...c, x: -49, y: 67 },
+  { ...c, x: -49 },
+  { ...c, x: -49, y: 68 },
+];
+const key = (p: Vec3) => [p.x, p.y, p.z].join();
+const center = (p: Vec3) => ({ ...p, x: p.x + 0.5, z: p.z + 0.5 });
+const dig = (p: Vec3) => "dig " + key(p);
+const walk = (p: Vec3) => "walk " + key(p);
+const outward = [dig(upper), walk(south), walk(corner)];
+const roundTrip = [...outward, "pickup 804", walk(south), walk(c)];
+const outer = { x: -46, y: 67, z: 46 };
+type Fault =
+  | "mid swing"
+  | "mid owner"
+  | "mid rain"
+  | "mid lost"
+  | "mid sunset"
+  | "ceiling"
+  | "unsupported"
+  | "shifted"
+  | "height"
+  | "stock drift"
+  | "outside radius"
+  | "lost"
+  | "merged"
+  | "foreign"
+  | "far"
+  | "blocked"
+  | "no return"
+  | "wrong receipt"
+  | "hostile"
+  | "late"
+  | "short budget"
+  | "early receipt"
+  | "late dispatch receipt"
+  | "off center";
+
+type StopFixture = {
+  change: (w: WorldSnapshot) => void;
+  backStrip?: boolean;
+  traceThrows?: boolean;
+  columnOnly?: boolean;
+  inReach?: boolean;
+  collectOnFourth?: "same" | "other";
+};
+function scenario(
+  fault?: Fault,
+  bank: "flat" | "up" | "headroom" | "steep" | "outer" = "flat",
+  stop?: StopFixture,
+) {
+  const pickups: Record<string, unknown>[] = [];
+  const landing = bank === "outer" ? outer : bank === "flat" ? corner : { ...corner, y: 67 };
+  const owner = { x: -88.5, y: 66, z: 7.5 };
+  const site = { x: -88, y: 66, z: 27 };
+  // A stable item outside the upper post can be collected from the corner.
+  const at =
+    bank === "outer"
+      ? {
+          x: fault === "outside radius" ? -45.1 : -45.45,
+          y: fault === "height" ? 67.03 : 67,
+          z: 46.8,
+        }
+      : { x: fault === "far" ? -44.4 : -45.96, y: 67, z: 47.75 };
+  // Use a level landing beyond the north-east corner for the back route.
+  if (stop?.backStrip) Object.assign(at, { x: -45.15, y: 66, z: 46.44 });
+  if (stop?.inReach) Object.assign(at, { x: -46.35, y: 67, z: 47.5 });
+  const installed = new Map(cuts.map((p) => [key(p), p] as const));
+  const terrain = new Set(installed.keys());
+  const recovered = new Set([801, 802, 803]);
+  const actions: string[] = [];
+  const notes: Record<string, unknown>[] = [];
+  const probes: string[] = [];
+  let bot = center(c);
+  let stock = 105;
+  let loose = false;
+  let receipt: number | undefined;
+  let travel = fault === "short budget" ? 21 : 0;
+  let toolCalls = 0;
+  let disposed = 0;
+  let attempts = 0;
+  let observations = 0;
+  const kit = {
+    ready: true,
+    remaining: 56,
+    isCurrent: () => true,
+    usedOne() {
+      this.remaining--;
+    },
+  };
+  const camp = new TimberCamp(
+    c,
+    kit as unknown as HouseWoodTools,
+    () => true,
+    (n) => notes.push(n),
+    stop?.columnOnly ? "cleared-column" : "surveyed-route",
+  );
+  Object.assign(camp, { before: 112, installed, recovered });
+  const disclosure = campDisclosure("recover", c, 7);
+  const logs = () => {
+    if (!loose) return [];
+    const position = { ...at };
+    if (fault === "shifted" && probes.length) position.z -= 0.07;
+    if (fault === "merged" && probes.length) return [{ id: 805, position }];
+    return [{ id: 804, position }];
+  };
+  const snapshot = (): WorldSnapshot => ({
+    botPosition: { ...bot },
+    ownerPosition: owner,
+    worldSpawn: owner,
+    weather: "clear",
+    health: 20,
+    food: 20,
+    nearbyHostiles: [],
+    nearbyEntities: [
+      ...logs().map((d) => ({ ...d, kind: "item" })),
+      ...(fault === "foreign" && loose
+        ? [{ id: 9000, kind: "item", position: center(south) }]
+        : []),
+    ],
+    timeOfDay: 3000,
+    inventorySummary: [{ name: "oak_log", count: stock }],
+  });
+  let during = false;
+  const minecraft = {
+    snapshot: async () => {
+      if (loose) observations++;
+      if (loose && observations === 4 && stop?.collectOnFourth) {
+        loose = false;
+        stock++;
+        receipt = stop.collectOnFourth === "same" ? 804 : 805;
+        actions.push("pickup " + receipt);
+      }
+      if (fault === "stock drift" && probes.length && loose) stock--;
+      const w = snapshot();
+      if (loose && stop) stop.change(w);
+      return w;
+    },
+    campSafetySnapshot: () => {
+      const w = snapshot();
+      if (during && fault === "mid lost") throw Error("private fixture detail");
+      if (during && fault === "mid rain") w.weather = "rain";
+      if (during && fault === "mid sunset") w.timeOfDay = 6500;
+      if (during && fault === "mid owner")
+        w.nearbyHostiles.push({
+          entityId: 17,
+          kind: "zombie",
+          position: { ...owner, y: owner.y + 18 },
+        });
+      if (during && fault === "mid swing")
+        w.nearbyHostiles.push({
+          entityId: 807,
+          kind: "spider",
+          position: { ...bot, x: bot.x + 24 },
+        });
+      if (attempts === 1 && fault === "hostile")
+        w.nearbyHostiles.push({ entityId: 8, kind: "skeleton", position: center(south) });
+      if (attempts === 1 && fault === "late") w.timeOfDay = 6486;
+      return w;
+    },
+    journeyCell: (p: Vec3) => {
+      const log = terrain.has(key(p));
+      const floor =
+        p.y === 65 ||
+        (bank === "outer" && key(p) === key({ ...outer, y: 66 })) ||
+        (fault === "ceiling" && key(p) === key({ ...east, x: -46, y: 68 })) ||
+        (bank !== "flat" &&
+          bank !== "outer" &&
+          p.x === corner.x &&
+          p.z === corner.z &&
+          (p.y === 66 || (bank === "steep" && p.y === 67))) ||
+        (bank === "headroom" && key(p) === key({ ...south, y: 68 }));
+      return {
+        name: log ? "oak_log" : floor ? (fault === "unsupported" ? "glass" : "grass_block") : "air",
+        ground: floor || log,
+        clear: !log && !floor,
+        sky: 15,
+      };
+    },
+    probeDryPath: async (a: Vec3, b: Vec3) => {
+      probes.push(key(a) + ">" + key(b));
+      if (Math.abs(a.y - b.y) > 1 || Math.abs(a.x - b.x) + Math.abs(a.z - b.z) !== 1)
+        return "not a single step";
+      if (fault === "blocked" && key(b) === key(south) && key(a) === key(c)) return "blocked";
+      if (fault === "no return" && key(a) === key(outer)) return "blocked";
+      if (fault === "no return" && key(a) === key(corner) && key(b) === key(south))
+        return "blocked";
+      return [a, b];
+    },
+    followPositions: () => ({ owner, bot }),
+    woodenAxeUses: () => ({ remaining: kit.remaining, held: kit.remaining }),
+    currentMainHand: () => "wooden_axe",
+    canSeeTarget: () => true,
+    inspectBlock: async (p: Vec3) => ({
+      name: terrain.has(key(p)) ? "oak_log" : "air",
+      position: p,
+    }),
+    currentDroppedLogs: logs,
+    watchLogDrop: (p: Vec3) => {
+      const first = key(p) === key(upper);
+      const id = first ? 804 : 840 + cuts.findIndex((v) => key(v) === key(p));
+      let received: number | undefined;
+      const liveDrop = () => (first ? logs().find((d) => d.id === id) : undefined);
+      const collectedId = () => (first ? receipt : received);
+      return {
+        removed() {
+          if (first) loose = true;
+          else {
+            stock++;
+            received = id;
+          }
+        },
+        liveDrop,
+        matches: (n: number) => liveDrop()?.id === n,
+        collectedId,
+        collected: (n: number) => collectedId() === n,
+        dispose: () => disposed++,
+      };
+    },
+  };
+  const ctx = {
+    trace(event: string, fields: Record<string, unknown>) {
+      if (event !== "camp_pickup") return;
+      pickups.push({ ...fields });
+      if (stop?.traceThrows) throw Error("private trace failure 808");
+    },
+    minecraft,
+    signal: new AbortController().signal,
+    isCurrent: () => true,
+    taskController: {
+      budgetSnapshot: () => ({ limits: disclosure.limits, toolCalls, horizontalTravel: travel }),
+      current: () => ({ disclosure }),
+      isLeaseLive: () => true,
+      allowsTaskAction: () => true,
+    },
+    budget: {
+      begin: () => true,
+      end: () => {},
+      snapshot: () => ({}),
+      checkLease: () => ({ ok: true }),
+      consume: (_kind: string, _lease: unknown, cost: { horizontalTravel: number }) => ({
+        ok:
+          ++toolCalls <= disclosure.limits.maxToolCalls &&
+          travel + cost.horizontalTravel <= disclosure.limits.maxHorizontalTravel,
+      }),
+      recordHorizontalTravel: (n: number) => (travel += n),
+      unconfirmedTravel: () => 0,
+    },
+    executor: {
+      isBusy: () => false,
+      execute: async (
+        a: { kind: string; position: Vec3 },
+        _: unknown,
+        fence: { roadStillSafe(): boolean; campSwingSafe?(): boolean },
+      ) => {
+        if (a.kind === "move_to") {
+          attempts++;
+          if (fault === "lost" && attempts === 1) loose = false;
+          if (fault === "late dispatch receipt" && attempts === 5 && loose) {
+            loose = false;
+            stock++;
+            receipt = 804;
+            actions.push("pickup " + receipt);
+          }
+        }
+        if (!fence.roadStillSafe()) return { status: "denied" };
+        if (fault?.startsWith("mid ") && a.kind === "dig_block") {
+          during = true;
+          if (fence.campSwingSafe?.() === false) return { status: "cancelled" };
+        }
+        const p = a.position;
+        if (a.kind === "dig_block") {
+          actions.push(dig(p));
+          terrain.delete(key(p));
+        } else if (a.kind === "move_to") {
+          actions.push(walk(p));
+          bot = center(p);
+          if (key(p) === key(c) && fault === "off center") bot.x += 0.4;
+          if (
+            key(p) === key(fault === "early receipt" ? { ...east, x: -46 } : landing) &&
+            loose &&
+            logs()[0]?.id === 804
+          ) {
+            loose = false;
+            stock++;
+            receipt = fault === "wrong receipt" ? 805 : 804;
+            actions.push("pickup " + receipt);
+          }
+        } else actions.push(a.kind);
+        return { status: "completed" };
+      },
+    },
+  } as unknown as ScoutContext;
+  return {
+    actions,
+    probes,
+    notes,
+    terrain,
+    recovered,
+    pickups,
+    reason: () => camp.pauseMessage,
+    run: () => camp.run(ctx, "recover", site),
+    state: () => ({ stock, travel, disposed, attempts, observations }),
+  };
+}
+
+it.each([
+  ["mid swing", "我周围 24 格内有敌对生物"],
+  ["mid owner", "你周围 18 格内有敌对生物"],
+  ["mid rain", "拆除需要晴天"],
+  ["mid lost", "无法实时核实掩体周围环境"],
+  ["mid sunset", "已超出掩体回收时段"],
+] as const)("reports cancellation without granting a checkpoint: %s", async (fault, why) => {
+  const s = scenario(fault);
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([]);
+  expect(s.recovered.size).toBe(3);
+  expect(s.reason()).toContain(why);
+  expect(s.reason()).toContain("尚未核实");
+  expect(s.reason()).not.toContain("private");
+  expect(s.notes).toContainEqual(expect.objectContaining({ event: "stopped", reason: s.reason() }));
+  expect(s.notes).not.toContainEqual(expect.objectContaining({ event: "checkpoint" }));
+});
+
+it("collects the upper log via the south opening and retraces both steps before cutting the east base", async () => {
+  const s = scenario();
+  expect(await s.run()).toBe(true);
+  expect(s.actions).toEqual([...roundTrip, ...cuts.slice(1).map(dig)]);
+  expect(s.state()).toMatchObject({ stock: 112, travel: 4, disposed: 7, attempts: 4 });
+  for (const [from, to] of [
+    [c, south],
+    [south, corner],
+    [corner, south],
+    [south, c],
+  ] as const)
+    expect(s.probes).toContain(key(from) + ">" + key(to));
+  expect(s.state().observations).toBeGreaterThanOrEqual(2);
+  expect(s.recovered.has(804)).toBe(true);
+  expect(s.recovered.size).toBe(10);
+  expect(s.notes.at(-1)?.event).toBe("done");
+});
+
+it.each([
+  "lost",
+  "merged",
+  "blocked",
+  "foreign",
+  "far",
+  "short budget",
+  "hostile",
+  "late",
+] as const)("keeps the lower log and refuses the first unsafe step on %s", async (fault) => {
+  const s = scenario(fault);
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.recovered.size).toBe(3);
+  expect(s.state()).toMatchObject({ stock: 105, disposed: 1 });
+  if (fault === "lost" || fault === "hostile" || fault === "late")
+    expect(s.state().attempts).toBe(1);
+  if (fault === "merged" || fault === "blocked") expect(s.probes.length).toBeGreaterThan(0);
+});
+
+it("never enters the corner if the reverse edge is blocked", async () => {
+  const s = scenario("no return");
+  expect(await s.run()).toBe(false);
+  expect(s.probes).toContain(key(corner) + ">" + key(south));
+  expect(s.actions).not.toContain(walk(corner));
+  expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
+});
+
+it("does not accept an inventory increase and a different entity's valid receipt", async () => {
+  const s = scenario("wrong receipt");
+  expect(await s.run()).toBe(false);
+  expect(s.actions.slice(0, 4)).toEqual([...outward, "pickup 805"]);
+  expect(s.state().stock).toBe(106);
+  expect(s.recovered.size).toBe(3);
+  expect(s.terrain.has(key(east))).toBe(true);
+});
+
+it("requires a centered return even with the right receipt and inventory", async () => {
+  const s = scenario("off center");
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual(roundTrip);
+  expect(s.terrain.has(key(east))).toBe(true);
+});
+
+it("uses the one-block rise at the south-east corner", async () => {
+  const s = scenario(undefined, "up");
+  const end = { ...corner, y: 67 };
+  expect(await s.run()).toBe(true);
+  expect(s.actions.slice(0, 7)).toEqual([
+    dig(upper),
+    walk(south),
+    walk(end),
+    "pickup 804",
+    walk(south),
+    walk(c),
+    dig(east),
+  ]);
+  expect(s.probes).toContain(key(end) + ">" + key(south));
+  expect(s.state().travel).toBe(4);
+});
+it.each(["headroom", "steep"] as const)("refuses a blocked climb, %s", async (bank) => {
+  const s = scenario(undefined, bank);
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([dig(upper)]);
+});
+
+// Early pickup shortens the return route by a single step.
+it("returns from the adjacent flat cell if the item was already picked up", async () => {
+  const s = scenario("early receipt", "outer");
+  const path = [c, south, corner, { ...corner, x: -46 }, { ...east, x: -46 }];
+  expect(await s.run()).toBe(true);
+  expect(s.actions).toEqual([
+    dig(upper),
+    ...path.slice(1).map(walk),
+    "pickup 804",
+    ...path.slice(0, -1).reverse().map(walk),
+    ...cuts.slice(1).map(dig),
+  ]);
+  expect(s.state()).toMatchObject({ travel: 8, stock: 112 });
+});
+it("does not climb or cut when a pickup invalidates the last outward dispatch", async () => {
+  const s = scenario("late dispatch receipt", "outer");
+  expect(await s.run()).toBe(false);
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.actions).not.toContain(walk(outer));
+  expect(s.actions).not.toContain(dig(east));
+  expect(s.actions.at(-1)).toBe("pickup 804");
+});
+it("retraces the full strip after an independently probed final rise", async () => {
+  const s = scenario(undefined, "outer");
+  const flat = [
+    { ...corner, x: -46 },
+    { ...east, x: -46 },
+  ];
+  const path = [c, south, corner, ...flat, outer];
+  expect(await s.run()).toBe(true);
+  expect(s.actions).toEqual([
+    dig(upper),
+    ...path.slice(1).map(walk),
+    "pickup 804",
+    ...path.slice(0, -1).reverse().map(walk),
+    ...cuts.slice(1).map(dig),
+  ]);
+  for (let i = 1; i < path.length; i++) {
+    expect(s.probes).toContain(key(path[i - 1]!) + ">" + key(path[i]!));
+    expect(s.probes).toContain(key(path[i]!) + ">" + key(path[i - 1]!));
+  }
+  expect(s.recovered.has(804)).toBe(true);
+  expect(s.state()).toMatchObject({ travel: 10, stock: 112 });
+});
+
+it.each([
+  "no return",
+  "ceiling",
+  "unsupported",
+  "shifted",
+  "height",
+  "stock drift",
+  "outside radius",
+  "lost",
+  "merged",
+  "foreign",
+  "short budget",
+  "hostile",
+] as const)("retains the east base without walking on an unsafe outer rise: %s", async (fault) => {
+  const s = scenario(fault, "outer");
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.recovered.has(804)).toBe(false);
+  if (fault === "ceiling" || fault === "unsupported") expect(s.reason()).toMatch(/高一格/);
+  if (fault === "no return")
+    expect(s.probes).toContain(key(outer) + ">" + key({ ...east, x: -46 }));
+});
+
+it("does not accept a substitute receipt after climbing the outer bank", async () => {
+  const s = scenario("wrong receipt", "outer");
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toContain("pickup 805");
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.recovered.has(804)).toBe(false);
+});
+
+type RouteStopCase = StopFixture & {
+  reason: "hostile" | "item" | "player" | "spawn" | "missing_entities";
+  index?: number;
+  label: RegExp;
+};
+const stops: RouteStopCase[] = [
+  {
+    reason: "item",
+    index: 0,
+    label: /其他物品/,
+    change: (w) => {
+      w.nearbyEntities!.push({ id: 808, kind: "item", position: center(south) });
+    },
+  },
+  {
+    reason: "hostile",
+    index: 1,
+    label: /敌对生物/,
+    traceThrows: true,
+    change: (w) => {
+      // Exactly 24 from the first step and 25 from the camp centre.
+      w.nearbyHostiles.push({
+        entityId: 808,
+        kind: "skeleton",
+        position: { ...center(south), z: 72.5 },
+      });
+    },
+  },
+  {
+    reason: "player",
+    index: 2,
+    label: /玩家/,
+    change: (w) => {
+      // The first step is exactly two blocks away, outside the strict item/player test.
+      w.nearbyEntities!.push({
+        id: 808,
+        kind: "player",
+        position: { ...center(corner), x: -45.5 },
+      });
+    },
+  },
+  {
+    reason: "spawn",
+    index: 3,
+    label: /出生点/,
+    backStrip: true,
+    change: (w) => {
+      // sqrt(325) from c, exactly 16 from the third cell (-46,66,48).
+      w.worldSpawn = { x: -30, y: 66, z: 48 };
+    },
+  },
+  {
+    reason: "hostile",
+    index: 5,
+    label: /敌对生物/,
+    backStrip: true,
+    change: (w) => {
+      w.nearbyHostiles.push({
+        entityId: 808,
+        kind: "skeleton",
+        position: { x: -45.5, y: 66, z: 22.5 },
+      });
+    },
+  },
+  {
+    reason: "missing_entities",
+    label: /实体/,
+    change: (w) => {
+      delete w.nearbyEntities;
+    },
+  },
+];
+
+it.each(stops)("reports the pre-probe stop $reason at $index without moving", async (stop) => {
+  const s = scenario(undefined, "flat", { ...stop, columnOnly: true });
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.probes).toEqual([]);
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.recovered.has(804)).toBe(false);
+  expect(s.notes).not.toContainEqual(expect.objectContaining({ event: "checkpoint" }));
+  // Post-cut, next loop entrance and the shared settling observation only.
+  expect(s.state()).toEqual({ stock: 105, travel: 0, disposed: 1, attempts: 0, observations: 3 });
+  expect(s.pickups).toStrictEqual([
+    {
+      status: "stopped",
+      reason: stop.reason,
+      ...(stop.index === undefined ? {} : { index: stop.index }),
+    },
+  ]);
+  const text = s.reason() ?? "";
+  expect(text).toMatch(stop.label);
+  if (stop.index === undefined) expect(text).not.toMatch(/第\s*\d+\s*格/);
+  else if (stop.index === 0) expect(text).toMatch(/营心|中心/);
+  else expect(text).toMatch(new RegExp("第\\s*" + stop.index + "\\s*格"));
+  expect(text).not.toMatch(/808|804|skeleton|private|[-−]\d|\d+\.\d+|\d+\s*[,，]\s*\d+/);
+});
+
+it.each([false, true])(
+  "keeps the uncollected base and never walks out a different opening, back strip=%s",
+  async (backStrip) => {
+    const s = scenario(undefined, "flat", { columnOnly: true, backStrip, change: () => {} });
+    expect(await s.run()).toBe(false);
+    expect(s.actions).toEqual([dig(upper)]);
+    expect(s.probes).toEqual([]);
+    expect(s.terrain.has(key(east))).toBe(true);
+    expect(s.recovered.size).toBe(3);
+    expect(s.reason()).toMatch(/东柱.*下层.*未拆/);
+    expect(s.pickups).toContainEqual({ status: "stopped", reason: "column" });
+    expect(s.state()).toMatchObject({ stock: 105, travel: 0, observations: 3 });
+  },
+);
+
+it.each(["same", "other", undefined] as const)(
+  "requires the original pickup at the centre before another swing (%s)",
+  async (collectOnFourth) => {
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      inReach: true,
+      ...(collectOnFourth ? { collectOnFourth } : {}),
+      change: () => {},
+    });
+    expect(await s.run()).toBe(collectOnFourth === "same");
+    expect(s.probes).toEqual([]);
+    expect(s.state().travel).toBe(0);
+    if (collectOnFourth === "same") {
+      expect(s.actions).toEqual([dig(upper), "pickup 804", ...cuts.slice(1).map(dig)]);
+      expect(s.recovered.size).toBe(10);
+      expect(s.state().stock).toBe(112);
+    } else {
+      expect(s.terrain.has(key(east))).toBe(true);
+      expect(s.recovered.has(804)).toBe(false);
+      expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
+      if (!collectOnFourth) expect(s.state().observations).toBe(6);
+    }
+  },
+);
+
+it("does not blame the travel budget for a route the permit never allowed", async () => {
+  const s = scenario("short budget", "outer", { columnOnly: true, change: () => {} });
+  expect(await s.run()).toBe(false);
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.probes).toEqual([]);
+  expect(s.reason()).not.toContain("额度");
+  expect(s.pickups).toEqual([{ status: "stopped", reason: "column" }]);
+});

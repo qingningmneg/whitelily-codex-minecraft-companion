@@ -14,7 +14,28 @@ import type { DynamicToolSpec } from "./generated/v2/DynamicToolSpec.js";
 
 export interface MinecraftDynamicTools {
   readonly specs: readonly DynamicToolSpec[];
+  specsForTurn?(lease: string): readonly DynamicToolSpec[];
   call(params: DynamicToolCallParams): Promise<DynamicToolCallResponse>;
+}
+
+function record(value: JsonValue | undefined) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : undefined;
+}
+
+// Narrow the generated action union for direct providers. A model sees the
+// current task's permitted choices. Admission still checks the live lease,
+// queue, observations, confirmation and budget on every individual call.
+function actionsForTurn(schema: JsonValue, allowed: ReadonlySet<string>) {
+  const copy = structuredClone(schema);
+  const properties = record(record(copy)?.properties);
+  const items = record(record(properties?.actions)?.items);
+  if (!items || !Array.isArray(items.oneOf)) return;
+  items.oneOf = items.oneOf.filter((branch) => {
+    const fields = record(record(branch)?.properties);
+    const kind = record(fields?.kind)?.const;
+    return typeof kind === "string" && allowed.has(kind);
+  });
+  return items.oneOf.length ? copy : undefined;
 }
 
 const MAX_MODEL_VISIBLE_TOOL_DESCRIPTION_CHARS = 4_096;
@@ -59,7 +80,14 @@ function modelVisibleDescription(
     name === "minecraft_enqueue_actions"
       ? `INPUT_CONTRACT=${ENQUEUE_ACTION_INPUT_CONTRACT}`
       : `INPUT_JSON_SCHEMA=${JSON.stringify(inputSchema)}`;
-  const visible = `${description}\n${contract}`;
+  const selector =
+    name === "minecraft_find_blocks" || name === "minecraft_find_block"
+      ? [
+          "For Java 1.21.5 query only the requested material. Use dirt for 泥土, grass_block for 草方块, short_grass for 矮草丛, tall_grass for 高草丛. These are distinct. There is no grass ID. Never add another material for an exact request.",
+          "A specified dye and material form a single ID. For an unspecified decorative material, use a bounded plural search over several matching dyed building materials (wool, concrete, stained_glass, terracotta) or ask which material. Never guess a single material, ore, or a colour_block ID. A result does not identify who placed a block.",
+        ].join(" ") + "\n"
+      : "";
+  const visible = `${description}\n${selector}${contract}`;
   if (visible.length > MAX_MODEL_VISIBLE_TOOL_DESCRIPTION_CHARS) {
     throw new Error("Minecraft dynamic tool description exceeds its bounded budget");
   }
@@ -100,6 +128,25 @@ export function createMinecraftDynamicTools(
 
   return Object.freeze({
     specs,
+    specsForTurn(lease: string) {
+      if (!dependencies.budget.currentTaskLease(lease)) return [];
+      const allowed = new Set<string>(dependencies.budget.authorizedActions(lease));
+      const visible: DynamicToolSpec[] = [];
+      for (const spec of specs) {
+        if (spec.type !== "function") continue;
+        if (spec.name === "minecraft_enqueue_actions") {
+          const inputSchema = actionsForTurn(spec.inputSchema, allowed);
+          if (inputSchema) visible.push({ ...spec, inputSchema });
+        } else if (
+          spec.name === "minecraft_get_action_queue" ||
+          spec.name === "minecraft_cancel_queued_actions" ||
+          allowed.has(spec.name.slice("minecraft_".length))
+        ) {
+          visible.push(spec);
+        }
+      }
+      return visible;
+    },
     async call(params: DynamicToolCallParams): Promise<DynamicToolCallResponse> {
       if (params.namespace !== null || !isMinecraftToolName(params.tool)) {
         return failure("Minecraft tool is unavailable");

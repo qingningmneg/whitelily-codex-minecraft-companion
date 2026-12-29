@@ -284,7 +284,7 @@ describe("bilingual control-center home", () => {
     const edit = await screen.findByRole("button", { name: "调整本次" });
     expect(screen.getByText("5 分钟")).toBeTruthy();
     fireEvent.click(edit);
-    const calls = screen.getByLabelText("工具调用");
+    const calls = screen.getByLabelText("操作次数");
     const duration = screen.getByLabelText("持续时间");
     expect(calls).toHaveProperty("value", "20");
     expect(duration).toHaveProperty("value", "300");
@@ -319,7 +319,7 @@ describe("bilingual control-center home", () => {
     );
     result.resolve(limits);
     await screen.findByText("本次任务上限已更新。");
-    expect(screen.getByText("工具调用 9 / 96")).toBeTruthy();
+    expect(screen.getByText("操作次数 9 / 96")).toBeTruthy();
     expect(screen.getByText("10 分钟")).toBeTruthy();
     expect(api.stopTask).not.toHaveBeenCalled();
   });
@@ -365,9 +365,9 @@ describe("bilingual control-center home", () => {
     const open = async () =>
       fireEvent.click(await screen.findByRole("button", { name: "新任务默认值" }));
     await open();
-    expect(await screen.findByLabelText("工具调用")).toHaveProperty("value", "64");
+    expect(await screen.findByLabelText("操作次数")).toHaveProperty("value", "64");
     expect(screen.getByLabelText("危险操作")).toHaveProperty("value", "0");
-    fireEvent.change(screen.getByLabelText("工具调用"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("操作次数"), { target: { value: "" } });
     fireEvent.change(screen.getByLabelText("方块变更"), { target: { value: "80" } });
     fireEvent.change(screen.getByLabelText("水平移动"), { target: { value: "1024" } });
     fireEvent.change(screen.getByLabelText("持续时间"), { target: { value: "1200" } });
@@ -721,9 +721,9 @@ describe("bilingual control-center home", () => {
     expect(screen.getByText("gpt-5.6")).toBeTruthy();
     expect(screen.getByRole("heading", { name: "安全预设" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "任务预算" })).toBeTruthy();
-    expect(screen.getByText("工具调用 7 / 20")).toBeTruthy();
+    expect(screen.getByText("操作次数 7 / 20")).toBeTruthy();
     expect(screen.getByText("方块变更 24 / 80")).toBeTruthy();
-    expect(screen.getByRole("meter", { name: "工具调用 7 / 20" })).toBeTruthy();
+    expect(screen.getByRole("meter", { name: "操作次数 7 / 20" })).toBeTruthy();
     expect(screen.getByRole("meter", { name: "方块变更 24 / 80" })).toBeTruthy();
     expect(screen.getByRole("meter", { name: "水平移动 38 / 160" })).toBeTruthy();
     expect(screen.getByRole("meter", { name: "危险操作 0 / 2" })).toBeTruthy();

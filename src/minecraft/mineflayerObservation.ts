@@ -87,6 +87,22 @@ export function selectSnapshotEntities(bot: Bot): Bot["entity"][] {
     .slice(0, MAX_SNAPSHOT_ENTITIES);
 }
 
+// The ordinary entity page is also an attack/drop authorization boundary.
+// Keep unlisted hostiles local to this observation. No IDs, types or extra
+// snapshot fields are exposed to model, diagnostics or action dispatch.
+const outsidePage = new WeakMap<WorldSnapshot, readonly Vec3[]>();
+
+export function loadedHostileWithin(
+  w: WorldSnapshot,
+  at: Vec3,
+  radius: number,
+  maxHeightDifference = Infinity,
+): boolean {
+  const near = (p: Vec3) =>
+    Math.abs(at.y - p.y) <= maxHeightDifference && distanceSquared(p, at) <= radius * radius;
+  return w.nearbyHostiles.some((t) => near(t.position)) || !!outsidePage.get(w)?.some(near);
+}
+
 export function createWorldSnapshot(
   bot: Bot,
   ownerUsername: string,
@@ -106,12 +122,18 @@ export function createWorldSnapshot(
     .filter((entity) => entity.type === "hostile" && tracking.hostileEntityIds.has(entity.id))
     .slice(0, MAX_KNOWN_HOSTILES);
 
-  return {
+  const snapshot: WorldSnapshot = {
     botPosition: toVec3(bot.entity.position),
     ...(tracking.worldSpawn ? { worldSpawn: toVec3(tracking.worldSpawn) } : {}),
     botYaw: bot.entity.yaw,
     botPitch: bot.entity.pitch,
+    ...("eyeHeight" in bot.entity &&
+    typeof bot.entity.eyeHeight === "number" &&
+    Number.isFinite(bot.entity.eyeHeight)
+      ? { botEyeHeight: bot.entity.eyeHeight }
+      : {}),
     ...(ownerPosition ? { ownerPosition: toVec3(ownerPosition) } : {}),
+    ...(ownerPosition && owner && Number.isFinite(owner.yaw) ? { ownerYaw: owner.yaw } : {}),
     health: bot.health,
     food: bot.food,
     timeOfDay: bot.time.timeOfDay,
@@ -131,4 +153,19 @@ export function createWorldSnapshot(
       position: toVec3(entity.position),
     })),
   };
+  if (entities.length === MAX_SNAPSHOT_ENTITIES) {
+    const page = new Set(entities);
+    const extra: Vec3[] = [];
+    for (const entity of Object.values(bot.entities)) {
+      if (
+        entity.type === "hostile" &&
+        entity.isValid !== false &&
+        !page.has(entity) &&
+        isSnapshotEntity(entity)
+      )
+        extra.push(toVec3(entity.position));
+    }
+    if (extra.length) outsidePage.set(snapshot, extra);
+  }
+  return snapshot;
 }

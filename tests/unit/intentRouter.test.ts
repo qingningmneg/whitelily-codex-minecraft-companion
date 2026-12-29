@@ -21,18 +21,86 @@ const world = {
 
 const profile = createDefaultCompanionProfile("00000000-0000-4000-8000-000000000001");
 
-function intentTurn(overrides: Partial<Parameters<typeof buildOwnerIntentTurn>[0]> = {}) {
-  return buildOwnerIntentTurn({
-    ownerMessage: "请过来找我",
-    mode: "friend",
-    profile,
-    world,
-    memories: [],
-    activeTask: null,
-    farmingPermission: { status: "unknown", pending: false },
-    ...overrides,
-  });
+function intentTurn(
+  overrides: Partial<Parameters<typeof buildOwnerIntentTurn>[0]> = {},
+  full = false,
+) {
+  return buildOwnerIntentTurn(
+    {
+      ownerMessage: "请过来找我",
+      mode: "friend",
+      profile,
+      world,
+      memories: [],
+      activeTask: null,
+      farmingPermission: { status: "unknown", pending: false },
+      ...overrides,
+    },
+    full,
+  );
 }
+
+it.each([
+  ["原木小屋", "starter"],
+  ["红砖乡舍", "cottage"],
+  ["晴光别墅", "modern"],
+  ["雪岭木屋", "chalet"],
+  ["樱庭重檐", "sakura"],
+])("maps the displayed %s name in both studio and full prompts", (title, style) => {
+  const input = { ownerMessage: `请预览一栋${title}，宽11深14高9` };
+  const studio = intentTurn(input);
+  expect(studio).toContain("当前方案 null");
+  for (const prompt of [studio, intentTurn(input, true)]) {
+    expect(prompt).toContain(`${style} ${title}`);
+    expect(prompt).toContain("提到具体房型时必须填写对应 style");
+    expect(prompt).toContain("新建预览必须 edit=false");
+  }
+});
+
+it.each([
+  "以前我盖房子总爱给屋顶加花，完工时很开心。",
+  "我喜欢钓鱼，黄昏时湖面很好看。",
+  "请在左边的绿色标记旁预览一栋原木小屋。",
+  "请你用鱼竿帮我钓两条鱼。",
+])("keeps a non-action choice after the studio input for %s", (ownerMessage) => {
+  const prompt = intentTurn({ ownerMessage });
+  const [request, policy] = prompt.split("\nEND_OWNER_MESSAGE\n");
+  expect(request).toContain(JSON.stringify({ ownerMessage }));
+  expect(policy).toContain("主人自己的经历、感受和玩法建议");
+  expect(policy).toContain('"kind":"chat"');
+  expect(policy).toContain("明确请白百合");
+  expect(prompt).toContain('"kind":"house_design"');
+  expect(prompt).toContain('"kind":"rod_fishing"');
+  if (ownerMessage.includes("标记")) expect(policy).toContain("marker");
+});
+
+it("only offers editing when there is a current drawing", () => {
+  const ownerMessage = "请重新设计一座带窗的原木小屋";
+  const houseDraft = {
+    style: "starter" as const,
+    width: 7,
+    depth: 7,
+    height: 6,
+    garden: false,
+    chimney: false,
+    skylight: false,
+    balcony: false,
+    revision: 1,
+    status: "preview",
+    built: 0,
+  };
+  for (const full of [true, false]) {
+    const fresh = intentTurn({ ownerMessage, houseDraft: null }, full);
+    expect(fresh).not.toMatch(/"?edit"?[:=]true/u);
+    expect(fresh).toContain("重新设计");
+    expect(fresh).not.toContain('"chimney":true');
+    expect(fresh).toContain("没提到的尺寸和配件一律省略");
+    expect(fresh).toContain("clarify");
+    const existing = intentTurn({ ownerMessage: "在屋顶添一个天窗", houseDraft }, full);
+    expect(existing).toMatch(/"?edit"?[:=]true/u);
+    expect(existing).toContain('"revision":1');
+  }
+});
 
 function taskDecision(
   allowedActions: readonly string[],
@@ -907,6 +975,13 @@ describe("buildOwnerIntentTurn", () => {
     expect(
       intentTurn({ dialogue, ownerMessage: "还需要等多久？", activeTask: waiting }),
     ).not.toContain(example);
+  });
+
+  it("grounds first-turn play suggestions in the version being discussed", () => {
+    const dialogue = { speaker: "owner" as const, hasNewEvidence: true, preferences: {} };
+    const prompt = intentTurn({ dialogue, ownerMessage: "沙盒游戏里有什么有趣的玩法？" });
+    expect(prompt).toContain("区分原版与模组");
+    expect(prompt).toContain("具体例子");
   });
 
   it("preserves the clarification example when there are no prior owner turns", () => {

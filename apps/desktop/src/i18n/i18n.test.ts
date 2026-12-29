@@ -13,7 +13,7 @@ describe("desktop message catalogs", () => {
   });
 
   it("interpolates every required value as plain text", () => {
-    expect(translate("zh-CN", "budget.toolCalls", { limit: 20, used: 7 })).toBe("工具调用 7 / 20");
+    expect(translate("zh-CN", "budget.toolCalls", { limit: 20, used: 7 })).toBe("操作次数 7 / 20");
     expect(translate("en", "budget.toolCalls", { limit: 20, used: 7 })).toBe("Tool calls 7 / 20");
   });
 

@@ -31,6 +31,8 @@ export interface TrustedToolConsumption {
 
 export interface TurnToolAuthorization {
   readonly allowedActions?: readonly ToolActionKind[];
+  /** Optional filter on a read-only query. Never grants permission for a tool. */
+  readonly singleBlock?: string;
 }
 
 export interface TurnToolBudgetSnapshot {
@@ -112,6 +114,7 @@ export class TurnToolBudget {
   private taskLease: TaskLease | undefined;
   private ownsTaskLease = false;
   private allowedActions: ReadonlySet<ToolActionKind> | undefined;
+  private singleBlock: string | undefined;
 
   constructor(private readonly taskBudget = new TaskControllerBudget()) {}
 
@@ -125,6 +128,7 @@ export class TurnToolBudget {
     this.cumulativeHorizontalTravel = 0;
     this.taskLease = taskLease ?? this.taskBudget.begin();
     this.ownsTaskLease = taskLease === undefined;
+    this.singleBlock = authorization.singleBlock;
     if (authorization.allowedActions === undefined) {
       this.allowedActions = undefined;
     } else {
@@ -142,6 +146,7 @@ export class TurnToolBudget {
     this.activity = undefined;
     this.ended = true;
     this.activeLease = undefined;
+    this.singleBlock = undefined;
     for (const listener of [...this.endListeners]) listener();
     if (this.ownsTaskLease) this.taskBudget.invalidate("completed");
     this.taskLease = undefined;
@@ -167,6 +172,10 @@ export class TurnToolBudget {
   authorizedActions(lease?: string): readonly ToolActionKind[] {
     if (!this.checkLease(lease).ok) return [];
     return this.allowedActions === undefined ? [...TOOL_ACTION_KINDS] : [...this.allowedActions];
+  }
+
+  queryBlockFilter(lease: string): string | undefined {
+    return this.singleBlock && this.currentTaskLease(lease) ? this.singleBlock : undefined;
   }
 
   consume(

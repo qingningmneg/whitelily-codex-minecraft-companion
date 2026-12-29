@@ -394,12 +394,14 @@ export async function runDelivery(
               "存入" +
               label +
               (slot === "input" ? "的原料格" : slot === "fuel" ? "的燃料格" : "") +
-              "（" +
-              [box.x, box.y, box.z].join(", ") +
-              "），核对过" +
+              "，核对过" +
               (furnace ? "熔炉" : barrel ? "木桶" : "箱子") +
               "和背包了。",
           };
+        if (outcome.deposit === "lid_blocked")
+          return fail(label + "上方有方块挡住箱盖，我没放进去。请先清出箱盖上方的空间。");
+        if (outcome.deposit === "out_of_sight")
+          return fail("我从这里看不到" + label + "，没有放进去。请检查中间的遮挡和区块加载情况。");
         return fail(
           outcome.deposit === "no_space"
             ? label + "空间不够，我没放进去。"

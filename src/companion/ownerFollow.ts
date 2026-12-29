@@ -79,8 +79,28 @@ export async function runOwnerFollow(
     reserve(): void;
     notify(text: string): Promise<void>;
   },
-  untilNear = false,
+  untilNear: boolean | "once" | "once-en" = false,
 ) {
+  // One-off walks have no teleport or chase authorization. The mining
+  // routine's existing boolean mode and continuous follow remain separate.
+  const once = typeof untilNear === "string";
+  const report = (pair: { bot: Vec3; owner: Vec3 }) => {
+    const { bot, owner } = pair;
+    const gap = Math.hypot(bot.x - owner.x, bot.y - owner.y, bot.z - owner.z);
+    const cells = Math.hypot(
+      Math.floor(bot.x) - Math.floor(owner.x),
+      Math.floor(bot.y) - Math.floor(owner.y),
+      Math.floor(bot.z) - Math.floor(owner.z),
+    );
+    if (!Number.isFinite(gap) || !(cells <= 2)) return stop("我已停下，但还没核实走到你身边。");
+    return {
+      status: "completed" as const,
+      reply:
+        untilNear === "once-en"
+          ? "I'm about " + gap.toFixed(1) + " blocks from you now."
+          : "我现在离你大约 " + gap.toFixed(1) + " 格。",
+    };
+  };
   const { minecraft, budget, taskController, taskLease, executor, ownerUsername, signal } = ctx;
   const task = taskController.current();
   if (
@@ -215,6 +235,7 @@ export async function runOwnerFollow(
     while (live()) {
       const pair = minecraft.followPositions(ownerUsername);
       if (!pair) {
+        if (once) return stop(missing);
         if (!minecraft.teleportToOwner || !(await minecraft.isOwnerOnline(ownerUsername)))
           return stop(missing);
         if (waitForSight || denied) {
@@ -237,7 +258,8 @@ export async function runOwnerFollow(
         dy = owner.y - bot.y;
       const distance = Math.hypot(dx, dz);
       if (!Number.isFinite(distance + Math.abs(dy))) return stop(missing);
-      if (distance <= 3.2 && Math.abs(dy) <= 2) {
+      if (once && report(pair).status === "completed") return report(pair);
+      if (!once && distance <= 3.2 && Math.abs(dy) <= 2) {
         if (untilNear) return { status: "completed" as const, reply: "" };
         stalled = 0;
         waitingAt = undefined;
@@ -280,6 +302,13 @@ export async function runOwnerFollow(
       }
       const result = await action;
       if (!live()) return stop(inactive);
+      if (once) {
+        if (result.status !== "completed") return stop(blocked);
+        await delay(200, undefined, { signal });
+        if (!live()) return stop(inactive);
+        const final = minecraft.followPositions(ownerUsername);
+        return final ? report(final) : stop(missing);
+      }
       const failure =
         result.status === "failed" && result.worldMutated !== false
           ? navigationFailure(result.reason, ownerUsername)

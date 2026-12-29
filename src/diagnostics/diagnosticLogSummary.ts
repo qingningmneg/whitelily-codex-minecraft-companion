@@ -1,5 +1,5 @@
 import { modelIssueSchema } from "../codex/modelIssue.js";
-import { supportEvents } from "./supportEvents.js";
+import { supportEvents, supportFieldFilter } from "./supportEvents.js";
 
 // The inputs can be from older releases or hand-edited. A plausible field
 // name alone is never sufficient to export an arbitrary string.
@@ -11,6 +11,9 @@ for (const event of supportEvents) events.add(event);
 const categories = new Map([
   ["event", events],
   ["level", words("info error warn")],
+  ["campWindow", words("early late")],
+  ["dropState", words("height_unconfirmed out_of_range in_range count_mismatch")],
+  ["campResult", words("selected aborted deferred no_site_by_sunset")],
   [
     "kind",
     words(
@@ -66,7 +69,7 @@ const limits = words(
   "maxToolCalls maxBlockChanges maxHorizontalTravel maxDurationMs maxDangerousOperations",
 );
 const measures = words(
-  "count attempt index retryCount schemaVersion counter limit used expectedActionCategoryCount modelWaitMs queuedMs toolMs elapsedMs batch targets maximum protectedCount mined gained pages truncatedPages pageCandidates supplemented checked ready approach hidden unsafe unknown path tool changed far empty probes blockedProbes unknownProbes probeLimit readLimit waterAdjacent lavaAdjacent deferred",
+  "count attempt index retryCount schemaVersion counter limit used expectedActionCategoryCount modelWaitMs queuedMs toolMs elapsedMs batch targets maximum protectedCount mined gained pages truncatedPages pageCandidates supplemented checked ready approach hidden unsafe unknown path tool changed far empty probes blockedProbes unknownProbes probeLimit readLimit waterAdjacent lavaAdjacent deferred candidates nearBuild dryBlocked dryStartBlocked dryEndBlocked dryNoPath dryInvalidPath dryRecheckBlocked dryUnknown dryEmpty tooLong badStart badEnd siteRange ownerRange diagonalStep dropHeightMilli dropRadiusMilli settleLeft",
 );
 const flags = words("continuous deepOnly dig enabled healthProbe connected");
 const dates = words("at timestamp enqueuedAt endedAt startedAt");
@@ -93,6 +96,12 @@ function scalar(key: string, value: unknown) {
   return categories.get(key)?.has(value) === true;
 }
 
+const traceMetadata = words("event level at startedAt");
+function traceScalar(allow: (key: string, value: unknown) => boolean) {
+  return (key: string, value: unknown) =>
+    traceMetadata.has(key) ? scalar(key, value) : allow(key, value);
+}
+
 export function diagnosticLog(value: string, audit: boolean) {
   const lines: string[] = [];
   const recentFailures: Row[] = [];
@@ -113,10 +122,10 @@ export function diagnosticLog(value: string, audit: boolean) {
     truncated = false;
   let firstAt: string | undefined, lastAt: string | undefined;
   let latestScan: Row | undefined;
-  const clean = (source: Row, fields?: Set<string>) => {
+  const clean = (source: Row, accept = scalar) => {
     const result: Row = {};
     for (const [k, v] of Object.entries(source)) {
-      if (fields ? fields.has(k) && measure(v) : scalar(k, v)) result[k] = v;
+      if (accept(k, v)) result[k] = v;
       else redactions++;
     }
     return result;
@@ -149,7 +158,8 @@ export function diagnosticLog(value: string, audit: boolean) {
     const { detail, limits: max, counters: used, ...plain } = source;
     if (name === "action_queue_item_changed" && scalar("action", plain.kind))
       plain.action = plain.kind;
-    const row = clean(plain);
+    const allow = supportFieldFilter(name);
+    const row = allow ? clean(source, traceScalar(allow)) : clean(plain);
     if (audit) {
       // IDs become archive-local references. They are useful for correlating
       // failures but cannot identify a save or a task in another export.
@@ -161,9 +171,9 @@ export function diagnosticLog(value: string, audit: boolean) {
         row[key === "taskId" ? "taskRef" : "worldRef"] = refs.get(id);
       }
       if (object(detail)) row.detail = clean(detail);
-    } else {
-      if (object(max)) row.limits = clean(max, limits);
-      if (object(used)) row.counters = clean(used, counters);
+    } else if (!allow) {
+      if (object(max)) row.limits = clean(max, (k, v) => limits.has(k) && measure(v));
+      if (object(used)) row.counters = clean(used, (k, v) => counters.has(k) && measure(v));
     }
     const at = audit ? row.timestamp : row.at;
     if (typeof at === "string") {

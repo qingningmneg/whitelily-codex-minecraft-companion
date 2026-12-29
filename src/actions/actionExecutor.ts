@@ -34,16 +34,22 @@ export interface AttributedActionResult {
 }
 
 export interface ActionDispatchFence {
+  /** Supplied only by the local timber routines, never by the model or a queued proposal. */
+  readonly timberInventory?: true;
   /** A fixed endpoint for a single, budgeted leg of local owner following. */
   readonly ownerStep?: { bot: Vec3; owner: Vec3 };
   /** Only trusted local callers may constrain movement to a checked path. */
   readonly corridor?: readonly Vec3[];
+  /** Local veto only for an ordinary, already authorized timber approach corridor. */
+  readonly timberApproachSafe?: () => boolean;
   /** Never serialized. A queued, confirmed or model-supplied action alone cannot transfer items. */
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
   /** Local, single-use capability bound to one target of the owner's approved preview. */
   readonly takeOrePickaxe?: (position: Vec3, blockName: string) => string | undefined;
   /** Re-read the local construction cell after Bridge preparation and before a block write. */
   readonly roadStillSafe?: () => boolean;
+  /** Revocation only, while a local camp log dig is in flight. No new dispatch. */
+  readonly campSwingSafe?: () => boolean;
   /** An escort can defend in place, never pursue a target off the checked path. */
   readonly guardInPlace?: boolean;
   readonly queueItemId?: string;
@@ -627,6 +633,19 @@ export class ActionExecutor {
             } else if (job.action.kind === "move_to" && job.context.autonomousSurvival) {
               if (!job.corridor) throw new Error("Missing retreat corridor");
               await this.minecraft.moveTo(job.action.position, signal, job.corridor, "retreat");
+            } else if (
+              job.action.kind === "move_to" &&
+              job.corridor &&
+              job.dispatchFence?.timberApproachSafe
+            ) {
+              if (signal.aborted) throw this.abortError();
+              await this.minecraft.moveTo(
+                job.action.position,
+                signal,
+                job.corridor,
+                undefined,
+                job.dispatchFence.timberApproachSafe,
+              );
             } else if (job.action.kind === "attack_hostile" && job.dispatchFence?.guardInPlace) {
               await this.minecraft.attackHostile(job.action.entityId, signal, isLive);
             } else if (job.action.kind === "follow_owner" && job.dispatchFence?.ownerStep) {
@@ -641,6 +660,59 @@ export class ActionExecutor {
               const tool = job.dispatchFence?.takeOrePickaxe?.(position, blockName);
               if (!tool || !isLive()) throw new Error(ORE_CONFIRM_REQUIRED);
               await this.minecraft.digBlock(position, blockName, signal, tool);
+            } else if (
+              job.dispatchFence?.timberInventory &&
+              ((job.action.kind === "craft_item" && job.action.itemName === "oak_planks") ||
+                (job.action.kind === "equip_item" &&
+                  job.action.itemName === "wooden_axe" &&
+                  job.action.destination === "hand"))
+            ) {
+              if (job.confirmed || !job.context.taskLease || !isLive()) throw this.abortError();
+              if (job.action.kind === "craft_item")
+                await this.minecraft.craftItem(
+                  job.action.itemName,
+                  job.action.count,
+                  signal,
+                  "timber",
+                );
+              else
+                await this.minecraft.equipItem(
+                  job.action.itemName,
+                  job.action.destination,
+                  signal,
+                  "timber",
+                );
+            } else if (
+              job.action.kind === "dig_block" &&
+              job.action.blockName === "oak_log" &&
+              job.dispatchFence?.timberInventory &&
+              job.dispatchFence.campSwingSafe
+            ) {
+              const safe = job.dispatchFence.campSwingSafe;
+              const stop = () => clearInterval(poll);
+              const poll = setInterval(() => {
+                if (signal.aborted || job.controller?.signal.aborted) return stop();
+                try {
+                  if (isLive() && safe()) return;
+                } catch {
+                  // A missing live snapshot cannot authorize a continued swing.
+                }
+                stop();
+                this.abortJob(job);
+              }, 50);
+              signal.addEventListener("abort", stop, { once: true });
+              try {
+                await this.minecraft.digBlock(
+                  job.action.position,
+                  job.action.blockName,
+                  signal,
+                  undefined,
+                  () => isLive() && applicable() && safe(),
+                );
+              } finally {
+                stop();
+                signal.removeEventListener("abort", stop);
+              }
             } else await this.dispatch(job.action, signal, job.corridor);
             if (job.action.kind === "say") {
               try {

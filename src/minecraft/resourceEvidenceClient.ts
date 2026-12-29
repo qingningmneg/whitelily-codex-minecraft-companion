@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from "node:timers/promises";
 import {
   encodeEvidenceRequest,
   decodeEvidenceResponse,
@@ -218,6 +219,27 @@ export class ResourceEvidenceClient {
   isIdentitySessionCurrent(value: unknown): boolean {
     return !!value && typeof value === "object" && this.identities.has(value) && this.current();
   }
+  /** Wait before opening an operation, never retry a physical dispatch. The
+   * Bridge and request() both cap a connection at 16 frames per second. Leave
+   * room for begin, seal, cancellation and one other observer. */
+  async waitForActionWindow(signal: AbortSignal, deadlineAt: number) {
+    const start = this.options.now();
+    for (;;) {
+      signal.throwIfAborted();
+      this.assertCurrent();
+      const now = this.options.now();
+      if (!Number.isFinite(now) || now < start || now >= deadlineAt || now - start > 1500)
+        throw failure("TIMEOUT");
+      const history = this.connectionState.times;
+      if (history.length <= 12) return;
+      const wait = history[history.length - 13]! + 1100 - now;
+      if (wait <= 0) return;
+      if (wait > 1100 || now + wait >= deadlineAt) throw failure("TIMEOUT");
+      await sleep(wait, undefined, { signal });
+      if (this.options.now() <= now) throw failure("TIMEOUT");
+    }
+  }
+
   async begin(op: string, signal: AbortSignal, deadlineAt: number): Promise<OperationStart> {
     if (
       !/^[1-9][0-9]{0,18}$/.test(op) ||

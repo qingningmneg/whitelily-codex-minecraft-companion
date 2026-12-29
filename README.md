@@ -1,4 +1,4 @@
-# WhiteLily · 白百合 R32.0
+# WhiteLily · 白百合 R32.3
 
 [中文](#中文) · [English](#english) · [构建与启动](#首次构建游戏组件) · [选择模型](#开发版首次设置) · [游戏示例](#游戏示例) · [常见问题](#常见问题)
 
@@ -6,11 +6,13 @@
 
 <img align="right" width="126" alt="白百合的桌面立绘" src="https://raw.githubusercontent.com/qingningmneg/whitelily-codex-minecraft-companion/fc3de4e1607008fb0e61633d349257174b02d207/subprojects/whitelily-avatar/assets/bloom/white-lily.png">
 
-**R32.0 是源码预览。** 白百合加入你在本机开放的 Minecraft Java 世界后，你可以在聊天框里让她带路、采矿、钓鱼或设计房子，在桌面检查她的背包和建房图纸。
+**R32.3 是源码预览。** 白百合加入你在本机开放的 Minecraft Java 世界后，你可以在聊天框里让她带路、采矿、钓鱼或设计房子，在桌面检查她的背包和建房图纸。
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-[Windows 公测安装包 beta.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1) 只支持 ChatGPT 登录，未包含 R32.0 的新玩法。要体验下方示例，请使用这个分支。
+[Windows x64 预发布安装包 beta.3](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.3) 早于这次源码更新。要验证下文中的最新改动，请从此分支构建。旧版 [Windows 公测安装包 beta.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1) 只支持 ChatGPT 登录，未包含 R32.3 的新玩法。要体验下方示例，请使用这个分支。
+
+**连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 
 <br clear="right">
 
@@ -96,8 +98,11 @@ node .\scripts\prepare-local-qwen.mjs "$target" "$source"
 
 **建房预览**　准备平整空地，说“设计一座简易木屋”。在桌面 **建房预览** 中旋转模型、逐层查看并核对位置和材料。白百合可从 GrabCraft 的公开目录查找风格参考。图纸在本地生成，离线也能设计。宽、深各 7 至 25 格，高 6 至 20 格。
 
-- 说“屋顶加天窗”修改当前图纸，或移动到另一片空地后说“重新选址”。把建材交给白百合，离开施工范围，核对最新版后，单独发送“确认建造”才会开工。
+- 说“屋顶加天窗”修改当前图纸，或移动到另一片空地后说“重新选址”。如果已有建材，可以交给白百合。离开施工范围，核对最新版后，单独发送“确认建造”才会开工。
 - 用“查看房子”查进度，“停止建造”暂停，“继续建造”复核现场后续建。“取消建房”保留已放置的方块。预览和暂停后各有 20 分钟确认时间，重连后需重新设计。
+
+**从零生存建房（实验中）**　实机中，白百合已能采木、备料并完成部分施工。放置临时工作台、搭过夜掩体和天亮后拆营需要主人按聊天提示分别确认。拆营时遇到危险或天气变化，施工可能中断。若图纸仍有效，等天气放晴、附近安全后再说“继续建造”，然后按新提示确认。700 格整屋尚未通过全程验收。
+
 - 白百合不会自动备料或拆障。遇到缺料、高处够不到或本段操作次数用完时会暂停。生存实测已建成 7×7×6 的小屋，更大的图纸可能需要你搭设台阶。
 
 **钓鱼与交付**　在开阔水面旁说“钓一条鱼交给我”，每次钓一竿。缺竿时白百合会说明还差多少木棍和线，需自行在工作台用 3 根木棍和 2 根线合成。有新鱼获时，她会核对背包，丢出后等你拾取再确认交付。河豚或无法与旧库存区分的鱼会留在她的背包里。遇到中断，可以追问“为什么没完成？”查看最近能核实的步骤。
@@ -116,7 +121,7 @@ node .\scripts\prepare-local-qwen.mjs "$target" "$source"
 
 | 现象                       | 先检查什么                                                                                                                                                     |
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 看不到 DeepSeek 或本机模型 | 检查是否打开了旧安装包。R32.0 可在「AI 模型」打开「选择模型服务」，保存后按提示重启。                                                                          |
+| 看不到 DeepSeek 或本机模型 | 检查是否打开了旧安装包。R32.3 可在「AI 模型」打开「选择模型服务」，保存后按提示重启。                                                                          |
 | 没有下竿                   | 确认鱼竿在白百合自己的背包里，周围安全、血量充足。单次钓鱼至少需要 4 次游戏操作，要求交付至少 8 次，走近你还要另计。这里统计的是游戏操作，与模型请求次数无关。 |
 | 牵不上手                   | 站在她身边同一高度的平地上，关掉菜单并松开移动键。开始带路后可以正常按 `T` 和 `E`。                                                                            |
 | 铁矿就在眼前却没标记       | 检查 Bridge 版本和白百合的镐。石镐、铁镐、钻石镐或下界合金镐可以挖铁矿。离开脚下的矿石，露出矿面，避开有坠落或熔岩风险的位置。                                 |
@@ -292,9 +297,11 @@ beta.2 同时内置固定哈希的 WhiteLily Bridge、可选 Avatar、Fabric API
 
 ## English
 
-**R32.0 is a source preview.** WhiteLily joins a local Minecraft Java world as a companion. Ask her to guide you, mine, fish or plan a house in chat. Inspect her inventory and review building plans on the desktop.
+**R32.3 is a source preview.** WhiteLily joins a local Minecraft Java world as a companion. Ask her to guide you, mine, fish or plan a house in chat. Inspect her inventory and review building plans on the desktop.
 
-This branch supports DeepSeek, ChatGPT and local Qwen3 8B. The [Windows beta.1 installer](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1) requires ChatGPT and predates these features.
+This branch supports DeepSeek, ChatGPT and local Qwen3 8B. The [Windows x64 beta.3 installer](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.3) predates this source update. Build from this branch to try the latest changes. The older [Windows beta.1 installer](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1) requires ChatGPT and predates these features.
+
+**Ongoing conversations**　In-game checks have verified that WhiteLily can receive and reply to messages over multiple turns. You can ask follow-up questions or correct earlier details. She can still mix up speakers or directions, so check the plan before approving construction.
 
 ### Build and launch
 
@@ -378,8 +385,11 @@ Send `!stop` to stop the current task.
 
 **House preview**　Find a level clearing and say `设计一座简易木屋` (design a simple cabin). Open **House preview** on the desktop to rotate the model, inspect individual layers and check the site and materials. WhiteLily looks up style references in the public GrabCraft catalog and can also generate plans offline. Width and depth each range from 7 to 25 blocks, height from 6 to 20.
 
-- Say `屋顶加天窗` to add a skylight or move and say `重新选址` to pick another site. Give WhiteLily the materials, step outside the build area, review the latest plan and send `确认建造` on its own to start.
+- Say `屋顶加天窗` to add a skylight or move and say `重新选址` to pick another site. If you have materials, give them to WhiteLily. Step outside the build area, review the latest plan and send `确认建造` on its own to start.
 - Use `查看房子` to check progress, `停止建造` to pause and `继续建造` to recheck the site and resume. Cancel with `取消建房` to leave placed blocks intact. Each preview or pause gives you 20 minutes to confirm. Request a fresh plan after reconnecting.
+
+**Building from scratch in Survival (experimental)**　In Survival tests, WhiteLily has gathered wood, prepared materials and built parts of a house. She asks the owner for separate approval in chat to place a crafting table, build an overnight shelter and dismantle it in daylight. Hazards during teardown or a change in weather can interrupt work. If the plan is still active, wait for clear weather and a safe area. Then say `继续建造` and review the new confirmation prompt. The full 700-block house has yet to pass an end-to-end build check.
+
 - Supply materials and clear obstacles yourself. Work pauses when materials run out, upper layers are out of reach or the current action limit is reached. Survival testing covered a complete 7×7×6 cabin. Larger builds may need steps for access.
 
 **Fishing and delivery**　Near open water, say `钓一条鱼交给我` (catch a fish for me) for a single cast. Without a rod, WhiteLily reports the missing ingredients. Craft one at a crafting table with three sticks and two pieces of string. She checks for a new catch, drops it for you and waits for pickup evidence before confirming delivery. Pufferfish and fish indistinguishable from existing stock stay in her inventory. Ask `为什么没完成？` after an interruption to hear what she could verify.

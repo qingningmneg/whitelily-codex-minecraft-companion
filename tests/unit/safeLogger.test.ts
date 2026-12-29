@@ -12,6 +12,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
+import { diagnosticLog } from "../../src/diagnostics/diagnosticLogSummary.js";
+import { supportTrace } from "../../src/diagnostics/supportEvents.js";
 import {
   SafeLogger,
   COMPANION_LOG_MAX_BYTES,
@@ -24,6 +26,90 @@ async function logPath(): Promise<string> {
 }
 
 describe("SafeLogger", () => {
+  it("keeps a bounded rejection bit and leaves historical approach rows unknown", async () => {
+    const path = await logPath();
+    const logger = new SafeLogger(path);
+    const writes: Promise<void>[] = [];
+    const trace = supportTrace({
+      info(event, fields) {
+        const write = logger.info(event, fields);
+        writes.push(write);
+        return write;
+      },
+    });
+    const event = "timber_approach";
+    const invalid = [-1, 2, 0.5, "1", true, "PRIVATE", NaN, Infinity];
+    trace(event, { movedLegs: 0 });
+    for (const hadHazardRejection of [0, 1, ...invalid])
+      trace(event, { movedLegs: 0, hadHazardRejection, x: 1, owner: "PRIVATE", path: "PRIVATE" });
+    await Promise.all(writes);
+    const persisted = await readFile(path, "utf8");
+    const expected = [undefined, 0, 1, ...invalid.map(() => undefined)];
+    for (const text of [persisted, diagnosticLog(persisted, false).log.value]) {
+      expect(text).not.toMatch(/PRIVATE|"x"|"owner"|"path"/u);
+      const bits = text
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line).hadHazardRejection);
+      expect(bits).toEqual(expected);
+    }
+    const edited = invalid.map((hadHazardRejection) =>
+      JSON.stringify({ event, hadHazardRejection }),
+    );
+    expect(diagnosticLog(edited.join("\n"), false).log.value).not.toContain("hadHazardRejection");
+  });
+
+  it("persists bounded timber leg counts without changing telephone redaction", async () => {
+    const path = await logPath();
+    const logger = new SafeLogger(path);
+    const writes: Promise<void>[] = [];
+    const trace = supportTrace(
+      {
+        info(event, fields) {
+          const write = logger.info(event, fields);
+          writes.push(write);
+          return write;
+        },
+      },
+      0,
+    );
+    const event = "timber_approach";
+    const invalid = [-1, 129, 1.5, "10", "PRIVATE", Number.NaN, Infinity];
+    for (const plannedLegs of [0, 10, 128, ...invalid])
+      trace(event, { plannedLegs, movedLegs: 1, phone: "PRIVATE", PlannedLegs: 5 });
+    await Promise.all(writes);
+    const persisted = await readFile(path, "utf8");
+    const counts = (text: string) =>
+      text
+        .trim()
+        .split("\n")
+        .map((line) => (JSON.parse(line) as Record<string, unknown>).plannedLegs);
+    const expected = [0, 10, 128, ...invalid.map(() => undefined)];
+    expect(counts(persisted)).toEqual(expected);
+    expect(persisted).not.toMatch(/PRIVATE|PlannedLegs|phone/u);
+    expect(counts(diagnosticLog(persisted, false).log.value)).toEqual(expected);
+
+    // Revalidate untrusted rows, including an already masked legacy value.
+    const edited = [
+      ...invalid.map((plannedLegs) => ({ event, plannedLegs })),
+      { event, routeLegs: "[REDACTED_PHONE]" },
+      { event: "unknown_event", plannedLegs: 10 },
+      { event: "game_session", plannedLegs: 10 },
+    ];
+    const text = edited.map((row) => JSON.stringify(row)).join("\n");
+    expect(diagnosticLog(text, false).log.value).not.toMatch(/plannedLegs|routeLegs|PRIVATE/u);
+    for (const name of [event, "unknown_event", "game_session"]) {
+      const other = await logPath();
+      await new SafeLogger(other).info(name, { routeLegs: 10, tel: "PRIVATE", phone: 10 });
+      const marker = "[REDACTED_PHONE]";
+      expect(JSON.parse(await readFile(other, "utf8"))).toMatchObject({
+        routeLegs: marker,
+        tel: marker,
+        phone: marker,
+      });
+    }
+  });
+
   it("bounds the companion log and all four histories across concurrent instances", async () => {
     expect(COMPANION_LOG_RETAINED_FILES).toBe(5);
     expect(COMPANION_LOG_MAX_BYTES).toBe(5 * 1024 * 1024);

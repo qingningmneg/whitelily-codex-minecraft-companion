@@ -1,3 +1,4 @@
+import type { DryProbeFailure } from "./minecraftPort.js";
 import type { Bot } from "mineflayer";
 import pathfinderPackage, { type Move, type Movements } from "mineflayer-pathfinder";
 import { Vec3 as Pos } from "vec3";
@@ -38,6 +39,10 @@ export function dryFeetCell(bot: Bot, position: Vec3): Vec3 {
     ("isInWater" in entity && entity.isInWater === true)
   )
     return cell;
+  return dryPathSurface(bot, cell) ? { ...cell, y: cell.y + 1 } : cell;
+}
+
+function dryPathSurface(bot: Bot, cell: Vec3) {
   const support = bot.blockAt(pos(cell), false);
   if (
     !support ||
@@ -48,17 +53,17 @@ export function dryFeetCell(bot: Bot, position: Vec3): Vec3 {
     support.isWaterlogged ||
     support.shapes?.length !== 1
   )
-    return cell;
+    return false;
   const shape = support.shapes[0];
-  return shape &&
+  return (
+    !!shape &&
     shape[0] === 0 &&
     shape[1] === 0 &&
     shape[2] === 0 &&
     shape[3] === 1 &&
     shape[4] === 15 / 16 &&
     shape[5] === 1
-    ? { ...cell, y: cell.y + 1 }
-    : cell;
+  );
 }
 
 function clearAtFeet(block: NonNullable<ReturnType<Bot["blockAt"]>>): boolean {
@@ -170,26 +175,50 @@ function validate(bot: Bot, path: readonly Vec3[]) {
   return "dry";
 }
 
+export function campMovements(bot: Bot, moves: Movements) {
+  // Use only a fresh camp probe policy. Remove edges that would invalidate
+  // the entire first path, leaving the same A* search to consider detours.
+  const neighbors = moves.getNeighbors.bind(moves);
+  moves.getNeighbors = (node) =>
+    neighbors(node).filter(
+      (next) =>
+        plainStep(next) &&
+        Math.abs(next.y - node.y) <= 1 &&
+        (next.y === node.y || next.x === node.x || next.z === node.z) &&
+        validate(bot, [node, next]) === "dry",
+    );
+  return moves;
+}
+
 export async function probePath(
   bot: Bot,
   from: Vec3,
   to: Vec3,
   movements: Movements | (() => Movements),
   assertLive: () => void,
+  onBlocked?: (reason: DryProbeFailure) => void,
 ): Promise<readonly Vec3[] | "unknown" | "blocked"> {
+  const blocked = (reason: DryProbeFailure) => {
+    try {
+      onBlocked?.(reason);
+    } catch {
+      // Diagnostics never affect the route decision.
+    }
+    return "blocked" as const;
+  };
   if (
     ![from, to].every((p) => [p.x, p.y, p.z].every(Number.isSafeInteger)) ||
     horizontal(from, to) > 128
   )
-    return "blocked";
+    return blocked("dryInvalidPath");
   // Only the live start can be a floored physical position. A remote probe
   // and its destination must keep the exact requested grid coordinates.
   if (bot.entity?.position && sameCell(from, floorCell(bot.entity.position)))
     from = dryFeetCell(bot, bot.entity.position);
   const start = standing(bot, from),
     end = standing(bot, to);
-  if (start !== "dry") return start;
-  if (end !== "dry") return end;
+  if (start !== "dry") return start === "blocked" ? blocked("dryStartBlocked") : start;
+  if (end !== "dry") return end === "blocked" ? blocked("dryEndBlocked") : end;
   if (sameCell(from, to)) return [floorCell(from)];
   const deadline = performance.now() + 200;
   const probe = bot.pathfinder.getPathFromTo(
@@ -208,17 +237,17 @@ export async function probePath(
       assertLive();
       continue;
     }
-    if (status !== "success") return status === "noPath" ? "blocked" : "unknown";
-    if (path.length > 128 || !path.every(plainStep)) return "blocked";
+    if (status !== "success") return status === "noPath" ? blocked("dryNoPath") : "unknown";
+    if (path.length > 128 || !path.every(plainStep)) return blocked("dryInvalidPath");
     const result = [floorCell(from), ...path.map(({ x, y, z }) => ({ x, y, z }))];
-    if (!sameCell(result.at(-1)!, to)) return "blocked";
+    if (!sameCell(result.at(-1)!, to)) return blocked("dryInvalidPath");
     try {
       splitPath(result);
     } catch {
-      return "blocked";
+      return blocked("dryInvalidPath");
     }
     const state = validate(bot, result);
-    return state === "dry" ? result : state;
+    return state === "blocked" ? blocked("dryRecheckBlocked") : state === "dry" ? result : state;
   }
   return "unknown";
 }
@@ -249,15 +278,45 @@ export function corridorGoal(bot: Bot, target: Vec3, route: readonly Vec3[], mov
   // Pathfinder skips straight-line shortcuts when a policy has step exclusions.
   // Its shortcut optimizer would otherwise be free to cut across checked corners.
   movements.exclusionAreasStep?.push(() => 0);
+  // Pathfinder 2.4.5 centers the same Move objects that A* may later expand.
+  // Remember only edges issued by this corridor. Keep the physical waypoints
+  // untouched and pass integer coordinates only to the search.
+  const issued = new WeakMap<Move, Vec3>();
+  function searchCell(node: Move) {
+    const cell = issued.get(node);
+    if (!cell || !plainStep(node)) return;
+    if (sameCell(node, cell)) return cell;
+    if (node.x !== cell.x + 0.5 || node.z !== cell.z + 0.5) return;
+    if (node.y === cell.y) return cell;
+    // The only supported lowered surface is a verified, dry 15/16 block.
+    if (node.y !== cell.y - 1 / 16) return;
+    if (dryPathSurface(bot, { ...cell, y: cell.y - 1 })) return cell;
+  }
   const neighbors = movements.getNeighbors.bind(movements);
   movements.getNeighbors = (node) => {
-    const i = route.findIndex((p) => sameCell(p, node));
+    const cell = issued.has(node) ? searchCell(node) : sameCell(node, route[0]!) ? node : undefined;
+    if (!cell) return [];
+    const i = route.findIndex((p) => sameCell(p, cell));
     const allowed = i >= 0 ? route[i + 1] : undefined;
-    return allowed && valid()
-      ? neighbors(node).filter((next) => sameCell(next, allowed) && plainStep(next))
-      : [];
+    if (!allowed || !valid()) return [];
+    const from = sameCell(node, cell) ? node : { ...node, x: cell.x, y: cell.y, z: cell.z };
+    return neighbors(from).filter((next) => {
+      if (!sameCell(next, allowed) || !plainStep(next)) return false;
+      const previous = issued.get(next);
+      if (previous) return sameCell(previous, next);
+      issued.set(next, { x: next.x, y: next.y, z: next.z });
+      return true;
+    });
   };
   const goal = new goals.GoalBlock(target.x, target.y, target.z);
+  // A partial can include the final waypoint before A* pops it. The SDK
+  // also asks isEnd about the player's floored position, an unissued Vec3.
+  const isEnd = goal.isEnd.bind(goal);
+  goal.isEnd = (node) => {
+    if (!issued.has(node)) return isEnd(node);
+    const cell = searchCell(node);
+    return !!cell && sameCell(cell, target) && valid();
+  };
   goal.isValid = valid;
   bot.pathfinder.setMovements(movements);
   return goal;

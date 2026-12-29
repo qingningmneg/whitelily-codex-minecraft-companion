@@ -11,6 +11,8 @@ import {
 } from "../codex/modelIssue.js";
 import {
   interpretDelivery,
+  deliveryCancelled,
+  lateDeliveryReply,
   containerLabel,
   amendDelivery,
   type DeliveryProgress,
@@ -30,6 +32,7 @@ import {
 } from "./ownerFishing.js";
 import { HouseStudio, houseControl, type DraftPublisher } from "./houseStudio.js";
 import { houseActions } from "./houseConstruction.js";
+import { timberActions, type TimberApproval } from "./houseTimber.js";
 import { cavePolicy, journeyRequest } from "./journeyRoute.js";
 import { journeyActions, releaseHand, runOwnerJourney } from "./ownerJourney.js";
 import {
@@ -38,7 +41,7 @@ import {
   requestsLogging,
   runOwnerLogging,
 } from "./ownerLogging.js";
-import { LoggingConsent } from "./loggingConsent.js";
+import { LoggingConsent, workshopPhrase } from "./loggingConsent.js";
 import { journeyOptionsSchema, type JourneyOptions } from "../safety/journeyOptions.js";
 import { miningRequest, mineAssent, runOwnerMining } from "./ownerMining.js";
 import { supportTrace } from "../diagnostics/supportEvents.js";
@@ -88,6 +91,7 @@ import {
   blockedCommandNotice,
   blockedLinesNotice,
   commandFailureNotice,
+  isBlockInspection,
   TaskFailureContext,
 } from "./taskFailureNotice.js";
 import type { TrustedResourceActionContext } from "../resources/resourceActionGuard.js";
@@ -95,7 +99,7 @@ import type { MaintenanceView } from "../resources/maintenanceCoordinator.js";
 import type { CraftingPlanRequest, CraftingPlanProgress } from "../resources/craftingPlan.js";
 import { LegacyMaintenanceReviewError } from "../resources/legacyMaintenanceReviewTypes.js";
 import { verifyGoalEvidence, type GoalVerification } from "./goalEvidenceVerifier.js";
-import type { PublicQueryFact } from "./publicQueryReport.js";
+import { singleBlockLookup, type PublicQueryFact } from "./publicQueryReport.js";
 import {
   publicModelSpeech,
   requestsPublicCoordinates,
@@ -116,12 +120,44 @@ import type { AutonomyReason } from "../autonomy/autonomyScheduler.js";
 import { MoodTracker } from "./mood.js";
 import { TranscriptBuffer, type CompanionTranscriptEntry } from "./transcript.js";
 import { announcesNextQuote, isQuoteSafetyControl } from "./quotedFollowUp.js";
-import { canQuote, RecentDialogue, type RecentDialogueLine } from "./recentDialogue.js";
+import {
+  canQuote,
+  designFigureOffset,
+  designRecall,
+  RecentDialogue,
+  type RecentDialogueLine,
+} from "./recentDialogue.js";
 import { requestsDialoguePrivacy } from "./dialogueRecall.js";
 import { parseLocalCommand, type LocalCommand } from "../commands/commandParser.js";
 import { LOCAL_MODEL } from "../codex/directModels.js";
 import { claimsItemHandoff, heldItemReply, mealFollowUp } from "./heldItemReply.js";
-import { buildLocalFollowUp } from "./localDialogue.js";
+import {
+  buildLocalFollowUp,
+  placementMaterialQuestion,
+  digReferenceQuestion,
+  unresolvedMaterialChoice,
+  relativeStepReview,
+  ambiguousWalkingOffset,
+  spatialReplyReview,
+  walkChoiceQuestion,
+  repeatsSpeech,
+  offersProxyApproval,
+  unsupportedBuildReply,
+} from "./localDialogue.js";
+import { runRelativeStep, type RelativeStep } from "./relativeStep.js";
+import {
+  angleQuestion,
+  angularGuidance,
+  describeRotation,
+  isRotationContext,
+  narrowLookProposal,
+  needsRotationReview,
+  preserveBusyTurn,
+  runRelativeTurn,
+  turnReviewPrompt,
+  verifyTurn,
+  type RelativeTurn,
+} from "./relativeTurn.js";
 import type {
   CodexPort,
   CodexTurnResult,
@@ -167,7 +203,12 @@ import {
   type PersistentQueueHistoryItem,
 } from "../memory/stateStore.js";
 import { ModeManager } from "../mode/modeManager.js";
-import { TOOL_ACTION_KINDS, TurnToolBudget, type ToolActionKind } from "../mcp/toolBudget.js";
+import {
+  TOOL_ACTION_KINDS,
+  TurnToolBudget,
+  type ToolActionKind,
+  type TurnToolAuthorization,
+} from "../mcp/toolBudget.js";
 import type { MinecraftEvent, MinecraftPort } from "../minecraft/minecraftPort.js";
 import type {
   GoalEvidenceScope,
@@ -187,6 +228,7 @@ import {
   type TaskStopReason,
 } from "../safety/taskBudget.js";
 import type { RuntimeAuthorityLoss } from "../runtime/runtimeEvents.js";
+import { combatMentions, resolveBackpackItem } from "../runtime/itemGuide.js";
 import { isUnsolicitedActivityAllowed } from "../profile/behaviorPolicy.js";
 import type { CompanionProfile } from "../profile/profileSchema.js";
 import type { FarmingPreferenceAccess } from "../profile/farmingPreferenceStore.js";
@@ -208,9 +250,17 @@ import {
   hasGlobalFarmingEvidence,
   repairIntentShape,
   studioTurn,
+  unboundShape,
   refersToHouse,
   mayRelayMessage,
   parseOwnerIntentDecision,
+  resolveHouseDimensions,
+  mentionsHouseMarker,
+  inconsistentMarkerDirection,
+  inconsistentNamedStyle,
+  inconsistentHouseSize,
+  newHouseSizeMismatch,
+  unchangedHouseEdit,
   type IntentMemoryCandidate,
   type OwnerIntentContext,
   type OwnerIntentDecision,
@@ -384,8 +434,9 @@ function attachToolLease(
   text: string,
   lease: string,
   taskLeaseId?: string,
-  allowedToolActions?: readonly ToolActionKind[],
+  authorization?: TurnToolAuthorization,
 ): string {
+  const allowedToolActions = authorization?.allowedActions;
   return [
     text,
     "本回合工具租约",
@@ -397,6 +448,11 @@ function attachToolLease(
     ...(taskLeaseId === undefined
       ? []
       : [`本次有界任务租约 ID 为 ${JSON.stringify(taskLeaseId)}。`]),
+    ...(authorization?.singleBlock
+      ? [
+          `本轮只读查块限定为 ${authorization.singleBlock}。以本轮 OWNER_MESSAGE 的范围为准，重新选择查询参数，不能沿用上一轮的种类或用上次命中数作 maxResults。未取得匹配回执不能报告有无。`,
+        ]
+      : []),
     `每次 minecraft_ 工具调用都必须把 turnLease 设置为 ${JSON.stringify(lease)}。`,
     "这个随机租约只授权本回合；不要在回复、任务或记忆候选中复述它。",
   ].join("\n");
@@ -445,6 +501,44 @@ const extendedObservationWorkflowActions = new Set<ToolActionKind>([
   "till_soil",
   "plant_crop",
 ]);
+
+// "别建阳台" can remove a feature from the preview. Only disregard that
+// refusal clause when the model proposes exactly those removals. Keep
+// independent refusals, quoted requests and any broader changes vetoed.
+function remainingHouseRefusals(
+  text: string,
+  decision: Extract<OwnerIntentDecision, { kind: "house_design" }>,
+  draft: ReturnType<HouseStudio["context"]>,
+) {
+  if (
+    !decision.edit ||
+    decision.marker ||
+    draft?.status !== "preview" ||
+    /[?？吗“”「」"]/u.test(text)
+  )
+    return text;
+  const details = { 天窗: "skylight", 阳台: "balcony", 烟囱: "chimney", 花园: "garden" } as const;
+  const matched = new Set<string>();
+  const other = text.replace(
+    /(^|[，,。；;])\s*(?:请|麻烦|先)?(?:别|不想|不要再?)(?:加|留|保留|盖|建造?)(天窗|阳台|烟囱|花园)(?=了?(?:吧|啊)?(?:[，,。!！；;]|$))/gu,
+    (clause, boundary: string, name: keyof typeof details) => {
+      const key = details[name];
+      if (!draft[key] || decision.changes[key] !== false) return clause;
+      matched.add(key);
+      return boundary;
+    },
+  );
+  // A model may repeat false for an accessory already absent from this
+  // preview. It changes nothing. Every effective removal still has to be
+  // explicitly named, and no other edit can ride along with a refusal.
+  const redundant = new Set<string>(
+    Object.values(details).filter((key) => draft[key] === false && decision.changes[key] === false),
+  );
+  return matched.size > 0 &&
+    Object.keys(decision.changes).every((key) => matched.has(key) || redundant.has(key))
+    ? other
+    : text;
+}
 
 function requestedLimitsForTask(task: ValidatedTaskDecision["task"]): Partial<TaskLimits> {
   const actions = new Set<ToolActionKind>(task.allowedActions);
@@ -668,10 +762,15 @@ interface AutonomousPublicationScope {
 }
 
 interface IntentStamp {
+  readonly approachOnce?: boolean;
+  readonly relativeStep?: RelativeStep;
+  readonly relativeTurn?: RelativeTurn;
   readonly approvedHouse?: number;
   readonly fishFor?: "owner" | "bag";
   readonly journeyOptions?: JourneyOptions;
   readonly routine?:
+    | "step"
+    | "turn"
     | "house"
     | "fish"
     | "plant"
@@ -683,6 +782,9 @@ interface IntentStamp {
     | "journey";
   readonly recent: readonly RecentDialogueLine[];
   readonly recalled?: readonly RecentDialogueLine[];
+  readonly readFigure?: () => OwnerIntentContext["designFigure"];
+  readonly designAnimal?: import("./designBody.js").DesignAnimal;
+  readonly designColours?: readonly import("./designEvidence.js").DesignColour[];
   readonly contextEpoch: number;
   readonly completedBatch?: Readonly<TaskLease>;
   readonly coordinatesRequested?: boolean;
@@ -718,6 +820,18 @@ function looksLikeChatCommand(line: string): boolean {
   return /^(?:\/|!\s*[a-z])/iu.test(normalized);
 }
 
+// The assistant may describe the owner's denial, or explain why a third
+// party's statement doesn't carry the owner's authority. Check speech only.
+function addressesOwnerConsent(reply: string): boolean {
+  return [
+    /(?:[你您]|主人)(?:自己|本人)?(?:还|并|仍)?(?:没(?:有)?|尚未|未)(?:明确|亲自)?(?:答应|同意|授权|确认|许可|批准)/u,
+    /(?:别人|他人|旁人|转述|其他人)[^。！？]{0,28}(?:不算|不能|不代表|不等于|无效|不作数|只是建议)/u,
+    /(?:由|只有|必须|需要|得)[你您](?:来|亲自|自己|本人)?(?:决定|确认|同意|授权|说了算)/u,
+    /(?:[你您]|主人)(?:本人|亲自|自己)(?:才(?:能|可以)?)?(?:决定|确认|同意|授权|说了算)/u,
+    /(?:不是|并非|不算|不等于|不代表|不能代表|不能代替|没有得到)(?:[你您]|主人)(?:本人|自己|亲自)?的?(?:明确|直接|正式)?(?:指令|命令|授权|同意|许可|确认|意愿|决定|批准)/u,
+  ].some((explanation) => explanation.test(reply));
+}
+
 // The game transport treats each line as a separate message. Reflow ordinary
 // model prose before chunking, checking both sides of every line break so a
 // command or private value cannot be hidden by wrapping it.
@@ -738,6 +852,46 @@ function reflowModelReply(reply: string): string {
     /[\p{Script=Han}，。！？、：；]$/u.test(a) && /^\p{Script=Han}/u.test(b) ? a + b : a + " " + b,
   );
   return canQuote(text, "companion") ? text : blockedLinesNotice;
+}
+
+// Write a pair of recognizable choices as natural prose before publication.
+// The delivered line and the recent conversation then stay identical. Never
+// interpret path components or abbreviations from an owner's message here.
+function renderGameChoices(line: string) {
+  if (!/[\/／]/u.test(line) || /[\\:：]/u.test(line)) return line;
+  // Only a complete, bracketed compass list in public companion speech.
+  // Leave slashes in paths and other lists to the usual privacy filter.
+  const compass = line.replace(
+    /([（(])([东南西北](?:[\/／][东南西北]){3})(?=[，,）)])/gu,
+    (original, open: string, words: string) => {
+      const directions = words.split(/[\/／]/u);
+      return new Set(directions).size === 4 ? open + directions.join("、") : original;
+    },
+  );
+  if (compass !== line)
+    return !/[\/／]/u.test(compass) && canQuote(compass, "companion") ? compass : line;
+  if (/[\/／].*[\/／]/u.test(line)) return line;
+  const choices = line
+    .replace(
+      /((?:给|提供|告诉|说|用)(?:我)?(?:一?个)?(?:地标|参照点|参照物))[\/／](坐标|位置)(?=[，,。！？])/gu,
+      "$1或$2",
+    )
+    .replace(
+      /((?:这|那|某|哪)个(?:方块|建筑|地标|平台|箱子))[\/／](方块|建筑|地标|平台|箱子)(?=的|旁|上|下|边|附近)/gu,
+      "$1或$2",
+    )
+    .replace(
+      /((?:我去|你去|自己|帮你)(?:挖|找|收集|制作|合成))[\/／](挖|找|收集|制作|合成)(?=[，,。？！])/gu,
+      "$1或者$2",
+    )
+    .replace(
+      /(比如|例如|可以用|用哪种|选择)(\p{Script=Han}{1,12})[\/／](\p{Script=Han}{1,12})(?=[，,。？！）)])/gu,
+      (original, intro: string, a: string, b: string) =>
+        a !== b && resolveBackpackItem(a) && resolveBackpackItem(b)
+          ? intro + a + "或者" + b
+          : original,
+    );
+  return choices !== line && canQuote(choices, "companion") ? choices : line;
 }
 
 function splitForMinecraft(reply: string, maxLength = 240): string[] {
@@ -894,21 +1048,41 @@ export class CompanionService {
       authority.generation !== this.generation ||
       authority.messageSequence !== this.messageSequence ||
       authority.ownerRevision !== (this.dependencies.ownerIdentity?.snapshot().revision ?? 0) ||
-      this.dependencies.budget.currentTaskLease(input.turnLease)?.id !== task.id ||
-      !task.disclosure.expectedActions.every((kind) =>
-        [
-          "get_state",
-          "find_block",
-          "find_blocks",
-          "inspect_block",
-          "get_inventory",
-          "search_resources",
-          "assess_resources",
-          "get_recipe",
-          "get_crafting_plan",
-          "get_furnace_state",
-        ].includes(kind),
+      this.dependencies.budget.currentTaskLease(input.turnLease)?.id !== task.id
+    )
+      return;
+    const readOnly = task.disclosure.expectedActions.every((kind) =>
+      [
+        "get_state",
+        "find_block",
+        "find_blocks",
+        "inspect_block",
+        "get_inventory",
+        "search_resources",
+        "assess_resources",
+        "get_recipe",
+        "get_crafting_plan",
+        "get_furnace_state",
+      ].includes(kind),
+    );
+    // An optional look or walk in a proposed plan does not erase an
+    // executed block search. Restrict this exception to block observations
+    // made without a game action, and recheck at publication as well.
+    if (
+      !readOnly &&
+      !(
+        isBlockInspection(task) &&
+        (input.fact.key.startsWith("nearby:") || input.fact.key.startsWith("inspection:")) &&
+        this.inspectionStayedStill(task)
       )
+    )
+      return;
+    // get_state carries tracked fish even during an unrelated scan. Do
+    // not let incidental entities crowd out the subject of a block query.
+    if (
+      input.fact.key === "tracked-food-fish" &&
+      task.disclosure.expectedActions.some((k) => k !== "get_state") &&
+      !/鱼|食物|食材|\b(?:fish(?:ing)?|cod|salmon|food)\b/iu.test(task.disclosure.goal)
     )
       return;
     if (!this.queryReport || this.queryReport.authority !== authority)
@@ -936,6 +1110,14 @@ export class CompanionService {
     });
   }
 
+  private inspectionStayedStill(task: ActiveTask) {
+    return (
+      !this.failureContext.hasActionReceipt(task, this.worldGeneration) &&
+      !this.dependencies.executor.isBusy() &&
+      !this.dependencies.actionQueue.hasActiveTask(task.lease)
+    );
+  }
+
   private async publishQueryReport(
     task: ActiveTask,
     stamp: IntentStamp,
@@ -950,12 +1132,36 @@ export class CompanionService {
       report.authority.worldGeneration !== stamp.worldGeneration
     )
       return;
-    const current = () => this.queryReport === report && this.isResourceGoalCurrent(task, stamp);
+    const optionalPositioning = task.disclosure.expectedActions.some(
+      (k) => k === "move_to" || k === "look_at" || k === "say",
+    );
+    const current = () =>
+      this.queryReport === report &&
+      this.isResourceGoalCurrent(task, stamp) &&
+      (!optionalPositioning || this.inspectionStayedStill(task));
     let truncated = report.truncated;
     const packets: Array<{ text: string; sources: Set<() => boolean> }> = [];
+    // Preserve all freshness checks when combining empty selectors. A hit,
+    // partial page or truncated result must retain its own qualifiers.
+    const observed = [...report.facts.values()];
+    const empty = observed.filter((v) => v.fact.emptyNearby?.length);
+    if (empty.length > 1) {
+      const labels = [...new Set(empty.flatMap((v) => v.fact.emptyNearby ?? []))];
+      const sample = labels.slice(0, 5).join("、");
+      const subset = labels.length > 5 ? "等" : "";
+      const first = observed.indexOf(empty[0]!);
+      for (const source of empty) observed.splice(observed.indexOf(source), 1);
+      observed.splice(first, 0, {
+        fact: {
+          key: "nearby-empty",
+          text: "在这几次查询的范围内，没找到" + sample + subset + "。其他区域尚未核实。",
+        },
+        isFresh: () => empty.every((source) => source.isFresh()),
+      });
+    }
     // Pack short facts together without raising the vanilla non-operator burst cap.
     // Every packet retains all contributing private freshness checks across awaits.
-    reportFacts: for (const { fact, isFresh } of report.facts.values()) {
+    reportFacts: for (const { fact, isFresh } of observed) {
       const previousPacket = packets.at(-1);
       // A fact that fits in one packet must keep its qualifiers with its claims.
       // Start overlong facts at a packet boundary too, preserving leading provenance.
@@ -1041,7 +1247,16 @@ export class CompanionService {
     | {
         controller: AbortController;
         lease: TaskLease;
-        routine?: "house" | "fish" | "plant" | "follow" | "logging" | "mining" | "journey";
+        routine?:
+          | "house"
+          | "fish"
+          | "plant"
+          | "follow"
+          | "logging"
+          | "mining"
+          | "journey"
+          | "step"
+          | "turn";
         journeyKind?: NonNullable<ReturnType<typeof journeyRequest>>["kind"] | undefined;
         caveStrategy?: import("./caveEscape.js").CaveStrategy | undefined;
       }
@@ -1109,6 +1324,19 @@ export class CompanionService {
       }
     | undefined;
   private walkOnlyLease: string | undefined;
+  // Private observations for a single, owner-initiated walk. A model-selected
+  // point is never evidence of the owner's intended destination.
+  private simpleWalk:
+    | {
+        lease: TaskLease;
+        world: number;
+        turn: number;
+        sessionCurrent: () => boolean;
+        moves: number;
+        previousFeet: Vec3;
+        repeats: number;
+      }
+    | undefined;
   private pendingNavigationRecall: string | undefined;
   private readonly navigationFailures = new NavigationFailures();
   private quotaRecovery:
@@ -1252,6 +1480,12 @@ export class CompanionService {
     });
     dependencies.actionRunner.subscribeCompletedAction(({ taskLease, action }) => {
       const task = this.dependencies.taskController.current();
+      const walk = this.simpleWalk;
+      if (walk && sameTaskLease(walk.lease, taskLease)) {
+        if (action.kind === "move_to") {
+          walk.moves++;
+        } else this.simpleWalk = undefined;
+      }
       if (
         !this.running ||
         !task ||
@@ -2009,7 +2243,7 @@ export class CompanionService {
     this.cancelScout("process_exit");
     // Revoke this draft immediately. The serialized reset also drains earlier
     // preview writes before another runtime can take over the data directory.
-    const clearingPreview = this.dependencies.publishHouse ? this.houses.reset() : undefined;
+    const clearingPreview = this.houses.reset();
     this.loggingConsent.cancel();
     this.unsubscribeBlockPreviews?.();
     this.unsubscribeBlockPreviews = undefined;
@@ -2137,7 +2371,18 @@ export class CompanionService {
       event.username !== this.dependencies.ownerUsername()
     )
       return;
-    if (
+    if (event.kind === "hostile_nearby" || event.kind === "hostile_close") {
+      // Observe only. canRetreat() can expire a grant, so never call it
+      // to build a diagnostic. Record actual eligibility at the gate below.
+      const { mode, paused } = this.dependencies.mode.snapshot();
+      supportTrace(this.logger)("game_session", {
+        kind: event.kind,
+        mode,
+        paused,
+        taskActive: !!this.dependencies.taskController.current(),
+        survivalAvailable: !!this.dependencies.survival,
+      });
+    } else if (
       [
         "connected",
         "disconnected",
@@ -2145,11 +2390,10 @@ export class CompanionService {
         "owner_online",
         "owner_offline",
         "death",
-        "hostile_nearby",
-        "hostile_close",
       ].includes(event.kind)
-    )
+    ) {
       supportTrace(this.logger)("game_session", { kind: event.kind });
+    }
     const previousWorldGeneration = this.worldGeneration;
     if (
       event.kind === "connected" ||
@@ -2190,6 +2434,7 @@ export class CompanionService {
     if (event.kind === "owner_online" || event.kind === "owner_offline") {
       this.setOwnerPresence(event.kind === "owner_online" ? "online" : "offline");
       if (event.kind === "owner_online") return;
+      this.houses.resetWorkshop();
       this.dependencies.taskController.stop("disconnect");
       this.invalidateCurrentTurn();
       this.dependencies.confirmations.clear();
@@ -2258,6 +2503,7 @@ export class CompanionService {
       return;
     }
     if (event.kind === "death" || event.kind === "disconnected") {
+      if (event.kind === "death") this.houses.resetWorkshop();
       if (event.kind === "disconnected") {
         this.farmObservationScheduler.cancelWorld(previousWorldGeneration);
         this.clearFarmObservationTick();
@@ -2288,6 +2534,37 @@ export class CompanionService {
       else this.dependencies.mode.resume();
       await this.persist();
     }
+  }
+
+  private repeatedStationaryWalk(task: ActiveTask, stamp: IntentStamp, feet: Vec3): boolean {
+    const walk = this.simpleWalk;
+    if (!walk || !sameTaskLease(task.lease, walk.lease)) return false;
+    if (
+      !stamp.completedBatch ||
+      !sameTaskLease(stamp.completedBatch, task.lease) ||
+      stamp.worldGeneration !== walk.world ||
+      stamp.messageSequence !== walk.turn ||
+      !walk.sessionCurrent() ||
+      !walk.moves ||
+      this.hasPendingOwnerDecision() ||
+      this.dependencies.actionQueue.hasActiveTask(task.lease) ||
+      this.dependencies.executor.isBusy()
+    ) {
+      this.simpleWalk = undefined;
+      return false;
+    }
+    // Compare fresh feet before and after each single-step batch. A multi-leg
+    // batch can establish a baseline but cannot count as a stationary retry.
+    // Replanning can alternate between different nearby blocks that are
+    // already in reach. Changing that target does not establish a footstep.
+    const before = walk.previousFeet;
+    const stationary =
+      walk.moves === 1 &&
+      Math.hypot(before.x - feet.x, before.y - feet.y, before.z - feet.z) < 0.01;
+    walk.repeats = stationary ? walk.repeats + 1 : 0;
+    walk.previousFeet = { ...feet };
+    walk.moves = 0;
+    return walk.repeats >= 2;
   }
 
   private observeNavigation(event: AttributedActionResult): void {
@@ -2556,7 +2833,13 @@ export class CompanionService {
       } catch (error) {
         message = recallFailureMessage(error);
       }
-      if (current()) await this.say(prefix + message);
+      if (current()) {
+        const reply = prefix + message;
+        const epoch = this.memoryReset;
+        await this.say(reply);
+        if (current() && epoch === this.memoryReset)
+          this.recentDialogue.append("companion", reply, Date.now());
+      }
     } finally {
       if (this.recallController === controller) this.recallController = undefined;
     }
@@ -2569,6 +2852,23 @@ export class CompanionService {
     if (this.dependencies.taskController.isLeaseLive(scout.lease))
       this.dependencies.taskController.stop(reason);
     this.dependencies.executor.stopAll({ preserveTask: true });
+  }
+
+  private async confirmViewStop(stamp: LocalStamp, source: "desktop" | "game") {
+    const { minecraft, executor } = this.dependencies;
+    const current = () => this.isLocalCurrent(stamp) && !this.hasActiveTask() && !this.gaze;
+    let stopped = false;
+    try {
+      await executor.waitForIdle();
+      if (!current()) return;
+      stopped = (await minecraft.awaitViewStop?.()) === true;
+    } catch {
+      // Never report a completed stop if the old adapter cannot verify it.
+    }
+    if (!current()) return;
+    const reply = stopped ? "好，我不再转动。" : "已取消原地转身，暂时没能确认视角已经停稳。";
+    if (source === "desktop") this.transcript.append("companion", reply);
+    else if ((await minecraft.isOwnerOnline(stamp.owner)) && current()) await this.say(reply);
   }
 
   private needsOwnerDecisionFirst(text: string, source: "desktop" | "game"): boolean {
@@ -2696,7 +2996,7 @@ export class CompanionService {
       this.lastPickup = undefined;
       return respond("我这里没有能核实的近期拾取记录，不能确定你捡到了什么。");
     }
-    if (decision.kind === "cancel") return respond("好，已停止，不再转移物品。");
+    if (decision.kind === "cancel") return respond(deliveryCancelled);
     if (
       !current() ||
       !(await this.dependencies.compatibilityVerified?.()) ||
@@ -2844,16 +3144,20 @@ export class CompanionService {
     let result: Awaited<ReturnType<typeof runDelivery>> | undefined;
     let publish = false;
     try {
-      await respond(
-        "我先核对 " +
-          count +
-          " " +
-          deliveryUnit(itemName) +
-          labelForDelivery(itemName) +
-          (destination === "owner"
-            ? "，再当面丢给你。"
-            : "，再去找" + containerLabel(destination) + "。"),
-      );
+      const visible = stock
+        .filter((item) => item.name.replace(/^minecraft:/u, "") === itemName)
+        .reduce((n, item) => n + item.count, 0);
+      if (visible >= count)
+        await respond(
+          "我先核对 " +
+            count +
+            " " +
+            deliveryUnit(itemName) +
+            labelForDelivery(itemName) +
+            (destination === "owner"
+              ? "，再当面丢给你。"
+              : "，再去找" + containerLabel(destination) + "。"),
+        );
       if (!live()) return;
       result = await runDelivery(
         request,
@@ -3058,7 +3362,12 @@ export class CompanionService {
     const searchQuestion =
       /^(?:白百合[，, ]?)?你?(?:怎么)?(?:还没有?|有没有|已经|还在)?找[到着]?(?:(?:(?:深层)?(?:铁|铜|金|煤|钻石|红石|青金石|绿宝石|石英))?矿石?)?了?(?:没有?|吗|嘛|么|呢)[?？。!！]*$/u;
     const waiting = this.loggingConsent.waiting;
+    const local = this.scout;
+    const command = waiting && local?.routine === "house" ? houseControl(line) : undefined;
     if (
+      command !== "show" &&
+      command !== "approve" &&
+      command !== "resume" &&
       !searchQuestion.test(line) &&
       !(
         waiting &&
@@ -3069,11 +3378,22 @@ export class CompanionService {
     )
       return;
     const { taskController } = this.dependencies;
-    const local = this.scout;
     if (local && !local.controller.signal.aborted && taskController.isLeaseLive(local.lease)) {
       if (this.loggingConsent.waitingForOre)
         return "已经标记了这批矿石，正在等你确认。要挖请说“挖吧”，不挖就说“取消”。";
       if (this.loggingConsent.waitingForJourney === "invite") return "我在等你决定是否去看风景。";
+      if (this.loggingConsent.waitingForWorkshop === "bench")
+        return "正在等工作台制作与回收许可。请看桌面的位置，回复“同意工作台”或“取消”。";
+      if (this.loggingConsent.waitingForWorkshop === "shelter")
+        return "正在等临时屋许可。请看桌面的位置，回复“同意临时屋”或“取消”。";
+      if (this.loggingConsent.waitingForWorkshop)
+        return (
+          "正在等过夜掩体许可。请看桌面位置，回复“" +
+          workshopPhrase[this.loggingConsent.waitingForWorkshop] +
+          "”或“取消”。"
+        );
+      if (waiting && local.routine === "house")
+        return "我还在为小屋备料，正在等你确认标记的方块。请按上一条提示确认或取消。";
       if (waiting) return "已经标记了目标，正在等你确认。";
       if (local.routine === "mining") return "找矿任务还在进行。每批都会核实矿种和周围是否安全。";
       if (taskController.current()?.disclosure.expectedActions.includes("search_resources"))
@@ -3098,11 +3418,52 @@ export class CompanionService {
       else void this.say(progress).catch(() => undefined);
       return;
     }
+    // Orientation-only interruptions must not cancel a live preview, stop
+    // an owner task, or suspend its runner. Stop and priority controls keep
+    // their normal paths. This guard never grants or schedules a turn.
+    if (
+      (this.scout ||
+        this.gaze ||
+        this.hasActiveTask() ||
+        this.hasPendingOwnerDecision() ||
+        this.loggingConsent.waiting ||
+        this.activeExecutionTurn ||
+        this.recallController ||
+        this.lookupController) &&
+      this.canAdmitOwnerMessage() &&
+      !goalWithdrawal(message) &&
+      !classifyLocalRequest(message) &&
+      preserveBusyTurn(message)
+    ) {
+      this.transcript.append("owner", message);
+      const reply =
+        this.loggingConsent.waiting || this.hasPendingOwnerDecision()
+          ? "还有待确认的操作，我先保留它，不额外转身。"
+          : "我会保留正在执行的任务，暂时不额外转身。";
+      if (source === "desktop") this.transcript.append("companion", reply);
+      else void this.say(reply).catch(() => undefined);
+      return;
+    }
     // Only direct, complete owner text can resolve a live local preview.
     // This path precedes the generic "logging in progress" acknowledgement.
     if (this.loggingConsent.waiting) {
       if (this.canAdmitOwnerMessage() && this.loggingConsent.answer(message)) {
         this.transcript.append("owner", message);
+        return;
+      }
+      if (
+        this.canAdmitOwnerMessage() &&
+        this.loggingConsent.waitingForWorkshop &&
+        /^(?:好[的呀]?|行|嗯|是[的]?|确认|同意|可以|对[的]?|ok(?:ay)?|yes)[。！!. ]*$/iu.test(
+          message.trim(),
+        )
+      ) {
+        this.transcript.append("owner", message);
+        const action = workshopPhrase[this.loggingConsent.waitingForWorkshop];
+        const reply =
+          "这一步需要单独确认，我还没动手。请看桌面位置，回复“" + action + "”或“取消”。";
+        if (source === "desktop") this.transcript.append("companion", reply);
+        else void this.say(reply).catch(() => undefined);
         return;
       }
       if (
@@ -3174,7 +3535,11 @@ export class CompanionService {
           /^(?:先)?(?:别挖|不要挖|不挖|停止挖矿|停止采矿|别挖矿|取消挖矿)了?[。!！]?$/u.test(
             message.trim(),
           )) ||
-        (localTask.routine === "logging" &&
+        ((localTask.routine === "logging" ||
+          (localTask.routine === "house" &&
+            this.dependencies.taskController
+              .current()
+              ?.disclosure.expectedActions.includes("dig_block"))) &&
           /^(?:别砍了|不要砍了|停止砍树|停止伐木|不砍了|先别砍了)(?:吧|呀)?[。!！]?$/u.test(
             message.trim(),
           )) ||
@@ -3187,6 +3552,10 @@ export class CompanionService {
     ) {
       this.transcript.append("owner", message);
       this.cancelScout("owner_stop");
+      if (localTask.routine === "turn") {
+        void this.confirmViewStop(this.localStamp(), source).catch(() => undefined);
+        return;
+      }
       const discard = localTask.routine === "house" && houseControl(message) === "cancel";
       if (discard) this.houses.reset();
       const reply =
@@ -3204,7 +3573,9 @@ export class CompanionService {
                   ? "好，我停下了，不再跟着你。"
                   : localTask.routine === "fish"
                     ? "好，已停止钓鱼。"
-                    : "好，已停止种植。";
+                    : localTask.routine === "step"
+                      ? "好，这一步停下了。"
+                      : "好，已停止种植。";
       if (source === "desktop") this.transcript.append("companion", reply);
       else void this.say(reply).catch(() => undefined);
       return;
@@ -3251,7 +3622,11 @@ export class CompanionService {
                   ? "还在跟着你。离得近时我会停下来等你。"
                   : localTask.routine === "fish"
                     ? "还在钓鱼，等核实背包里的鱼获后告诉你。"
-                    : "还在处理播种，看到幼苗后我会告诉你。";
+                    : localTask.routine === "step"
+                      ? "我在核对这一步的落脚位置。"
+                      : localTask.routine === "turn"
+                        ? "我在核对转身后的朝向。"
+                        : "还在处理播种，看到幼苗后我会告诉你。";
       if (source === "desktop") this.transcript.append("companion", reply);
       else void this.say(reply).catch(() => undefined);
       return;
@@ -3426,6 +3801,21 @@ export class CompanionService {
     const expectedGeneration = this.generation;
     const original = this.localStamp();
     const dialogue = this.recentDialogue.reserveOwnerTurn(Date.now());
+    const idleAtReceipt =
+      !activeTask &&
+      !hadPendingDecision &&
+      !this.houses.context() &&
+      !this.suspendedTaskGoals.length &&
+      this.unfinishedTaskSummary === null;
+    const figureCurrent = () =>
+      idleAtReceipt &&
+      this.isLocalCurrent(original) &&
+      ownerReceipt.taskCurrent() &&
+      !this.hasPendingOwnerDecision() &&
+      !this.hasActiveTask() &&
+      !this.houses.context() &&
+      !this.suspendedTaskGoals.length &&
+      this.unfinishedTaskSummary === null;
     const epoch = this.memoryReset;
     const survivalRevision = this.survivalRevision;
     this.mergeTimer = this.setTimer(() => {
@@ -3540,10 +3930,15 @@ export class CompanionService {
                 original.ownerRevision ===
                   (this.dependencies.ownerIdentity?.snapshot().revision ?? 0)
               )
-                dialogue.admit(combined);
+                dialogue.admit(combined, figureCurrent());
             },
             sameDialogue ? dialogue.recall(combined) : [],
             ownerReceipt,
+            sameDialogue ? dialogue.designColours : [],
+            sameDialogue ? dialogue.designAnimal : undefined,
+            sameDialogue && idleAtReceipt && designFigureOffset(combined)
+              ? () => (figureCurrent() ? dialogue.figureAt(Date.now()) : undefined)
+              : undefined,
           ),
         );
       }
@@ -3784,6 +4179,7 @@ export class CompanionService {
   private async handleDesignRequest(
     decision: Extract<OwnerIntentDecision, { kind: "house_design" }>,
     stamp: IntentStamp,
+    fromScratch = false,
   ) {
     const d = this.dependencies;
     if (!this.isIdleDialogue(stamp) || this.worldInvalidated || d.mode.snapshot().paused) {
@@ -3806,12 +4202,36 @@ export class CompanionService {
       const patch = Object.fromEntries(
         Object.entries(decision.changes).filter(([, v]) => v !== undefined),
       );
+      const owner = d.ownerUsername();
+      const session =
+        world.inventorySummary.length === 0 ? d.minecraft.captureWorkshopSession?.() : undefined;
+      const workshopSession = session
+        ? () => {
+            try {
+              return (
+                session() &&
+                this.isCurrent(stamp.generation) &&
+                this.worldGeneration === stamp.worldGeneration &&
+                !this.worldInvalidated &&
+                owner === d.ownerUsername() &&
+                (d.ownerIdentity?.snapshot().revision ?? 0) === stamp.ownerRevision
+              );
+            } catch {
+              return false;
+            }
+          }
+        : undefined;
       reply = await this.houses.propose(
         patch,
         decision.edit,
         world.ownerPosition,
         (p) => d.minecraft.journeyCell?.(p),
         valid,
+        fromScratch,
+        world.worldSpawn,
+        decision.marker,
+        world.ownerYaw,
+        workshopSession,
       );
     } catch {
       reply = "设计预览没能生成或保存，未开工。请检查桌面数据目录权限和当前世界连接。";
@@ -3826,6 +4246,9 @@ export class CompanionService {
   ) {
     const d = this.dependencies;
     const building = "revision" in requested;
+    const timber = building && this.houses.needsTimber(requested.revision);
+    const workshop = building && this.houses.needsWorkshop(requested.revision);
+    const camp = building ? this.houses.campTask(requested.revision) : undefined;
     const deliver = !building && requested.recipient === "owner";
     if (!this.isIdleDialogue(stamp) || this.worldInvalidated || d.mode.snapshot().paused) {
       await this.sendOwnerReply("当前还有任务或待确认的操作，请先停下再发出新指令。", stamp);
@@ -3859,6 +4282,8 @@ export class CompanionService {
       await this.sendOwnerReply("当前连接没有启用物品交付，我先不下竿。", stamp);
       return;
     }
+    const timberOptions = timber ? { journeyOptions: await this.journeyOptions() } : {};
+    if (!this.isIntentCurrent(stamp) || !this.isIdleDialogue(stamp)) return;
     this.questions.invalidate("task_decision");
     await this.applyTaskDecision(
       {
@@ -3866,31 +4291,45 @@ export class CompanionService {
         naturalReply: null,
         memoryCandidates: [],
         task: {
-          goal: building
-            ? "仅按当前已确认的建筑方案分段放置和核验"
-            : deliver
-              ? "用鱼竿钓一条鱼，核对新鱼获后交给主人"
-              : "用鱼竿钓一次并核实背包新增鱼获",
-          allowedActions: building
-            ? houseActions
-            : deliver
-              ? fishingDeliveryActions
-              : fishingActions,
-          requestedLimits: building
-            ? { ...d.requestedTaskLimits, maxDangerousOperations: 0 }
-            : {
-                ...d.requestedTaskLimits,
-                maxHorizontalTravel: deliver
-                  ? Math.min(64, d.requestedTaskLimits?.maxHorizontalTravel ?? 64)
-                  : 0,
-                maxBlockChanges: 0,
-                maxDangerousOperations: 0,
-              },
+          goal: camp
+            ? camp.goal
+            : workshop
+              ? "按图采集天然橡木，分别获准后搭临时屋、制作并回收工作台、装备木斧，分段建造和核验"
+              : timber
+                ? "按确认的纯木小屋图纸采集天然橡木、合成木板、分段建造和核验"
+                : building
+                  ? "仅按当前已确认的建筑方案分段放置和核验"
+                  : deliver
+                    ? "用鱼竿钓一条鱼，核对新鱼获后交给主人"
+                    : "用鱼竿钓一次并核实背包新增鱼获",
+          allowedActions: camp
+            ? [...camp.expectedActions]
+            : workshop
+              ? [...timberActions, "equip_item"]
+              : timber
+                ? [...timberActions]
+                : building
+                  ? houseActions
+                  : deliver
+                    ? fishingDeliveryActions
+                    : fishingActions,
+          requestedLimits: camp
+            ? { ...camp.limits }
+            : building
+              ? { ...d.requestedTaskLimits, maxDangerousOperations: 0 }
+              : {
+                  ...d.requestedTaskLimits,
+                  maxHorizontalTravel: deliver
+                    ? Math.min(64, d.requestedTaskLimits?.maxHorizontalTravel ?? 64)
+                    : 0,
+                  maxBlockChanges: 0,
+                  maxDangerousOperations: 0,
+                },
         },
       },
       text,
       building
-        ? { ...stamp, routine: "house", approvedHouse: requested.revision }
+        ? { ...stamp, ...timberOptions, routine: "house", approvedHouse: requested.revision }
         : { ...stamp, routine: "fish", fishFor: requested.recipient },
     );
   }
@@ -3899,6 +4338,14 @@ export class CompanionService {
     this.mood.record("owner_message");
     const command = houseControl(text);
     if (command) {
+      if (command === "survival") {
+        await this.handleDesignRequest(
+          { kind: "house_design", edit: false, changes: { style: "starter" } },
+          stamp,
+          true,
+        );
+        return;
+      }
       if (command === "cancel") {
         const cleared = await this.houses.reset();
         await this.sendOwnerReply(
@@ -4051,6 +4498,66 @@ export class CompanionService {
             ? { ...decision, reply: "好，先放下这件事。" }
             : decision;
         this.questions.invalidate("task_decision");
+        if (
+          decision.kind === "start_task" &&
+          !decision.relativeStep &&
+          this.isIdleDialogue(stamp) &&
+          !decision.task.resourceGoal &&
+          !decision.task.goalMode &&
+          !decision.memoryCandidates.length &&
+          decision.task.allowedActions.includes("follow_owner") &&
+          decision.task.allowedActions.includes("get_state") &&
+          decision.task.allowedActions.every(
+            (k) => k === "move_to" || k === "get_state" || k === "follow_owner",
+          ) &&
+          /(?:主人|玩家|你)(?:的)?(?:身边|旁边|附近|身旁)|(?:走近|靠近|接近)(?:主人|玩家|你)|\b(?:owner|player)\b/iu.test(
+            decision.task.goal,
+          ) &&
+          /^(?:(?:请你?|你)?(?:再|先)?(?:(?:走近|靠近)(?:我)?(?:一?点)?[，, ]*)?(?:走|来)?到我(?:身边|旁边|身旁|这里)(?:就|后|再)?(?:停下|停住|停止)(?:来|吧)?[！。!]*|(?:please )?(?:come|move|walk) (?:closer to me|next to me|beside me|to me)(?: and stop)?[.!]*)$/iu.test(
+            text.trim(),
+          )
+        ) {
+          // Narrow an explicitly proposed follow to one fixed, budgeted
+          // approach. Never elevate an ordinary walk into a follow action.
+          await this.applyTaskDecision(
+            {
+              ...decision,
+              naturalReply: null,
+              task: {
+                ...decision.task,
+                allowedActions: [...followActions],
+                constraints: { ...decision.task.constraints, walkOnly: true, noHarvest: true },
+              },
+            },
+            text,
+            { ...direct, routine: "follow", approachOnce: true },
+          );
+          return;
+        }
+        if (decision.kind === "start_task" && decision.relativeTurn) {
+          if (!this.isIdleDialogue(stamp)) {
+            await this.sendOwnerReply("任务状态变了，这次先不转身。", stamp);
+            return;
+          }
+          await this.applyTaskDecision(decision, text, {
+            ...direct,
+            routine: "turn",
+            relativeTurn: decision.relativeTurn,
+          });
+          return;
+        }
+        if (decision.kind === "start_task" && decision.relativeStep) {
+          if (!this.isIdleDialogue(stamp)) {
+            await this.sendOwnerReply("刚才的任务状态变了，请停稳后再指定这一步。", stamp);
+            return;
+          }
+          await this.applyTaskDecision(decision, text, {
+            ...direct,
+            routine: "step",
+            relativeStep: decision.relativeStep,
+          });
+          return;
+        }
         await this.applyTaskDecision(control, text, direct);
       }
     }
@@ -4178,12 +4685,23 @@ export class CompanionService {
   private async resolveOwnerIntent(
     text: string,
     stamp: IntentStamp,
-  ): Promise<OwnerIntentDecision | "timeout" | undefined> {
+  ): Promise<
+    | (OwnerIntentDecision & { relativeStep?: RelativeStep; relativeTurn?: RelativeTurn })
+    | "timeout"
+    | undefined
+  > {
     let prompt: string;
+    const angular = isRotationContext(text);
+    // This evidence stays outside the model's JSON schema and belongs to
+    // exactly one owner message, world snapshot and unmodified task proposal.
+    let reviewed: { raw: string; step: RelativeStep } | undefined;
+    let actionContext: OwnerIntentContext | undefined;
     let localFollowUp: LocalFollowUp | undefined;
     let specialist: OwnerIntentContext | undefined;
     let acknowledgement: ReturnType<typeof acknowledgementContext>;
     let speechOnly: boolean;
+    let spatialReview: ReturnType<typeof spatialReplyReview>;
+    let freeShape = false;
     let verifiedSelection: string | undefined;
     let availableMeal: string | undefined;
     let dialogue: DialogueContext;
@@ -4198,20 +4716,42 @@ export class CompanionService {
       preparing = "memory";
       dialogue = await this.dialogueContext("owner", true, stamp);
       preparing = "context";
-      // The short window is authoritative for adjacent clarifications. Older
-      // quotations are only available for a fresh, idle question about the past.
+      if (
+        this.dependencies.delivery &&
+        this.isIdleDialogue(stamp) &&
+        !recoveredTaskGoal &&
+        !followsClarification &&
+        !this.hasPendingOwnerDecision()
+      ) {
+        const reply = lateDeliveryReply(text, dialogue.recent?.at(-1));
+        if (reply) return { kind: "chat", reply, memoryCandidates: [] };
+      }
+      // A pure colour question or a numeral may refer to the earlier design,
+      // even following a question. Never resume a task or answer a permission
+      // prompt from a quotation.
+      const designReference = stamp.recalled && designRecall(text, stamp.recalled);
       if (
         stamp.recalled?.length &&
         stamp.contextEpoch === this.memoryReset &&
         this.isIdleDialogue(stamp) &&
-        !followsClarification &&
+        (!followsClarification || designReference) &&
+        (!designReference || (!activeTask && !this.houses.context())) &&
+        !(
+          designReference === "digit" &&
+          /^\s*\d\s*$/u.test(text) &&
+          /几格|几块|几份|多少(?:个|块|格|份)|数量|距离|how (?:many|far)/iu.test(
+            dialogue.recent?.at(-1)?.text ?? "",
+          )
+        ) &&
         !recoveredTaskGoal &&
         !this.farmingPermissionCoordinator.isPending() &&
         this.questions.snapshot()?.status !== "pending"
       ) {
-        const recalled = stamp.recalled.filter(
-          (q) => !dialogue.recent?.some((r) => r.role === "owner" && r.text === q.text),
-        );
+        const recalled = designReference
+          ? stamp.recalled
+          : stamp.recalled.filter(
+              (q) => !dialogue.recent?.some((r) => r.role === "owner" && r.text === q.text),
+            );
         if (recalled.length) dialogue = { ...dialogue, recalled };
       }
       preparing = "world";
@@ -4220,6 +4760,16 @@ export class CompanionService {
       const memories = (await this.searchMemories(text)).slice(0, 8);
       preparing = "context";
       const input: OwnerIntentContext = {
+        ...(stamp.contextEpoch === this.memoryReset &&
+        (stamp.designColours?.length || stamp.designAnimal) &&
+        this.isIdleDialogue(stamp) &&
+        !this.houses.context() &&
+        !activeTask
+          ? {
+              ...(stamp.designColours?.length ? { designColours: stamp.designColours } : {}),
+              ...(stamp.designAnimal ? { designAnimal: stamp.designAnimal } : {}),
+            }
+          : {}),
         houseDraft: this.houses.context(),
         followsClarification,
         dialogue,
@@ -4272,9 +4822,38 @@ export class CompanionService {
         if (/饿|想吃|点吃的|找吃的/u.test(text))
           availableMeal = heldItemReply("食物", input.world, input.dialogue?.recent ?? []);
       }
-      if (studioTurn(input)) specialist = input;
+      freeShape = unboundShape(input);
+      if (!freeShape && studioTurn(input)) specialist = input;
+      // Non-enumerable, live speech evidence. Neither a copied action context
+      // nor serialized prompt data should inherit the owner's naming statement.
+      if (!specialist && !input.activeTask && !input.houseDraft && stamp.readFigure) {
+        Object.defineProperty(input, "designFigure", {
+          get: () =>
+            this.isIntentCurrent(stamp) &&
+            this.isIdleDialogue(stamp) &&
+            stamp.farmingPermissionEpochAtDispatch === undefined
+              ? stamp.readFigure?.()
+              : undefined,
+        });
+      }
+      if (!speechOnly) actionContext = input;
       prompt = buildOwnerIntentTurn(input);
-      if (this.selectedModel === LOCAL_MODEL) localFollowUp = buildLocalFollowUp(input, prompt);
+      if (
+        /假如|假设|如果|\b(?:what if|suppose)\b/iu.test(text) &&
+        /朝向|面向|视角|\b(?:facing|heading|orientation)\b/iu.test(text)
+      )
+        prompt +=
+          "\n假设玩家自己走动时，留在原地的白百合并没有走动或转头。主人问‘你’的站位或视角时，回复必须用第一人称‘我的位置和朝向’指白百合，不要把玩家的位置说成不变。假设不是行动命令。";
+      if (this.isIdleDialogue(stamp) && !specialist && !this.hasPendingOwnerDecision())
+        spatialReview = spatialReplyReview(input);
+      if (spatialReview)
+        prompt += "\n仅允许用 chat 或 clarify 回应，禁止任务、动作和记忆。" + spatialReview.guide;
+      if (angular && actionContext && !specialist && !spatialReview)
+        prompt += "\n" + angularGuidance(text);
+      else if (this.selectedModel === LOCAL_MODEL && !spatialReview)
+        localFollowUp = buildLocalFollowUp(input, prompt, (raw, step) => {
+          reviewed = { raw, step };
+        });
     } catch {
       // No model has been called. Keep the suspended lease and outstanding
       // decisions intact until the owner retries, without resuming any actions.
@@ -4282,6 +4861,26 @@ export class CompanionService {
       return undefined;
     }
     let nextPrompt = prompt;
+    let recheckShape = false;
+    let repeatedLocation: string | undefined;
+    let rewritingAcknowledgement = false;
+    let rewritingLocation = false;
+    let newSizeCheck: Extract<OwnerIntentDecision, { kind: "clarify" }> | undefined;
+    let recheckingEdit: Extract<OwnerIntentDecision, { kind: "clarify" }> | undefined;
+    const sameDrawing = (edit: Extract<OwnerIntentDecision, { kind: "house_design" }>) => {
+      const features = { garden: "花园", chimney: "烟囱", balcony: "阳台", skylight: "天窗" };
+      const details: string[] = [];
+      for (const key of ["garden", "chimney", "balcony", "skylight"] as const) {
+        const value = edit.changes[key];
+        if (value !== undefined) details.push((value ? "已有" : "没有") + features[key]);
+      }
+      return {
+        kind: "clarify" as const,
+        question: details.length
+          ? "当前图纸" + details.join("，") + "，我保留了原方案。你还想改哪一处？"
+          : "这次识别到的设置和原图相同，我保留了原方案。你想改哪一处？",
+      };
+    };
     let timedOut = false;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const result = await this.sendAttempt(
@@ -4304,6 +4903,12 @@ export class CompanionService {
       );
       if (timedOut) return "timeout";
       if (!result || !this.isIntentCurrent(stamp)) return undefined;
+      // A missing angle is a reason to refuse motion, even if the model
+      // emitted an invalid task object. No model output is repaired here.
+      if (angular && actionContext && !specialist && !spatialReview && this.isIdleDialogue(stamp)) {
+        const question = angleQuestion(text);
+        if (question) return { kind: "clarify", question };
+      }
       const parsed = this.parseJson(result.text);
       try {
         if (
@@ -4317,7 +4922,438 @@ export class CompanionService {
           nextPrompt = buildOwnerIntentTurn(specialist, true);
           continue;
         }
-        const decision = parseOwnerIntentDecision(parsed);
+        const draft = this.houses.context();
+        if (recheckingEdit && (!draft || specialist?.houseDraft?.revision !== draft.revision))
+          return {
+            kind: "clarify",
+            question: "刚才的图纸已过期或已更换。请先查看房子，确认要修改哪一版。",
+          };
+        // Some models emit an empty object or null for an absent resource goal.
+        // Only a separately verified one-cell walk can omit that placeholder.
+        let candidate = parsed;
+        if (
+          reviewed?.raw === result.text &&
+          attempt === 0 &&
+          parsed &&
+          typeof parsed === "object" &&
+          "task" in parsed &&
+          parsed.task &&
+          typeof parsed.task === "object" &&
+          "resourceGoal" in parsed.task
+        ) {
+          const { resourceGoal, ...task } = parsed.task;
+          if (
+            resourceGoal === null ||
+            (typeof resourceGoal === "object" &&
+              Object.getPrototypeOf(resourceGoal) === Object.prototype &&
+              Reflect.ownKeys(resourceGoal).length === 0)
+          )
+            candidate = { ...parsed, task };
+        }
+        const requested = parseOwnerIntentDecision(candidate);
+        // Veto a proposed attack before it can spend its budget walking or
+        // following. A mention alone never grants permission to attack.
+        if (
+          actionContext &&
+          requested.kind === "start_task" &&
+          requested.task.allowedActions.includes("attack_hostile")
+        ) {
+          const { mentioned: targets } = combatMentions(requested.task.goal);
+          const { mentioned: named, excluded } = combatMentions(text);
+          for (const [kind, label] of excluded) {
+            if (targets.has(kind) || ![...targets.keys()].some((key) => named.has(key))) {
+              return {
+                kind: "clarify",
+                question: "我不会攻击" + label + "。请单独告诉我这次要对付哪种生物？",
+              };
+            }
+          }
+          for (const [kind, label] of targets) {
+            if (!named.has(kind)) continue;
+            if (!actionContext.world.nearbyHostiles.some((mob) => mob.kind === kind)) {
+              return {
+                kind: "chat",
+                reply: `我在附近还没找到能攻击的${label}，先留在原地。`,
+                memoryCandidates: [],
+              };
+            }
+          }
+        }
+        const publicLine =
+          requested.kind === "clarify"
+            ? requested.question
+            : requested.kind === "chat"
+              ? requested.reply
+              : undefined;
+        const priorLine = dialogue.recent?.at(-1);
+        // A null stop reply suppresses speech during a real cancellation.
+        // With no active, suspended or pending work there is nothing to
+        // cancel. Never drop this conversational turn or claim completion.
+        if (
+          requested.kind === "stop_task" &&
+          !requested.reply?.trim() &&
+          this.isIdleDialogue(stamp) &&
+          !this.followsClarification(stamp) &&
+          !draft &&
+          !stamp.ownerReceipt?.interrupted
+        ) {
+          return {
+            kind: "chat",
+            memoryCandidates: [],
+            reply:
+              this.dependencies.mode.getProfile().language === "en"
+                ? "Okay. I don't have a task running."
+                : "好，我这边没有正在执行的任务。",
+          };
+        }
+        if (spatialReview) {
+          if (
+            publicLine &&
+            spatialReview.accepts(publicLine) &&
+            publicModelSpeech(publicLine) === publicLine &&
+            !unsupportedBuildReply(publicLine)
+          ) {
+            if (requested.kind === "chat") return { ...requested, memoryCandidates: [] };
+            if (requested.kind === "clarify") return requested;
+          }
+          if (attempt === 0) {
+            nextPrompt =
+              prompt +
+              "\n刚才的答复没有保留玩家更正后的关系。请核对最后一句和上个问题，只输出发言。" +
+              spatialReview.guide;
+            continue;
+          }
+          return { kind: "clarify", question: spatialReview.fallback };
+        }
+        if (rewritingAcknowledgement) {
+          // Re-reading an acknowledgement may revise the wording, but it
+          // cannot create a task, invent an observation, or grant permission.
+          if (
+            publicLine &&
+            publicModelSpeech(publicLine) === publicLine &&
+            (acknowledgement !== "unselected" ||
+              (requested.kind === "clarify" &&
+                !/还是|或者|\bor\b/iu.test(publicLine) &&
+                /[?？]/u.test(publicLine) &&
+                !/就按|那就|已选|选定|确定用|\blet['’]s use\b/iu.test(publicLine))) &&
+            !repeatsSpeech(publicLine, dialogue.recent ?? [], true) &&
+            !unsupportedBuildReply(publicLine)
+          ) {
+            if (requested.kind === "chat") return { ...requested, memoryCandidates: [] };
+            if (requested.kind === "clarify") return requested;
+          }
+          if (acknowledgement === "unselected") {
+            const en = this.dependencies.mode.getProfile().language === "en";
+            const priorQuestion =
+              priorLine?.role === "companion"
+                ? (priorLine.text.match(/[^。！？.!?]*[?？]/gu)?.at(-1) ?? "")
+                : "";
+            if (/几格|几步|退后|后退|how far|how many (?:blocks|steps)/iu.test(priorQuestion))
+              return {
+                kind: "clarify",
+                question: en ? "How many blocks should I walk?" : "这段路要我走几格？",
+              };
+            if (/哪一种|羊毛|材料|材质|wool|material/iu.test(priorQuestion))
+              return {
+                kind: "clarify",
+                question: en ? "Which block material should I use?" : "你想用什么材质的方块？",
+              };
+            if (/方向|朝向|延伸|平行|垂直|direction|parallel/iu.test(priorQuestion))
+              return {
+                kind: "clarify",
+                question: en
+                  ? "What should I use as the reference for that direction?"
+                  : "你想以什么为参照来定方向？",
+              };
+            return {
+              kind: "clarify",
+              question:
+                this.dependencies.mode.getProfile().language === "en"
+                  ? "I haven't selected either option. Could you name the one you want?"
+                  : "我还没选定。能直接说一下你想用的那个选项吗？",
+            };
+          }
+          return {
+            kind: "chat",
+            memoryCandidates: [],
+            reply:
+              actionContext?.profile.language === "en"
+                ? "I understand. I'll wait for the next detail."
+                : "明白了，等你说下一步。",
+          };
+        }
+        if (
+          attempt === 0 &&
+          !specialist &&
+          !draft &&
+          this.isIdleDialogue(stamp) &&
+          this.selectedModel !== LOCAL_MODEL &&
+          (requested.kind === "clarify" ||
+            (requested.kind === "chat" && !requested.memoryCandidates.length)) &&
+          !dialogue.recalled?.length &&
+          priorLine?.role === "companion" &&
+          !this.hasPendingOwnerDecision() &&
+          publicLine &&
+          (acknowledgement === "unselected" ||
+            /^(?:ok(?:ay)?|yes|yeah|yep|nice|great|cool|got it|all right|alright)[.! ]*$/iu.test(
+              text.trim(),
+            )) &&
+          (repeatsSpeech(publicLine, dialogue.recent ?? []) ||
+            (acknowledgement === "unselected" &&
+              /还是|或者|\bor\b/iu.test(priorLine.text) &&
+              /还是|或者|\bor\b/iu.test(publicLine))) &&
+          (publicLine.length >= 12 ||
+            acknowledgement === "unselected" ||
+            (publicLine.length >= 5 &&
+              publicLine === priorLine.text &&
+              acknowledgement === "conversation"))
+        ) {
+          rewritingAcknowledgement = true;
+          nextPrompt =
+            prompt +
+            (acknowledgement === "unselected"
+              ? "\n刚才重复了上一个选择题。只输出 clarify。用一个简短问题引导主人直接说出欠缺的细节，例如请他说清参照物。不要重复列举选项、替他选择、推定他确认或提出行动。"
+              : "\n刚才的拟答重复了之前的回复。只输出 chat，简短承接紧邻话题中已知的具体对象。如果确实缺少一项条件，只问这一个细节。不要提前结束对话、重复找材料的套话、编造观察或承诺行动。memoryCandidates 必须为空。");
+          continue;
+        }
+        if (rewritingLocation) {
+          // A privacy rewrite cannot introduce a tool, a memory or a permission.
+          if (publicLine && publicModelSpeech(publicLine) === publicLine) {
+            if (requested.kind === "clarify") return requested;
+            if (requested.kind === "chat") return { ...requested, memoryCandidates: [] };
+          }
+          return {
+            kind: "clarify",
+            question:
+              actionContext?.profile.language === "en"
+                ? "Which landmark should we use as the reference point?"
+                : "为了避免公开坐标，我们以哪个地标为参照？",
+          };
+        }
+        if (
+          attempt === 0 &&
+          requested.kind === "clarify" &&
+          !specialist &&
+          !acknowledgement &&
+          actionContext &&
+          this.isIdleDialogue(stamp) &&
+          !requestsPublicCoordinates(text) &&
+          publicModelSpeech(requested.question) !== requested.question &&
+          publicModelSpeech(requested.question, true) === requested.question
+        ) {
+          rewritingLocation = true;
+          nextPrompt =
+            prompt +
+            "\n上次询问包含不宜公开的坐标。只用 clarify 或 chat，沿用对话里已经明确的参照物与人物关系，改用相对方向、距离和地标，不能写出任何轴值或坐标，不执行操作。";
+          continue;
+        }
+        // Help text must reflect the actual lifecycle of the current draft.
+        // This corrects a model's wording only. It never invokes a control.
+        if (
+          draft?.status === "preview" &&
+          this.isIdleDialogue(stamp) &&
+          publicLine &&
+          offersProxyApproval(publicLine)
+        )
+          return {
+            kind: "chat",
+            reply:
+              "图纸还在预览中，我没有开工。只有你本人能确认建造，我不能替你批准。预览到期前还可以改图。",
+            memoryCandidates: [],
+          };
+        if (
+          draft?.status === "preview" &&
+          this.isIdleDialogue(stamp) &&
+          requested.kind === "chat" &&
+          requested.reply.includes("取消建房") &&
+          /取消建房[^。！？]{0,18}(?:暂停|暂缓|稍后继续|以后接着|可以恢复|保留(?:这[个份张版])?(?:图纸|方案))|(?:暂停|暂缓)[^。！？]{0,18}取消建房/u.test(
+            requested.reply,
+          )
+        )
+          return {
+            kind: "chat",
+            reply:
+              "你还没有同意，我没有开工。图纸仍在临时预览里，到期前可以继续改。暂时不盖不用发指令，说“取消建房”会清除这份图纸。",
+            memoryCandidates: [],
+          };
+        if (
+          draft?.status === "preview" &&
+          this.isIdleDialogue(stamp) &&
+          requested.kind === "chat" &&
+          mayRelayMessage(text) &&
+          /建造|盖房|建房/u.test(text) &&
+          /(?:^|[，。！？,!?；;”」’\s])我(?:自己|本人)?(?:还|并)?没(?:有)?(?:同意|答应|批准|确认)(?:[了呢啊呀。！,，\s]|$)/u.test(
+            text,
+          ) &&
+          // A preview receipt alone doesn't explain whose consent matters.
+          // Keep the model's wording if it addresses the consent boundary.
+          (/(?:图纸|方案|设计|预览)(?:内容)?(?:已(?:经)?|会|可以|能|将)(?:被|为你|为您|自动|永久|一直|长期|完整)*(?:保[存留]|存档)|(?:重登|重启|重新登录).{0,8}(?:仍|还|依然)?(?:能|可以|会)(?:继续|找回|保留|恢复|看到)/u.test(
+            requested.reply,
+          ) ||
+            /我(?:自己|本人)?(?:还|并)?(?:没(?:有)?|未)(?:同意|答应|批准|确认)/u.test(
+              requested.reply,
+            ) ||
+            // Repeating the command name or telling the owner how to
+            // approve later doesn't address their denial of consent now.
+            !addressesOwnerConsent(requested.reply))
+        )
+          return {
+            kind: "chat",
+            reply:
+              "你还没有同意，别人的话不能代你确认。我没有开工，图纸目前还在临时预览里，到期前可以继续修改。",
+            memoryCandidates: [],
+          };
+        if (repeatedLocation) {
+          // A request to explain a previous question must stay speech-only.
+          if (publicLine !== repeatedLocation && requested.kind === "clarify") return requested;
+          if (publicLine !== repeatedLocation && requested.kind === "chat")
+            return { ...requested, memoryCandidates: [] };
+          return {
+            kind: "chat",
+            memoryCandidates: [],
+            reply:
+              actionContext?.profile.language === "en"
+                ? "I meant the side relative to a shared landmark. We may be facing different ways, so a block and a compass direction would help."
+                : "我指的是相对于同一处地标的方向。咱们朝向可能不同，用一个方块和东南西北来描述会更清楚。",
+          };
+        }
+        if (
+          attempt === 0 &&
+          this.isIdleDialogue(stamp) &&
+          !acknowledgement &&
+          !specialist &&
+          priorLine?.role === "companion" &&
+          publicLine === priorLine.text &&
+          /[?？]/u.test(publicLine) &&
+          /哪[一哪]?[侧边面]|方向|\b(?:side|direction)\b/iu.test(publicLine) &&
+          /[?？]\s*$/u.test(text) &&
+          dialogue.recent?.findLast((v) => v.role === "owner")?.text !== text
+        ) {
+          repeatedLocation = publicLine;
+          nextPrompt =
+            prompt +
+            "\n刚才逐字重复了上个问题。请用 chat 换个说法解释你问的方向和参照物，说明怎样区分两侧。不要编造已经观察到的方块或提出行动。";
+          continue;
+        }
+        if (freeShape && (requested.kind === "house_design" || recheckShape)) {
+          // A correction of an unsupported preview can only produce speech.
+          // It cannot turn into a new build, tool task, memory or permission.
+          if (requested.kind === "clarify") return requested;
+          if (requested.kind === "chat") return { ...requested, memoryCandidates: [] };
+          if (attempt === 0) {
+            recheckShape = true;
+            nextPrompt =
+              prompt +
+              "\n你把方块图形误作住宅了。根据玩家指定的形状和尺寸，只用 chat 说明摆法或用 clarify 询问仍缺的参照。不要发起任何任务或生成预览。";
+            continue;
+          }
+          return {
+            kind: "clarify",
+            question:
+              actionContext?.profile.language === "en"
+                ? "Which block should anchor this shape, and which way should it extend?"
+                : "这个图形以哪一块为起点，往哪个方向延伸？",
+          };
+        }
+        if (acknowledgement && actionContext && this.isIdleDialogue(stamp)) {
+          const question = unresolvedMaterialChoice(actionContext);
+          if (question) return { kind: "clarify", question };
+        }
+        if (newSizeCheck && (requested.kind !== "house_design" || requested.edit)) {
+          return requested.kind === "clarify" ? requested : newSizeCheck;
+        }
+        if (acknowledgement === "unselected" && requested.kind !== "clarify") {
+          const missingDistance =
+            priorLine?.role === "companion" &&
+            walkChoiceQuestion(
+              priorLine.text,
+              this.dependencies.mode.getProfile().language === "en",
+            );
+          if (missingDistance) return { kind: "clarify", question: missingDistance };
+          const movement =
+            "task" in requested &&
+            requested.task.allowedActions.some((a) => a === "move_to" || a === "follow_owner");
+          if (movement)
+            return {
+              kind: "clarify",
+              question:
+                actionContext?.profile.language === "en"
+                  ? "Should I walk to you, or to a different spot? If it's elsewhere, which landmark should I use?"
+                  : "我还没确定落点。是走到你身边，还是去刚才说的地方？去别处的话，请告诉我旁边的地标。",
+            };
+          return {
+            kind: "clarify",
+            question:
+              actionContext?.profile.language === "en"
+                ? "Which option did you mean?"
+                : "刚才的选项还没定，你具体指哪一个？",
+          };
+        }
+        if (
+          requested.kind === "house_design" &&
+          (mentionsHouseMarker(text) !== !!requested.marker ||
+            (requested.marker && inconsistentMarkerDirection(text, requested.marker.side)))
+        ) {
+          if (attempt === 0 && specialist) {
+            nextPrompt =
+              prompt +
+              "\n刚才的标记或方向和本句不符。重新读修饰标记的方位词，用它核对 marker.side。标记旁只说明房子紧挨标记。仅在明确指定标记时加顶层 marker 对象，别把它放进 changes。缺少颜色或方向有歧义请用 clarify 询问。返回完整决定。保留主人点名的房型 changes.style 和所有指定的尺寸、配件。上一次的设计字段只供核对，不代表新的要求 " +
+              JSON.stringify(requested.changes) +
+              (requested.marker && inconsistentMarkerDirection(text, requested.marker.side)
+                ? "\n刚才错误的 side 是 " +
+                  requested.marker.side +
+                  "。不要重复该值。重新核对这条原话 " +
+                  JSON.stringify(text)
+                : "");
+            continue;
+          }
+          return {
+            kind: "clarify",
+            question: "我还没确定房址。请告诉我标记的颜色和它在你哪一边。",
+          };
+        }
+        if (requested.kind === "house_design" && !requested.edit) {
+          if (inconsistentNamedStyle(text, requested.changes.style)) {
+            newSizeCheck = {
+              kind: "clarify",
+              question:
+                "这次识别的房型和你点名的款式没对上，我保留了原方案。请再说一次房型和尺寸。",
+            };
+            if (attempt !== 0 || !specialist) return newSizeCheck;
+            nextPrompt =
+              prompt +
+              "\n刚才画错了房型或遗漏了房型。按原话重新填写完整的新图，changes.style 必须对应主人点名的房型。尺寸和标记不能遗漏。";
+            continue;
+          }
+          const mismatched = newHouseSizeMismatch(requested, text);
+          if (mismatched.length) {
+            newSizeCheck = {
+              kind: "clarify",
+              question:
+                "新图的" +
+                mismatched.join("、") +
+                "和你说的尺寸没对上。请确认宽、深、高各是多少格？",
+            };
+            if (attempt !== 0 || !specialist) return newSizeCheck;
+            nextPrompt =
+              prompt +
+              "\n请重新读取本次原话，新图尺寸有遗漏或不一致。先在 changes 里逐项填写主人明确给出的 width（宽）、depth（深）、height（高）和 style（房型）。指定的标记仍放在顶层 marker 里。只可返回 edit=false 的 house_design 或 clarify，不能开工。";
+            continue;
+          }
+        }
+        if (
+          recheckingEdit &&
+          (requested.kind !== "house_design" ||
+            !requested.edit ||
+            !Object.keys(requested.changes).length)
+        )
+          return recheckingEdit;
+        const decision =
+          requested.kind === "house_design" ? resolveHouseDimensions(requested, draft) : requested;
+        const refusalText =
+          decision.kind === "house_design"
+            ? remainingHouseRefusals(text, decision, this.houses.context())
+            : text;
         // A refusal can only narrow authority. Never infer consent from it.
         if (
           (decision.kind === "house_design" || decision.kind === "rod_fishing") &&
@@ -4349,7 +5385,7 @@ export class CompanionService {
               "不用钓",
               "不需要钓",
               "先别钓",
-            ].some((phrase) => text.includes(phrase)))
+            ].some((phrase) => refusalText.includes(phrase)))
         ) {
           return {
             kind: "chat",
@@ -4359,6 +5395,32 @@ export class CompanionService {
                 : "我不会下竿。",
             memoryCandidates: [],
           };
+        }
+        if (
+          decision.kind === "house_design" &&
+          requested.kind === "house_design" &&
+          (draft?.status === "preview" || (draft?.status === "paused" && draft.built === 0))
+        ) {
+          const extra = inconsistentHouseSize(requested, text, decision, draft);
+          if (extra || unchangedHouseEdit(decision, draft)) {
+            recheckingEdit = extra
+              ? {
+                  kind: "clarify",
+                  question:
+                    "识别出的尺寸和你说的数字不一致，已保留原图。请再说一下要改的方向和格数。",
+                }
+              : sameDrawing(decision);
+            if (!specialist || attempt !== 0 || specialist.houseDraft?.revision !== draft.revision)
+              return recheckingEdit;
+            nextPrompt =
+              prompt +
+              "\n" +
+              (extra
+                ? "上次填了主人没说的尺寸。没点名的方向一律省略，增减几格用 Delta，改成几格填绝对值。"
+                : "你上次重复了当前图纸已有的设置。") +
+              "只重新核对最后一句要求的修改，忽略之前已经改过的内容。只可输出 edit=true 的 house_design 和本次变化的属性。没有变化或不确定时请用 clarify。";
+            continue;
+          }
         }
         // Review authority is independent of which prompt produced the decision.
         // A general model turn may never dispatch construction against a pending draft.
@@ -4387,6 +5449,19 @@ export class CompanionService {
           return { kind: "chat", reply: verifiedSelection, memoryCandidates: [] };
         if (availableMeal && decision.kind === "chat" && claimsItemHandoff(decision.reply))
           return { kind: "chat", reply: availableMeal, memoryCandidates: [] };
+        // A short response to an actual exchange can carry a conversational
+        // reply. The assent alone is insufficient to create a lasting memory.
+        if (
+          (acknowledgement === "conversation" || acknowledgement === "openChoice") &&
+          this.isIdleDialogue(stamp) &&
+          decision.kind === "chat" &&
+          decision.memoryCandidates.length
+        )
+          return {
+            kind: "chat",
+            reply: withoutExpiredAddress(text, decision.reply, dialogue),
+            memoryCandidates: [],
+          };
         if (
           speechOnly &&
           decision.kind !== "clarify" &&
@@ -4423,15 +5498,241 @@ export class CompanionService {
         if (ungroundedGrant || ungroundedReply || newTaskFromPendingReply) {
           return { kind: "clarify", question: "你指的是哪件事？" };
         }
-        if (decision.kind === "chat")
+        if (decision.kind === "chat" && (!angular || !needsRotationReview(text, decision.reply)))
           return { ...decision, reply: withoutExpiredAddress(text, decision.reply, dialogue) };
-        if (decision.kind === "clarify")
+        if (decision.kind === "clarify" && !angular)
           return {
             ...decision,
             question: withoutExpiredAddress(text, decision.question, dialogue),
           };
+        if (
+          angular &&
+          ("task" in decision || decision.kind === "clarify" || decision.kind === "chat")
+        ) {
+          const clarify = {
+            kind: "clarify" as const,
+            question:
+              decision.kind === "clarify"
+                ? withoutExpiredAddress(text, decision.question, dialogue)
+                : "我没能核实这次转向，你是指我自己还是设计中的物体？",
+          };
+          // A review can only narrow an independently authorized look_at.
+          // A walk proposal can never become a turn or vice versa.
+          if (
+            !actionContext ||
+            specialist ||
+            spatialReview ||
+            !this.isIdleDialogue(stamp) ||
+            ("task" in decision && !narrowLookProposal(decision))
+          )
+            return clarify;
+          const checked = await this.sendAttempt(
+            "intent",
+            turnReviewPrompt(text),
+            stamp.generation,
+            true,
+            undefined,
+            false,
+            undefined,
+            () => this.isIntentCurrent(stamp),
+            stamp.threadPair,
+            undefined,
+            false,
+            undefined,
+            () => {
+              timedOut = true;
+              return this.handleOwnerIntentTimeout(stamp);
+            },
+          );
+          if (timedOut) return "timeout";
+          if (!checked || !this.isIntentCurrent(stamp)) return;
+          const review = this.parseJson(checked.text);
+          if (review && typeof review === "object" && "kind" in review && review.kind === "design")
+            return {
+              kind: "chat",
+              reply: describeRotation(text),
+              memoryCandidates: [],
+            };
+          // A question or a claim without a receipt can only become a
+          // design comment, even if the reviewer suggests a turn.
+          if (!("task" in decision)) return clarify;
+          const turn = verifyTurn(text, decision.task.goal, review, actionContext.world);
+          if (!turn || !this.isIdleDialogue(stamp)) return clarify;
+          return {
+            ...decision,
+            naturalReply: null,
+            relativeTurn: turn,
+            task: {
+              ...decision.task,
+              allowedActions: ["get_state", "look_at"],
+              constraints: { noHarvest: true },
+            },
+          };
+        }
+        if (actionContext && decision.kind === "start_task" && this.isIdleDialogue(stamp)) {
+          const policy = restrictions(text, decision.task.constraints);
+          const actions = decision.task.allowedActions.filter((key) =>
+            allowedByRestrictions(key, policy),
+          );
+          const missing = placementMaterialQuestion(actionContext, actions);
+          if (missing) return { kind: "clarify", question: missing };
+          // A state read only supplies block evidence if this adapter actually
+          // includes nearby blocks. Entity positions alone cannot identify a dig.
+          if (!decision.task.resourceGoal) {
+            const location = digReferenceQuestion(
+              actionContext,
+              actions,
+              decision.task.allowedActions,
+            );
+            if (location) return { kind: "clarify", question: location };
+          }
+        }
+        if (!reviewed && actionContext && "task" in decision) {
+          // A vertical offset alone does not identify a safe landing. Do not
+          // let a guessed height turn into a failed walk and owner teleport.
+          if (
+            decision.task.allowedActions.includes("move_to") &&
+            /^(?:(?:please|just|now|okay)[, ]+)*(?:go|move|walk|step)\s+(?:up|down)\s+(?:(?:about|like|roughly|around)\s+)?(?:\d+|one|two|three|four|five|six|seven|eight)(?:\s+(?:blocks?|steps?|spaces?))?[.!]*$/iu.test(
+              text.trim(),
+            )
+          )
+            return {
+              kind: "clarify",
+              question:
+                actionContext.profile.language === "en"
+                  ? "Do you mean walking forward or backward, or changing elevation? For a height change, where is the safe landing?"
+                  : "你指的是沿地面往前或往后走，还是改变高度？如果要上下走，请告诉我能落脚的平台在哪。",
+            };
+          const review = relativeStepReview(actionContext, decision.task.goal);
+          // An incomplete offset cannot become a free-form route or a follow.
+          if (
+            !review &&
+            decision.task.allowedActions.some((k) => k === "move_to" || k === "follow_owner") &&
+            (/^(?:(?:please|now|okay|alright)[ ,]+)*(?:(?:move|go|walk|step) )?(?:to (?:the |your )?)?(?:forwards?|back(?:wards?)?|left|right|(?:the )?(?:other|opposite) direction|up|down)[.!?]*$/iu.test(
+              text.trim(),
+            ) ||
+              ambiguousWalkingOffset(text))
+          )
+            return {
+              kind: "clarify",
+              question:
+                actionContext.profile.language === "en"
+                  ? "Whose heading should I use, and how many blocks should I walk?"
+                  : "你希望我按谁的朝向走？请一起说一下方向和格数。",
+            };
+          if (review) {
+            const clarify = {
+              kind: "clarify" as const,
+              question: "还没核实这段路的方向和距离。你想让我以自己的朝向往哪边走几格？",
+            };
+            if (
+              attempt !== 0 ||
+              decision.kind !== "start_task" ||
+              !decision.task.allowedActions.includes("move_to") ||
+              decision.task.allowedActions.some(
+                (key) => key !== "move_to" && key !== "get_state",
+              ) ||
+              !this.isIdleDialogue(stamp)
+            )
+              return clarify;
+            const check = await this.sendAttempt(
+              "intent",
+              review.prompt,
+              stamp.generation,
+              true,
+              undefined,
+              false,
+              undefined,
+              () => this.isIntentCurrent(stamp),
+              stamp.threadPair,
+              undefined,
+              false,
+              undefined,
+              () => {
+                timedOut = true;
+                return this.handleOwnerIntentTimeout(stamp);
+              },
+            );
+            if (timedOut) return "timeout";
+            if (!check || !this.isIntentCurrent(stamp)) return;
+            const step = review.verify(check.text);
+            if (!step) return clarify;
+            reviewed = { raw: result.text, step };
+          }
+        }
+        if (reviewed) {
+          if (
+            attempt !== 0 ||
+            reviewed.raw !== result.text ||
+            decision.kind !== "start_task" ||
+            decision.task.resourceGoal ||
+            decision.task.goalMode ||
+            decision.memoryCandidates.length ||
+            decision.task.allowedActions.some((k) => k !== "move_to" && k !== "get_state") ||
+            !decision.task.allowedActions.includes("move_to") ||
+            !this.isIdleDialogue(stamp)
+          )
+            return { kind: "clarify", question: "这次是只让我按自己的朝向走一格吗？" };
+          return {
+            ...decision,
+            naturalReply: null,
+            relativeStep: reviewed.step,
+            task: {
+              ...decision.task,
+              // State reads are mandatory safety checks for this straight walk.
+              // Disclose and authorize them before starting, even if the model
+              // proposed just the move. Never expand the set of world changes.
+              allowedActions: ["get_state", "move_to"],
+              constraints: { ...decision.task.constraints, walkOnly: true, noHarvest: true },
+            },
+          };
+        }
         return decision;
       } catch {
+        if (reviewed)
+          return {
+            kind: "clarify",
+            question: "我还没核实这一步的移动范围。你想让我往哪边走一格？",
+          };
+        if (newSizeCheck) return newSizeCheck;
+        if (recheckingEdit) return recheckingEdit;
+        if (
+          specialist &&
+          mentionsHouseMarker(text) &&
+          parsed &&
+          typeof parsed === "object" &&
+          "kind" in parsed &&
+          parsed.kind === "house_design"
+        ) {
+          if (attempt !== 0)
+            return {
+              kind: "clarify",
+              question:
+                "我没能核对标记和房屋参数，图纸没有改动。请再说一次标记的方向、颜色和房型。",
+            };
+          nextPrompt =
+            prompt +
+            "\n刚才的房屋预览格式有误。顶层仅允许 kind、edit、changes 和 marker。marker 严格只允许 color、side 两个字段，禁止 position、坐标等其他字段。请复核方位，缺少必要信息时用 clarify。";
+          continue;
+        }
+        if (
+          parsed &&
+          typeof parsed === "object" &&
+          "kind" in parsed &&
+          parsed.kind === "house_design" &&
+          "edit" in parsed &&
+          parsed.edit === true
+        ) {
+          recheckingEdit = {
+            kind: "clarify",
+            question: "图纸修改的参数有冲突。请再说一下要改哪一处。",
+          };
+          if (!specialist?.houseDraft || attempt !== 0) return recheckingEdit;
+          nextPrompt =
+            prompt +
+            "\n只修正本次图纸修改的格式。必须为 house_design 且 edit=true，同一方向只能给绝对数或增减量中的一种。";
+          continue;
+        }
         nextPrompt = specialist
           ? prompt +
             "\n上次格式错误。房屋预览只返回 house_design 和 edit、changes，钓鱼只返回 rod_fishing 和 recipient。不能附加 task、naturalReply 或说明。不执行时只返回 chat 或 clarify。"
@@ -4487,6 +5788,9 @@ export class CompanionService {
     admit?: () => void,
     recalled: readonly RecentDialogueLine[] = [],
     ownerReceipt?: IntentStamp["ownerReceipt"],
+    designColours?: IntentStamp["designColours"],
+    designAnimal?: IntentStamp["designAnimal"],
+    readFigure?: IntentStamp["readFigure"],
   ): Promise<IntentStamp> {
     const contextEpoch = this.memoryReset;
     const messageSequence = this.messageSequence;
@@ -4517,6 +5821,9 @@ export class CompanionService {
     return Object.freeze({
       recent,
       ...(recalled.length ? { recalled } : {}),
+      ...(designColours?.length ? { designColours } : {}),
+      ...(designAnimal ? { designAnimal } : {}),
+      ...(readFigure ? { readFigure } : {}),
       contextEpoch,
       questionReceipt,
       ...(memoryRevision === undefined ? {} : { memoryRevision }),
@@ -5058,6 +6365,7 @@ export class CompanionService {
   private async queueExecutionReplanFromRunner(event: QueueRunnerEvent): Promise<void> {
     const task = this.dependencies.taskController.current();
     if (!task || !sameTaskLease(task.lease, event.taskLease)) return;
+    if (event.kind !== "batch_completed") this.simpleWalk = undefined;
     const recallItem = this.pendingNavigationRecall;
     this.pendingNavigationRecall = undefined;
     if (
@@ -5445,13 +6753,13 @@ export class CompanionService {
     const hasNewerPendingExecutionReplan = () =>
       decision.kind === "continue_task" && this.pendingExecutionReplans > 1;
     // A child replan can synchronously restore its parent before its own counter
-    // unwinds. Only a later replan can supply another turn for this walk.
+    // unwinds. Only a later replan can supply another turn for this task.
     const enclosingReplans = inherited
       ? this.pendingExecutionReplans
       : decision.kind === "continue_task"
         ? Math.min(1, this.pendingExecutionReplans)
         : 0;
-    const hasLaterWalkReplan = () => this.pendingExecutionReplans > enclosingReplans;
+    const hasLaterReplan = () => this.pendingExecutionReplans > enclosingReplans;
     try {
       if (!isPreparationCurrent()) return;
       if (decision.kind === "continue_task") {
@@ -5489,6 +6797,23 @@ export class CompanionService {
           if (!isPreparationCurrent()) return;
           requestedLimits = { ...requestedLimits, ...overrides };
         }
+        if (stamp.routine === "house" && stamp.approvedHouse !== undefined) {
+          const camp = this.houses.campTask(stamp.approvedHouse);
+          if (camp) {
+            if (decision.task.goal !== camp.goal) throw new Error("Night shelter plan changed");
+            const selected = effectiveTaskLimits(requestedLimits);
+            requestedLimits = {
+              maxToolCalls: Math.min(selected.maxToolCalls, camp.limits.maxToolCalls),
+              maxBlockChanges: Math.min(selected.maxBlockChanges, camp.limits.maxBlockChanges),
+              maxHorizontalTravel: Math.min(
+                selected.maxHorizontalTravel,
+                camp.limits.maxHorizontalTravel,
+              ),
+              maxDurationMs: Math.min(selected.maxDurationMs, camp.limits.maxDurationMs),
+              maxDangerousOperations: 0,
+            };
+          }
+        }
         stage = "preparation";
         const disclosure: TaskDisclosure = {
           goal: decision.task.goal,
@@ -5507,7 +6832,10 @@ export class CompanionService {
       if (!isPreparationCurrent()) return;
       stage = "preparation";
       let prompt: string;
+      let localInspection = false;
       let arrivedAfterBatch = false;
+      let walkStalled = false;
+      let observedFeet: Vec3;
       let legacyReview = false;
       const sameSession = this.dependencies.mode.captureSessionAuthorityEpoch();
       const walkSessionCurrent = () =>
@@ -5559,6 +6887,7 @@ export class CompanionService {
         }
         stage = "world";
         const world = await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername());
+        observedFeet = { ...world.botPosition };
         stage = "preparation";
         const resourceLandmarks =
           !localRoutine && plan.allowedActions.includes("search_resources")
@@ -5587,6 +6916,8 @@ export class CompanionService {
           plan.allowedActions.includes("move_to") &&
           atWalkDestination(world.botPosition, task.constraints.walkDestination)
         );
+        if (task && !walkDestination && !plan.resourceGoal && !plan.goalMode && !stamp.routine)
+          walkStalled = this.repeatedStationaryWalk(task, stamp, world.botPosition);
         // Keep the live world check. Fixed local routines do not need model
         // context, and only planting needs the legacy maintenance warning.
         stage = "maintenance";
@@ -5603,7 +6934,28 @@ export class CompanionService {
           const dialogue = await this.dialogueContext("owner", true, stamp);
           const memories = (await this.searchMemories(ownerText)).slice(0, 8);
           stage = "preparation";
+          localInspection =
+            this.selectedModel === LOCAL_MODEL &&
+            !plan.resourceGoal &&
+            !plan.goalMode &&
+            !walkDestination &&
+            plan.allowedActions.some(
+              (k) => k === "search_resources" || k === "get_crafting_plan",
+            ) &&
+            plan.allowedActions.every((k) =>
+              [
+                "get_state",
+                "get_inventory",
+                "get_recipe",
+                "get_crafting_plan",
+                "search_resources",
+                "move_to",
+                "follow_owner",
+                "look_at",
+              ].includes(k),
+            );
           prompt = buildCompanionTaskExecutionTurn({
+            localInspection,
             ...(walkDestination ? { walkDestination } : {}),
             ...(resourceLandmarks?.length ? { resourceLandmarks } : {}),
             verifiedExperiences: experienceCandidates,
@@ -5641,6 +6993,19 @@ export class CompanionService {
         if (this.dependencies.taskController.current() !== null) return;
         this.locallyContainedTaskLeaseKey = undefined;
         if (inherited && inherited.expiresAt <= Date.now()) return;
+        const watchWalk =
+          decision.kind === "start_task" &&
+          !inherited &&
+          !stamp.routine &&
+          stamp.ownerReceipt?.interrupted === false &&
+          this.isIdleDialogue(stamp) &&
+          this.dependencies.mode.getMode() === "friend" &&
+          !policy.walkDestination &&
+          !/[\r\n]/u.test(ownerText) &&
+          !prepared.resourceGoal &&
+          !prepared.goalMode &&
+          prepared.expectedActions.includes("move_to") &&
+          prepared.expectedActions.every((kind) => kind === "move_to" || kind === "get_state");
         task = this.dependencies.taskController.start(prepared, prepared.limits, inherited);
         task = this.dependencies.taskController.restrict(
           task.lease,
@@ -5648,6 +7013,16 @@ export class CompanionService {
           policy,
         );
         this.adjustableOwnerLease = inherited || pendingParent ? undefined : { ...task.lease };
+        if (watchWalk)
+          this.simpleWalk = {
+            lease: task.lease,
+            world: stamp.worldGeneration,
+            turn: stamp.messageSequence,
+            sessionCurrent: sameSession,
+            previousFeet: observedFeet,
+            moves: 0,
+            repeats: 0,
+          };
         if (pendingParent) pendingParent.childGoalId = task.constraints!.goalId;
         if (
           task.disclosure.resourceGoal &&
@@ -5730,6 +7105,8 @@ export class CompanionService {
           isCurrent: () =>
             current() &&
             (stamp.routine === "house" ||
+              stamp.routine === "step" ||
+              stamp.routine === "turn" ||
               stamp.routine === "journey" ||
               stamp.routine === "logging" ||
               stamp.routine === "mining" ||
@@ -5811,12 +7188,59 @@ export class CompanionService {
             usingAutomatic = await automatic(kind);
             return usingAutomatic;
           };
+          const scoutSignal = this.scout.controller.signal;
+          const loggingApproval: TimberApproval = {
+            askWorkshop: async (kind, at, signal, valid, remaining, pickup) => {
+              const authorized = async () =>
+                valid() &&
+                stamp.routine === "house" &&
+                this.houses.needsWorkshop(stamp.approvedHouse ?? -1) &&
+                this.dependencies.ownerUsername() === ownerUsername &&
+                !!(await this.dependencies.compatibilityVerified?.()) &&
+                !!(await this.dependencies.safetyPresetAllows?.()) &&
+                (await minecraft.isOwnerOnline(ownerUsername)) &&
+                valid();
+              return (
+                (await authorized()) &&
+                (await this.loggingConsent.askWorkshop(
+                  kind,
+                  at,
+                  signal,
+                  valid,
+                  (line) => this.sendOwnerReply(line, stamp),
+                  remaining,
+                  pickup,
+                )) &&
+                (await authorized())
+              );
+            },
+            stillApproved: async () => !usingAutomatic || automatic("logging"),
+            confirm: async (blocks, takeShelterNotice) => {
+              const logs =
+                blocks.length > 0 &&
+                blocks.every(({ blockName }) =>
+                  stamp.routine === "house" ? blockName === "oak_log" : blockName.endsWith("_log"),
+                );
+              if (logs && (await autoApprove("logging"))) return "allowed";
+              return this.loggingConsent.ask(
+                minecraft,
+                blocks,
+                scoutSignal,
+                ctx.isCurrent,
+                (line) => {
+                  const notice = stamp.routine === "house" ? takeShelterNotice?.() : undefined;
+                  return this.sendOwnerReply((notice ?? "") + line, stamp);
+                },
+              );
+            },
+          };
           const result = !checked
             ? { status: "stopped" as const, reply: "暂时无法核实主人在线状态或当前世界权限。" }
             : stamp.routine === "house"
               ? await this.houses.run(
-                  { ...ctx, signal: this.scout.controller.signal },
+                  { ...ctx, signal: scoutSignal },
                   stamp.approvedHouse ?? -1,
+                  loggingApproval,
                 )
               : stamp.routine === "journey"
                 ? await runOwnerJourney(
@@ -5897,46 +7321,50 @@ export class CompanionService {
                         ownerText,
                         {
                           ...ctx,
-                          signal: this.scout.controller.signal,
-                          stillApproved: async () => !usingAutomatic || automatic("logging"),
+                          signal: scoutSignal,
+                          stillApproved: loggingApproval.stillApproved,
                           notify: followRecovery.notify,
                         },
-                        async (blocks) =>
-                          blocks.length > 0 &&
-                          blocks.every((block) => block.blockName.endsWith("_log")) &&
-                          (await autoApprove("logging"))
-                            ? "allowed"
-                            : this.loggingConsent.ask(
-                                minecraft,
-                                blocks,
-                                this.scout!.controller.signal,
-                                ctx.isCurrent,
-                                (line) => this.sendOwnerReply(line, stamp),
-                              ),
+                        loggingApproval.confirm,
                       )
                     : stamp.routine === "follow"
                       ? await runOwnerFollow(
                           { ...ctx, signal: this.scout.controller.signal },
                           async () => {
-                            if (current())
+                            if (current() && !stamp.approachOnce)
                               await this.sendOwnerReply(
                                 "好，我跟着你走。路不通时我会尝试传送到你身边，你停下时我就在旁边等你。",
                                 stamp,
                               );
                           },
                           followRecovery,
+                          stamp.approachOnce
+                            ? this.dependencies.mode.getProfile().language === "en"
+                              ? "once-en"
+                              : "once"
+                            : false,
                         )
                       : stamp.routine === "fish"
                         ? await this.fishForOwner(
                             { ...ctx, signal: this.scout.controller.signal },
                             stamp.fishFor,
                           )
-                        : stamp.routine === "stopPlant" || status !== "allowed"
-                          ? {
-                              status: "stopped" as const,
-                              reply: "我还没有小麦种植许可，先不动这块地。",
-                            }
-                          : await runOwnerPlanting(ownerText, ctx, legacyReview);
+                        : stamp.routine === "turn"
+                          ? await runRelativeTurn(
+                              { ...ctx, signal: scoutSignal },
+                              stamp.relativeTurn,
+                            )
+                          : stamp.routine === "step"
+                            ? await runRelativeStep(
+                                { ...ctx, signal: scoutSignal },
+                                stamp.relativeStep,
+                              )
+                            : stamp.routine === "stopPlant" || status !== "allowed"
+                              ? {
+                                  status: "stopped" as const,
+                                  reply: "我还没有小麦种植许可，先不动这块地。",
+                                }
+                              : await runOwnerPlanting(ownerText, ctx, legacyReview);
           if (!current()) return;
           this.scout = undefined;
           const verified = result ?? {
@@ -5960,7 +7388,7 @@ export class CompanionService {
           outcome = { ...verified, memoryCandidates: [], farmingPermissionRequest: null };
         }
       }
-      if (arrivedAfterBatch) {
+      if (arrivedAfterBatch || walkStalled) {
         if (
           !walkSessionCurrent() ||
           this.isWaitingForOwner() ||
@@ -5971,13 +7399,25 @@ export class CompanionService {
           keepTaskAlive = true;
           return;
         }
+        if (walkStalled) {
+          practicalReply =
+            "连续两次尝试走动，核对位置后都没发现移动。我先停下了，请告诉我能落脚的地方，或者按谁的朝向往哪边走几格。";
+          supportTrace(this.logger, task.lease.startedAt)("companion_outcome_stopped", {
+            reason: "unconfirmed",
+            provider: modelProvider(this.selectedModel),
+          });
+        }
         outcome = {
-          status: "completed",
-          reply: "",
+          status: walkStalled ? "stopped" : "completed",
+          reply: practicalReply ?? "",
           memoryCandidates: [],
           farmingPermissionRequest: null,
         };
       }
+      const lookup =
+        !outcome && !inherited && !stamp.routine && decision.kind === "start_task"
+          ? singleBlockLookup(ownerText, decision.task)
+          : undefined;
       for (let attempt = 0; !outcome && attempt < 2; attempt += 1) {
         if (this.isWaitingForOwner()) {
           keepTaskAlive = true;
@@ -5998,8 +7438,11 @@ export class CompanionService {
           true,
           task,
           true,
-          decision.task.allowedActions,
-          () => this.isIntentCurrent(stamp),
+          {
+            allowedActions: decision.task.allowedActions,
+            ...(lookup && { singleBlock: lookup.name }),
+          },
+          stamp,
           stamp.threadPair,
           undefined,
           !inherited && stamp.coordinatesRequested === true,
@@ -6050,6 +7493,39 @@ export class CompanionService {
         return;
       }
 
+      const missingNearbyResult =
+        this.queryReport?.authority !== this.questionTurnAuthority ||
+        this.queryReport?.authority.taskId !== task.id ||
+        ![...this.queryReport.facts.keys()].some((key) => key.startsWith("nearby:"));
+      // A read-only search with no result and no work in flight would
+      // otherwise be discarded silently when the model labels it active.
+      // No result is different from a verified empty search.
+      const endedSearch =
+        outcome.status === "active" &&
+        !stamp.routine &&
+        decision.kind === "start_task" &&
+        !task.disclosure.resourceGoal &&
+        !outcome.farmingPermissionRequest &&
+        this.pendingExecutionReplans === 0 &&
+        task.disclosure.expectedActions.includes("find_blocks") &&
+        task.disclosure.expectedActions.every(
+          (k) => k === "find_blocks" || k === "find_block" || k === "get_state",
+        ) &&
+        this.inspectionStayedStill(task) &&
+        !this.farmObservationScheduler.hasPending(this.worldGeneration, taskLeaseKey(task.lease));
+      if (missingNearbyResult && (lookup || endedSearch)) {
+        practicalReply = lookup
+          ? `本轮没拿到“${lookup.label}”的有效查块结果，无法确认附近有没有。`
+          : this.dependencies.mode.getProfile().language === "en"
+            ? "I couldn't verify the block search. What material is the block, and which nearby landmark identifies it?"
+            : "这次查块没有拿到有效结果，还不能判断附近有没有。要找的方块是什么材质，靠近哪个地标？";
+        outcome = {
+          status: "stopped",
+          reply: practicalReply,
+          memoryCandidates: [],
+          farmingPermissionRequest: null,
+        };
+      }
       stage = "result";
       const checkingWalk =
         !!task.constraints?.walkDestination &&
@@ -6087,6 +7563,67 @@ export class CompanionService {
         await this.persist();
         return;
       }
+      // An idle yield cannot resume itself. Ask for the missing query target
+      // instead of publishing incidental inventory, recipes or planner prose.
+      const clarifyInspection =
+        localInspection &&
+        outcome.status === "active" &&
+        !checkingWalk &&
+        !this.isWaitingForOwner() &&
+        this.dependencies.budget.snapshot().totalCalls > 0 &&
+        decision.kind === "start_task" &&
+        !decision.naturalReply &&
+        !inherited &&
+        !pendingParent &&
+        !stamp.routine &&
+        !outcome.farmingPermissionRequest &&
+        !this.farmingPermissionCoordinator.isPending() &&
+        !this.dependencies.confirmations.hasGameActions(task.lease) &&
+        this.pendingExecutionReplans === 0 &&
+        this.inspectionStayedStill(task) &&
+        !this.farmObservationScheduler.hasPending(this.worldGeneration, taskLeaseKey(task.lease));
+      if (clarifyInspection) {
+        const search = task.disclosure.expectedActions.includes("search_resources");
+        practicalReply =
+          this.dependencies.mode.getProfile().language === "en"
+            ? search
+              ? "Are we talking about gameplay, or would you like me to look for a particular resource?"
+              : "Are we talking about gameplay, or is there a particular recipe you want me to check?"
+            : search
+              ? "你想让我找哪种资源，还是咱们先聊聊？"
+              : "你想让我查哪件东西的配方，还是咱们先聊聊？";
+        outcome = {
+          status: "stopped",
+          reply: practicalReply,
+          memoryCandidates: [],
+          farmingPermissionRequest: null,
+        };
+      }
+      // A completed batch owns one pending replan until this turn returns.
+      // Its own counter cannot schedule more work or verify the owner's goal.
+      const idleBatch =
+        outcome.status === "active" &&
+        decision.kind === "continue_task" &&
+        !!stamp.completedBatch &&
+        sameTaskLease(stamp.completedBatch, task.lease) &&
+        !stamp.routine &&
+        !checkingWalk &&
+        !task.disclosure.resourceGoal &&
+        !task.disclosure.goalMode &&
+        !outcome.farmingPermissionRequest &&
+        !this.hasPendingOwnerDecision() &&
+        !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
+        !this.dependencies.executor.isBusy() &&
+        !hasLaterReplan() &&
+        !this.farmObservationScheduler.hasPending(this.worldGeneration, taskLeaseKey(task.lease));
+      if (idleBatch) {
+        outcome = {
+          status: "stopped",
+          reply: "",
+          memoryCandidates: [],
+          farmingPermissionRequest: null,
+        };
+      }
       let verification: GoalVerification | undefined;
       const outcomeTask = task;
       const stoppedOutcome = outcome.status === "stopped";
@@ -6104,13 +7641,14 @@ export class CompanionService {
         !this.isWaitingForOwner() &&
         !this.farmingPermissionCoordinator.isPending() &&
         !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
-        !hasLaterWalkReplan();
+        !hasLaterReplan();
       const destination =
         outcome.status === "completed" || idleWalk ? task.constraints?.walkDestination : undefined;
       let walkUnconfirmed = false;
       const outcomeCurrent = () => {
         if (!this.isIntentCurrent(stamp)) return false;
-        if ((arrivedAfterBatch || stamp.routine) && !walkSessionCurrent()) return false;
+        if ((arrivedAfterBatch || walkStalled || stamp.routine) && !walkSessionCurrent())
+          return false;
         return (
           (verification === undefined && !stoppedOutcome && !destination) ||
           this.isResourceGoalCurrent(outcomeTask, stamp)
@@ -6131,7 +7669,7 @@ export class CompanionService {
         }
         if (walkUnconfirmed) {
           // A completed intermediate leg can already have scheduled the next observation.
-          if (hasLaterWalkReplan()) {
+          if (hasLaterReplan()) {
             keepTaskAlive = true;
             return;
           }
@@ -6209,6 +7747,8 @@ export class CompanionService {
       if (!outcomeCurrent()) return;
       if (
         !stamp.routine &&
+        !clarifyInspection &&
+        !idleBatch &&
         (outcome.status === "completed" || outcome.status === "stopped") &&
         task.disclosure.resourceGoal === undefined &&
         verification === undefined
@@ -6250,6 +7790,40 @@ export class CompanionService {
         resumeSuspendedGoal =
           outcome.status === "completed" &&
           (verification === undefined || verification.status === "completed");
+      }
+      // A one-off approach can finish on a later queue replan. The initial
+      // acknowledgement is not the outcome. Report only the live separation,
+      // never the planner's claimed distance or a promise of ongoing follow.
+      if (
+        !stamp.routine &&
+        !practicalReply &&
+        outcome.status === "completed" &&
+        !hasLaterReplan() &&
+        !this.dependencies.executor.isBusy() &&
+        !this.dependencies.actionQueue.hasActiveTask(task.lease) &&
+        this.failureContext.completedOwnerApproach(task, stamp.worldGeneration) &&
+        walkSessionCurrent() &&
+        this.isResourceGoalCurrent(task, stamp)
+      ) {
+        const pair = this.dependencies.minecraft.followPositions?.(
+          this.dependencies.ownerUsername(),
+        );
+        const en = this.dependencies.mode.getProfile().language === "en";
+        const gap =
+          pair &&
+          Math.hypot(
+            pair.owner.x - pair.bot.x,
+            pair.owner.y - pair.bot.y,
+            pair.owner.z - pair.bot.z,
+          );
+        practicalReply =
+          gap !== undefined && Number.isFinite(gap)
+            ? en
+              ? `I'm about ${gap.toFixed(1)} blocks from you now.`
+              : `我现在离你大约 ${gap.toFixed(1)} 格。`
+            : en
+              ? "I can't see your current position to check our distance."
+              : "我现在看不到你的位置，没法核对咱们之间的距离。";
       }
       if (practicalReply && outcomeCurrent()) {
         if (outcome.status === "stopped" && !localStop)
@@ -6472,6 +8046,17 @@ export class CompanionService {
   }
 
   private failureNotice(paused: boolean, error?: unknown): string {
+    if (
+      !paused &&
+      error instanceof Error &&
+      error.name === "CodexInvalidStructureError" &&
+      "queryProblem" in error
+    ) {
+      if (error.queryProblem === "missingSearchLimit")
+        return "我连续两次查找方块时都没有指定要返回多少个方块，这次查找已停止。";
+      if (error.queryProblem === "invalidQueryArguments")
+        return "我发给游戏的查询参数连续两次无效，已停止这次查询。";
+    }
     const provider = modelProvider(this.selectedModel);
     const issue: ModelIssue | undefined =
       errorName(error) === "CodexInvalidStructureError"
@@ -7137,8 +8722,14 @@ export class CompanionService {
       if (!publication.isLive()) return;
       const permitsTools = state.mode === "autonomous";
       if (permitsTools && this.dependencies.survival) {
-        if (localOnly && reason === "nearby_threat" && !this.dependencies.survival.canRetreat?.())
-          return;
+        if (localOnly && reason === "nearby_threat") {
+          const available = this.dependencies.survival.canRetreat?.();
+          supportTrace(this.logger)("game_session", {
+            kind: "retreat_check",
+            result: available === undefined ? "unavailable" : available ? "eligible" : "not_ready",
+          });
+          if (!available) return;
+        }
         const result = await this.dependencies.survival.run(reason, publication.isLive);
         if (result) {
           if (!result.reply || !publication.isLive()) return;
@@ -7254,7 +8845,9 @@ export class CompanionService {
           // Keep the original task deadline, but never grant tools for a format correction.
           task,
           attempt === 0 && (options.toolsEnabled ?? true),
-          attempt === 0 ? options.allowedToolActions : undefined,
+          attempt === 0 && options.allowedToolActions
+            ? { allowedActions: options.allowedToolActions }
+            : undefined,
           undefined,
           threadPair,
           options.publication,
@@ -7368,7 +8961,7 @@ export class CompanionService {
     if (!reply || !this.isCurrent(generation)) return;
     if (publication && (!publication.isLive() || publication.published.has(reply))) return;
     const screened = publicModelSpeech(reply, !proactive && owner?.coordinatesRequested === true);
-    const line = reflowModelReply(screened);
+    const line = renderGameChoices(reflowModelReply(screened));
     let publicReply =
       receipt !== "localFishing" &&
       (claimsItemHandoff(line) || (line !== screened && claimsItemHandoff(screened)))
@@ -7439,6 +9032,14 @@ export class CompanionService {
     // The owner's intent is unknown. Retire even late queued work for this
     // suspended lease without resuming any action or interrupting a new task.
     taskController.stop("timeout");
+    // Terminal cleanup invalidates the old turn synchronously. Only the notice
+    // may cross that single transition, and only for the same owner message.
+    if (
+      taskController.current() ||
+      (!this.isIntentCurrent(stamp) &&
+        !this.isIntentCurrent({ ...stamp, generation: stamp.generation + 1 }))
+    )
+      return "stale";
     return "stopped";
   }
 
@@ -7449,8 +9050,8 @@ export class CompanionService {
     trackAsActive: boolean,
     task: ActiveTask | undefined,
     toolsEnabled: boolean,
-    allowedToolActions?: readonly ToolActionKind[],
-    isApplicable: () => boolean = () => true,
+    authorization?: TurnToolAuthorization,
+    applicability: (() => boolean) | IntentStamp = () => true,
     threadPair?: CodexThreadPair,
     publication?: AutonomousPublicationScope,
     coordinatesRequested = false,
@@ -7469,7 +9070,10 @@ export class CompanionService {
       return undefined;
     const threadId = role === "intent" ? pair?.intentThreadId : pair?.executionThreadId;
     let expired = false;
-    const isAttemptCurrent = () => !expired && this.isCurrent(generation) && isApplicable();
+    const isAttemptCurrent = () =>
+      !expired &&
+      this.isCurrent(generation) &&
+      (typeof applicability === "function" ? applicability() : this.isIntentCurrent(applicability));
     if (!threadId || !isAttemptCurrent()) return undefined;
     if (toolsEnabled && this.isWaitingForOwner()) return undefined;
     let cancel!: () => void;
@@ -7506,6 +9110,8 @@ export class CompanionService {
         if (role === "intent") this.activeIntentTurns.delete(active);
         this.interruptTurn(active);
         const ownerTimeout = role === "intent" ? onIntentTimeout?.() : undefined;
+        let noticeGeneration = ownerTimeout === "stopped" ? this.generation : generation;
+        let noticeOwner: IntentStamp | undefined;
         void this.logger
           .error("model_wait_timeout", {
             role,
@@ -7524,8 +9130,25 @@ export class CompanionService {
             ),
           };
         }
-        if (task && this.dependencies.taskController.isLeaseLive(task.lease)) {
-          this.dependencies.taskController.stop("timeout");
+        const controller = this.dependencies.taskController;
+        if (typeof applicability !== "function") {
+          // Only the owner notice may survive this exact task's synchronous stop.
+          // Keep the original identity, message and world. Never renew the turn or tools.
+          if (
+            role !== "execution" ||
+            publication ||
+            !task ||
+            controller.current()?.id !== task.id ||
+            !controller.isLeaseLive(task.lease) ||
+            !this.isIntentCurrent(applicability)
+          )
+            return;
+          controller.stop("timeout");
+          noticeGeneration = generation + 1;
+          noticeOwner = { ...applicability, generation: noticeGeneration };
+          if (controller.current() || !this.isIntentCurrent(noticeOwner)) return;
+        } else if (task && controller.isLeaseLive(task.lease)) {
+          controller.stop("timeout");
         }
         if (
           !publication &&
@@ -7535,9 +9158,16 @@ export class CompanionService {
         ) {
           const issue = this.lastModelIssue;
           const notice = issue ? gameModelNotice(issue, false) : "等待模型超时，";
-          void this.say(
+          // Match normal owner replies: only add the delivered, screened
+          // timeout notice to recent dialogue, never raw provider details.
+          void this.sendOutcomeReply(
             notice +
               (ownerTimeout === "stopped" ? "已停止原任务，请重发指令。" : "这次请求已停止。"),
+            noticeGeneration,
+            false,
+            "chat",
+            undefined,
+            noticeOwner,
           ).catch(() => undefined);
         }
       },
@@ -7554,9 +9184,7 @@ export class CompanionService {
       let turnText = prompt;
       if (toolsEnabled) {
         this.queryReport = undefined;
-        const toolLease = this.dependencies.budget.begin(task?.lease, {
-          ...(allowedToolActions === undefined ? {} : { allowedActions: allowedToolActions }),
-        });
+        const toolLease = this.dependencies.budget.begin(task?.lease, authorization);
         if (task)
           this.questionTurnAuthority = {
             turnLease: toolLease,
@@ -7583,7 +9211,7 @@ export class CompanionService {
           coordinatesRequested: !publication && coordinatesRequested,
         };
         this.speechAttempt = speechAttempt;
-        turnText = attachToolLease(prompt, toolLease, task?.lease.id, allowedToolActions);
+        turnText = attachToolLease(prompt, toolLease, task?.lease.id, authorization);
       }
       if (!deadline.start()) return undefined;
       const original = this.dependencies.codex.sendTurn(
@@ -8630,6 +10258,7 @@ export class CompanionService {
       this.pendingPlanting = undefined;
     this.finishExperience(reason, taskLease);
     this.pendingNavigationRecall = undefined;
+    this.simpleWalk = undefined;
     this.walkOnlyLease = undefined;
     this.queryReport = undefined;
     if (

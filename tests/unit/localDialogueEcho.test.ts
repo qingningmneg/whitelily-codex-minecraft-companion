@@ -1,14 +1,32 @@
 import { ChatCompletionClient } from "../../src/codex/chatCompletionClient.js";
-import { it, expect } from "vitest";
+import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
+import { it, expect, vi } from "vitest";
 import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
 import type { OwnerIntentContext } from "../../src/companion/intentRouter.js";
+const defaults: Omit<OwnerIntentContext, "dialogue" | "ownerMessage"> = {
+  mode: "friend",
+  profile: createDefaultCompanionProfile("00000000-0000-4000-8000-000000000001"),
+  world: {
+    botPosition: { x: 0, y: 64, z: 0 },
+    health: 20,
+    food: 20,
+    timeOfDay: 1000,
+    weather: "clear",
+    inventorySummary: [],
+    nearbyHostiles: [],
+  },
+  activeTask: null,
+  memories: [],
+};
 const text = "你还记得我睡前最喜欢听什么吗？";
 it("preserves real dialogue but does not suggest an old transfer as the next social reply", async () => {
-  const input = {
+  const input: OwnerIntentContext = {
+    ...defaults,
     ownerMessage: "我有两节电池，一节原装的。",
     dialogue: {
       speaker: "owner",
       preferences: {},
+      hasNewEvidence: true,
       recent: [
         { role: "owner", text: "我在淘二手相机。" },
         { role: "companion", text: "打算拍什么？" },
@@ -17,7 +35,7 @@ it("preserves real dialogue but does not suggest an old transfer as the next soc
         { role: "companion", text: "你捡到了 2 个苹果。" },
       ],
     },
-  } as unknown as OwnerIntentContext;
+  };
   const route = buildLocalFollowUp(input, "full")!;
   const calls: string[] = [];
   await route(async (p) => {
@@ -29,18 +47,20 @@ it("preserves real dialogue but does not suggest an old transfer as the next soc
   expect(calls[0]).toContain("打算拍什么");
   expect(calls[0]).not.toContain("苹果");
 });
-const input = {
+const input: OwnerIntentContext = {
+  ...defaults,
   ownerMessage: text,
   dialogue: {
     speaker: "owner",
     preferences: {},
+    hasNewEvidence: true,
     recent: [
       { role: "owner", text: "我睡前最喜欢听的是风铃。" },
       { role: "companion", text: "风铃很动听。" },
       { role: "owner", text: "不对，我睡前最喜欢听的是雨打芭蕉。" },
     ],
   },
-} as unknown as OwnerIntentContext;
+};
 it.each([false, true])(
   "repairs echoed questions once, without tools or a new intent pass (%s)",
   async (repeated) => {
@@ -63,7 +83,7 @@ it.each([false, true])(
     expect(prompts[1]).toContain("雨打芭蕉");
     expect(prompts[1]).not.toContain("ordinary router");
     expect(value.kind).toBe("chat");
-    expect(value.reply).toMatch(repeated ? /不确定|没把握/u : /雨打芭蕉/u);
+    expect(value.reply).toMatch(repeated ? /不确定|没把握|没能.*确认答案/u : /雨打芭蕉/u);
     expect(value.memoryCandidates).toEqual([]);
   },
 );
@@ -129,4 +149,97 @@ it("asks for a direct answer when a recalled name is echoed back as a guess", as
     ),
   );
   expect(reply.reply).toBe("远航");
+});
+
+const ending = "在入口旁边留出两排小灯笼，夜里沿着小路走到水池就能认清方向。";
+const prior = "河堤旁的花园适合散步。" + ending;
+function conversation(ownerMessage: string) {
+  const context: OwnerIntentContext = {
+    ownerMessage,
+    ...defaults,
+    dialogue: {
+      speaker: "owner",
+      preferences: {},
+      hasNewEvidence: true,
+      recent: [
+        { role: "owner", text: "河堤附近可以设计什么景观？" },
+        { role: "companion", text: prior },
+      ],
+    },
+  };
+  return buildLocalFollowUp(context, "route-only-marker")!;
+}
+const topic = "用方块给天文馆设计一个展台。";
+const stale = { kind: "chat", reply: "天文馆的布局有很多选择。" + ending, memoryCandidates: [] };
+const fresh = "星空投影可以展示春季和秋季的星座变化。";
+const classify = (type: string) =>
+  JSON.stringify({ type, proposal: "", subject: "天文馆", request: "讨论展品" });
+
+it.each([
+  [{ reply: fresh }, true],
+  [{ reply: fresh, memoryCandidates: [{}] }, false],
+  [{ kind: "start_task", task: { goal: "Make an exhibit" } }, false],
+  [{ reply: prior }, false],
+  [{ reply: "我马上面向石桥。" }, false],
+] as const)("limits copied-tail repair to fresh speech %j", async (revision, valid) => {
+  const complete = vi.fn(async () => JSON.stringify(stale)).mockResolvedValueOnce(classify("work"));
+  const repair = vi.fn(async (_prompt: string) => JSON.stringify(revision));
+  const answer = JSON.parse(await conversation(topic)(complete, repair));
+  expect(complete).toHaveBeenCalledTimes(2);
+  expect(repair).toHaveBeenCalledOnce();
+  const prompt = repair.mock.calls[0]![0];
+  expect(prompt).toContain(topic);
+  expect(prompt).toContain(prior);
+  expect(prompt).not.toContain(stale.reply);
+  expect(prompt).not.toContain("route-only-marker");
+  expect(answer).toEqual(valid ? { ...stale, reply: fresh } : stale);
+});
+
+it.each([
+  ["请复述你刚刚说的原话。", stale],
+  [topic, { ...stale, memoryCandidates: [{ type: "preference" }] }],
+  [topic, { kind: "clarify", question: ending }],
+  [topic, { ...stale, reply: "看星星也很有趣。" }],
+] as const)(
+  "does not rewrite intentional quotes, data or short replies %s",
+  async (message, decision) => {
+    const complete = vi
+      .fn(async () => JSON.stringify(decision))
+      .mockResolvedValueOnce(classify("work"));
+    const repair = vi.fn(async () => JSON.stringify({ reply: fresh }));
+    expect(JSON.parse(await conversation(message)(complete, repair))).toEqual(decision);
+    expect(repair).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  [2034, "尚未到来"],
+  [2035, "是今年"],
+  [2036, "已经过去"],
+] as const)("uses the runtime year %i only in the speech prompt", async (year, relation) => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date(year, 4, 2));
+    const prompts: string[] = [];
+    const reply = "展馆的开幕日期还要查公告。";
+    const answer = await conversation("有人说展馆要到2035年才开幕。")(async (prompt) => {
+      prompts.push(prompt);
+      return prompt.startsWith("你在审阅") ? classify("talk") : JSON.stringify({ reply });
+    });
+    expect(prompts.at(-1)).toContain("2035年" + relation);
+    if (prompts.length > 1) expect(prompts[0]).not.toContain("当前公历年份");
+    expect(JSON.parse(answer)).toEqual({ kind: "chat", reply, memoryCandidates: [] });
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("does not treat a collection size as a date", async () => {
+  const prompts: string[] = [];
+  await conversation("展馆的相册里收了2035张照片。")(async (prompt) => {
+    prompts.push(prompt);
+    return prompt.startsWith("你在审阅")
+      ? classify("talk")
+      : JSON.stringify({ reply: "可以按星座给照片分组。" });
+  });
+  expect(prompts.join(" ")).not.toContain("当前公历年份");
 });

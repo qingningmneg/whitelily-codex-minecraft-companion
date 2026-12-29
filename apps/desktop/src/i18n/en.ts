@@ -797,6 +797,10 @@ export const en = {
   "chat.issue.request": "{service} rejected the request. Check your model settings.",
   "chat.issue.invalid":
     "The {service} response failed validation. WhiteLily could not confirm the result. Check which actions already ran in the game before trying the remaining steps again.",
+  "chat.issue.local_order":
+    "WhiteLily stopped processing this instruction because requests to {service} were out of order. Send the instruction again.",
+  "chat.issue.local_limit":
+    "WhiteLily reached the request limit for {service} this turn. Send the remaining steps one at a time.",
   "chat.issue.stopped": "{service} disconnected. Check your model settings and retry.",
   "chat.issue.unavailable": "{service} is unavailable. Check your network and model settings.",
   "chat.localIssue.stopped":

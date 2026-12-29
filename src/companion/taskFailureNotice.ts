@@ -56,10 +56,35 @@ function same(
   );
 }
 
+// A block inspection can include optional positioning. This only controls
+// how to describe the query, never the permission to perform any action.
+export function isBlockInspection(task: ActiveTask) {
+  const actions = task.disclosure.expectedActions;
+  return (
+    !task.disclosure.resourceGoal &&
+    !task.disclosure.goalMode &&
+    actions.some((k) => k === "find_blocks" || k === "inspect_block") &&
+    actions.every((k) =>
+      [
+        "get_state",
+        "find_block",
+        "find_blocks",
+        "inspect_block",
+        "move_to",
+        "look_at",
+        "say",
+      ].includes(k),
+    )
+  );
+}
+
 // Keep only the current task's bounded, redacted observation. No player names,
 // coordinates, raw action payloads, model output or exception strings survive.
 export class TaskFailureContext {
   private last?: StepRecord;
+  hasActionReceipt(task: ActiveTask, world: number) {
+    return same(this.last, task.lease, world);
+  }
   observe(
     event: AttributedActionResult,
     current: TaskLease | undefined,
@@ -112,6 +137,22 @@ export class TaskFailureContext {
     };
   }
 
+  completedOwnerApproach(task: ActiveTask, world: number): boolean {
+    const last = this.last;
+    return (
+      same(last, task.lease, world) &&
+      last.kind === "follow_owner" &&
+      last.status === "completed" &&
+      !task.disclosure.resourceGoal &&
+      !task.disclosure.goalMode &&
+      !task.constraints?.walkDestination &&
+      task.disclosure.expectedActions.includes("follow_owner") &&
+      task.disclosure.expectedActions.every((kind) =>
+        ["move_to", "follow_owner", "get_state"].includes(kind),
+      )
+    );
+  }
+
   describe(
     task: ActiveTask,
     world: number,
@@ -128,6 +169,8 @@ export class TaskFailureContext {
     if (!same(last, task.lease, world)) {
       if (busy)
         return "仍有游戏操作在收尾，这次没有核实执行结果。请先检查位置和背包，避免重复操作。";
+      if (hasQuery && isBlockInspection(task))
+        return "还没能核实你指的方块和位置。请告诉我具体方块种类，或它旁边能辨认的地标。";
       if (hasQuery)
         return "查询停在核对结果这一步，现有信息还不足以确认目标。请缩小查询范围或指定物品。";
       const planned = task.disclosure.expectedActions.filter((kind): kind is GameAction["kind"] =>
@@ -158,6 +201,22 @@ export class TaskFailureContext {
       case "cancelled":
         return prefix + `“${name}”已中断，还不能确认最后的结果。${advice}`;
       case "completed":
+        if (last.kind === "move_to" && last.reached === 0)
+          return "我尝试过移动，但还没核实走到了目标位置。" + advice;
+        // After a completed chat action on a block lookup task, keep the
+        // verified arrival and ask for a reference. The action list alone
+        // cannot establish what was found.
+        if (last.kind === "say" && last.reached > 0 && !task.disclosure.resourceGoal) {
+          const actions = task.disclosure.expectedActions;
+          const lookup = ["find_block", "find_blocks", "inspect_block"];
+          const observation = ["get_state", "move_to", "look_at", "say", ...lookup];
+          if (
+            actions.includes("move_to") &&
+            actions.some((kind) => lookup.includes(kind)) &&
+            actions.every((kind) => observation.includes(kind))
+          )
+            return prefix + "要核对目标方块，请告诉我它在你的哪个方向、大约离你几格。";
+        }
         return prefix + `“${name}”这一步已经执行，但还没核实整个目标。${advice}`;
       case "failed": {
         if (last.cause === "ingredients")

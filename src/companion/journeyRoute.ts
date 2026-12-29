@@ -270,7 +270,12 @@ export function planJourney(
   goal: Destination,
   mode: JourneyOptions["travel"],
   avoid: ReadonlySet<string> = new Set(),
+  purpose?: "timber",
 ) {
+  // Timber trips may need a longer detour around water or a tree line.
+  // Never enlarge the search for a route that permits digging or bridging.
+  const timber =
+    purpose === "timber" && mode === "high" && goal.y !== undefined && !goal.surfaceOnly;
   const cells = new Map<string, TerrainCell | undefined>();
   const read: Terrain = (p) => {
     const id = key(p);
@@ -306,7 +311,7 @@ export function planJourney(
     best = new Map<string, number>([[key(from), 0]]);
   let closest = start;
   const merit = (s: Step) => estimate(s.p) + s.cost * 0.17;
-  for (let count = 0; open.length && count < 550; count++) {
+  for (let count = 0; open.length && count < (timber ? 2200 : 550); count++) {
     let idx = 0;
     for (let i = 1; i < open.length; i++) if (open[i]!.score < open[idx]!.score) idx = i;
     const node = open.splice(idx, 1)[0]!;
@@ -318,7 +323,7 @@ export function planJourney(
     )
       return route(node);
     if (merit(node) < merit(closest)) closest = node;
-    if (node.depth >= 22) continue;
+    if (node.depth >= (timber ? 128 : 22)) continue;
     for (const forward of around(p)) {
       for (const dy of climbing ? [1, 0, -1] : [0, 1, -1]) {
         const to = up(forward, dy),

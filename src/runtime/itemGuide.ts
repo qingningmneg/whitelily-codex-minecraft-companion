@@ -590,6 +590,34 @@ const creatures = {
   zombie_villager: "僵尸村民",
   zombified_piglin: "僵尸猪灵",
 };
+
+// Single-character animal names are ambiguous in ordinary speech (e.g. 马上).
+// None is a named hostile. Consume compound names before shorter ones.
+const creatureNames = Object.entries(creatures)
+  .filter(([, name]) => name.length > 1)
+  .sort((a, b) => b[1].length - a[1].length);
+
+// This is evidence for vetoing an existing attack proposal only. It never
+// authorizes an attack or selects an entity to attack.
+export function combatMentions(text: string) {
+  const mentioned = new Map<string, string>();
+  const excluded = new Map<string, string>();
+  for (let clause of text.split(/[，。！？；,!?;\n]/u)) {
+    const bucket =
+      /(?:别|不要|禁止|不能|不许|不准|切勿|勿|不)(?:再|去|主动)?(?:打|杀|击杀|攻击|伤害|消灭|碰|动)/u.test(
+        clause,
+      )
+        ? excluded
+        : mentioned;
+    for (const [kind, name] of creatureNames) {
+      if (!clause.includes(name)) continue;
+      bucket.set(kind, name);
+      clause = clause.replaceAll(name, " ");
+    }
+  }
+  return { mentioned, excluded };
+}
+
 register(
   [
     [

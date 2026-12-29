@@ -180,7 +180,9 @@ export class ResourceEvidenceCoordinator implements ResourceEvidencePort {
       if (evidenceAction) {
         if (scope) this.options.ledger.reserveOperation(scope, op);
         await this.options.client.hello(bounded.signal);
+        await this.options.client.waitForActionWindow(bounded.signal, deadline);
         assertCurrent();
+        this.options.assertActionReady?.(action);
         bounded.signal.throwIfAborted();
         await this.options.client.begin(op, bounded.signal, deadline);
         assertCurrent();

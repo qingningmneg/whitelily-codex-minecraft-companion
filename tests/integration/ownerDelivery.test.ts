@@ -73,8 +73,32 @@ it("retires a pending deposit when the owner says not to put anything away", asy
   expect(await t.say("把熟鳕鱼放进箱子里")).toMatch(/几|数量|多少/u);
   expect(await t.say("先不放了", true)).toMatch(/停止|取消/u);
   await t.say("两条");
+  await vi.waitFor(() => expect(t.game.chatLog.at(-1)).toContain("两条"));
+  const late = t.game.chatLog.at(-1);
+  expect(late).toMatch(/两条.*取消/u);
+  expect(late).not.toMatch(/几条|多少/u);
+  expect(t.h.codex.turnsFor("intent")).toHaveLength(0);
   expect(t.deposit).not.toHaveBeenCalled();
   expect(t.ledger.beginEffect).not.toHaveBeenCalled();
+  expect(await t.say("把熟鳕鱼放进箱子里")).toMatch(/几|数量|多少/u);
+  await t.say("两条就好");
+  expect(t.deposit).toHaveBeenCalledTimes(1);
+  expect(t.left()).toBe(2);
+});
+it("does not interpret a bare quantity after a new topic as a cancelled delivery", async () => {
+  const t = await setup();
+  await t.say("把熟鳕鱼放进箱子里");
+  await t.say("先不放了");
+  for (const line of ["我在数河里的鱼", "两条"]) {
+    t.h.codex.queueResponseForThread(
+      "intent",
+      JSON.stringify({ kind: "chat", reply: "嗯，河里的鱼。", memoryCandidates: [] }),
+    );
+    await t.h.ownerSays(line);
+    expect(t.game.chatLog.at(-1)).toBe("嗯，河里的鱼。");
+  }
+  expect(t.h.codex.turnsFor("intent")).toHaveLength(2);
+  expect(t.deposit).not.toHaveBeenCalled();
 });
 it.each([
   ["把羊肉放炉子里", "mutton", 1, false, "input"],
@@ -265,6 +289,27 @@ it("answers the actual pickup follow-up from the confirmed receipt without anoth
   expect(t.drop).toHaveBeenCalledTimes(1);
   expect(t.ledger.beginEffect).toHaveBeenCalledTimes(1);
   expect(t.h.codex.turnsFor("intent")).toHaveLength(0);
+});
+it("verifies the container internally without announcing its coordinates in chat", async () => {
+  const t = await setup();
+  const reply = await t.say("把2条熟鳕鱼存入最近的箱子");
+  expect(t.deposit).toHaveBeenCalledTimes(1);
+  expect(reply).toContain("存入最近的箱子");
+  expect(reply).not.toContain("2, 64, 1");
+});
+it("checks transferable stock without promising unavailable items or reporting a stale pickup", async () => {
+  const t = await setup();
+  await t.say("给我一条熟鳕鱼");
+  t.game.world.inventorySummary = [];
+  const count = vi.fn(async () => 0);
+  Object.assign(t.game, { deliveryCount: count });
+  const start = t.game.chatLog.length;
+  expect(await t.say("给我一条熟鳕鱼")).toMatch(/只有 0 条.*不够/);
+  expect(t.game.chatLog.slice(start).join("")).not.toContain("再当面丢给你");
+  expect(count).toHaveBeenCalled();
+  expect(await t.say("我刚刚捡到了什么？")).toContain("没有能核实");
+  expect(t.drop).toHaveBeenCalledTimes(1);
+  expect(t.ledger.beginEffect).toHaveBeenCalledTimes(1);
 });
 it("does not carry a confirmed pickup forward after an unverified attempt", async () => {
   const t = await setup();

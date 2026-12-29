@@ -674,6 +674,8 @@ export const MESSAGE_KEYS = [
   "chat.issue.service",
   "chat.issue.request",
   "chat.issue.invalid",
+  "chat.issue.local_order",
+  "chat.issue.local_limit",
   "chat.issue.stopped",
   "chat.issue.unavailable",
   "chat.localIssue.stopped",

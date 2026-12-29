@@ -92,7 +92,8 @@ export async function findHouseReferences(style: Style, read = listing): Promise
   const first = slugs[0] ?? "";
   const ideas: Partial<HouseSpec> = {};
   if (/balcony|terrace|veranda/u.test(first)) ideas.balcony = true;
-  if (/garden|flower|porch/u.test(first)) ideas.garden = true;
+  // A porch describes the entrance. It does not imply a planted garden.
+  if (/garden|flower/u.test(first)) ideas.garden = true;
   if (/glass|skylight/u.test(first)) ideas.skylight = true;
   if (/fireplace|chimney/u.test(first)) ideas.chimney = true;
   if (style === "cottage" && /spruce|chalet/u.test(first)) ideas.style = "chalet";

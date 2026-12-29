@@ -96,6 +96,26 @@ describe("pending owner intent deadlines", () => {
       expect(h.codex.turnsFor("execution")).toHaveLength(1);
     },
   );
+  it.each(["task", "message"])(
+    "suppresses the old notice when a new %s arrives during terminal cleanup",
+    async (next) => {
+      const { h, task } = await setup();
+      await h.emitOwnerText("看看另一边行吗");
+      const stop = h.taskController.stop.bind(h.taskController);
+      vi.spyOn(h.taskController, "stop").mockImplementationOnce((reason) => {
+        stop(reason);
+        if (next === "task") h.taskController.start(task.disclosure, task.disclosure.limits);
+        else h.minecraft.emit({ kind: "chat", username: "TestOwner", message: "改看右边吧" });
+      });
+      await vi.advanceTimersByTimeAsync(20000);
+      expect(h.taskTerminalReasons).toEqual(["timeout"]);
+      if (next === "task") {
+        expect(h.taskController.current()).not.toBeNull();
+        expect(h.taskController.current()?.lease).not.toEqual(task.lease);
+      } else expect(h.pendingMergeTimers()).toBe(1);
+      expect(h.minecraft.chatLog).toEqual([]);
+    },
+  );
   it("preserves a live question and does not claim the task was stopped", async () => {
     const { h, task } = await setup();
     const asked = await h.executeRawTool("minecraft_ask_owner", {

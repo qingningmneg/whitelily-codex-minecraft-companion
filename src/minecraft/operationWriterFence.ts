@@ -65,6 +65,8 @@ export interface WriterFenceOptions {
   isTransportClosed?(): boolean;
   /** Separate, synchronously consumed authority. Resource tasks cannot send commands. */
   consumeOwnerTeleport?(username: string): boolean;
+  /** Observe only the two angles after a normal physics write returns. */
+  onViewWritten?(yaw: number, pitch: number): void;
   now(): number;
   onRejectedWrite(event: WriterRejection): void;
 }
@@ -161,8 +163,30 @@ export class OperationWriterFence {
       }
       if (name === "chat_message")
         return fence.originalWrite.call(this, name, orderedChatReceipt(fence.client, packet));
-      if (typeof name === "string" && !relatedWrites.has(name))
-        return fence.originalWrite.call(this, name, packet);
+      if (typeof name === "string" && !relatedWrites.has(name)) {
+        const sent = fence.originalWrite.call(this, name, packet);
+        if (
+          (name === "look" || name === "position_look") &&
+          !fence.closed &&
+          this === fence.client
+        ) {
+          try {
+            const view = packet as { yaw?: unknown; pitch?: unknown } | null;
+            const yaw = view?.yaw;
+            const pitch = view?.pitch;
+            if (
+              typeof yaw === "number" &&
+              typeof pitch === "number" &&
+              Number.isFinite(yaw) &&
+              Number.isFinite(pitch)
+            )
+              fence.options.onViewWritten?.(yaw, pitch);
+          } catch {
+            // An observer cannot fail or replay a write.
+          }
+        }
+        return sent;
+      }
       const captured = writerContext.getStore();
       const cap = captured?.fence === fence ? captured.capability : null;
       if (this !== fence.client || !cap || !fence.isLive(cap, name, packet)) {

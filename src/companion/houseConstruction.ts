@@ -11,15 +11,21 @@ import {
 } from "../resources/explorationRoute.js";
 import { defaultSafetyLimits, type SafetyContext } from "../safety/safetyEngine.js";
 import type { HouseVoxel } from "./houseDesign.js";
-import { around, dryStand, up, type Terrain } from "./journeyRoute.js";
+import { around, dryStand, planJourney, up, type Terrain } from "./journeyRoute.js";
+import { publicItemLabel } from "./publicQueryReport.js";
 import type { ScoutContext } from "./resourceExploration.js";
 
 // Equipping the requested material is part of the adapter's placeBlock operation.
 export const houseActions = ["get_state", "inspect_block", "move_to", "place_block"] as const;
 type Action = Extract<GameAction, { kind: "move_to" | "place_block" }>;
-type Target = { position: Vec3; block: string };
+type Target = { position: Vec3; block: string; closeFrom?: Vec3 };
 type Work = { target: Target; support: Vec3 };
-type Result = { status: "stopped" | "completed"; reply: string; built: number };
+type Result = {
+  status: "stopped" | "completed";
+  reply: string;
+  built: number;
+  verifiedZero?: true;
+};
 
 const materials = new Set([
   "oak_planks",
@@ -79,11 +85,41 @@ const changed = "施工任务或游戏连接已变化，我先停下。";
 const limit = "本段建造额度已用完，回复“继续建造”可从现场接着盖。";
 const occupied = "有人在施工范围内，请先离开地板和屋内，避免被围住。";
 const protectedArea = "施工范围在出生保护区内或出生点未知，请换个位置。";
-const obstacle = (p: Vec3, name?: string) =>
+const constructionLabels = new Map([
+  ["sand", "沙子"],
+  ["chest", "箱子"],
+  ["trapped_chest", "陷阱箱"],
+  ["ender_chest", "末影箱"],
+  ["barrel", "木桶"],
+  ["glass", "玻璃"],
+  ["stone_bricks", "石砖"],
+  ["white_terracotta", "白色陶瓦"],
+  ["bricks", "红砖块"],
+  ["shroomlight", "菌光体"],
+  ["spruce_log", "云杉原木"],
+  ["white_stained_glass", "白色染色玻璃"],
+  ["polished_deepslate", "磨制深板岩"],
+  ["polished_andesite", "磨制安山岩"],
+  ["white_concrete", "白色混凝土"],
+  ["light_blue_stained_glass", "淡蓝色染色玻璃"],
+  ["smooth_quartz", "平滑石英块"],
+  ["sea_lantern", "海晶灯"],
+  ["cherry_log", "樱花原木"],
+  ["deepslate_tiles", "深板岩瓦"],
+  ["moss_block", "苔藓块"],
+  ["poppy", "虞美人"],
+  ["oxeye_daisy", "滨菊"],
+  ["mossy_cobblestone", "苔石"],
+]);
+const blockLabel = (name: string) =>
+  publicItemLabel(name) ?? constructionLabels.get(name.replace(/^minecraft:/u, "")) ?? "其他方块";
+const unit = (name: string) =>
+  name.endsWith("_log") ? "根" : name === "poppy" || name === "oxeye_daisy" ? "朵" : "块";
+export const describeHouseObstacle = (p: Vec3, name?: string) =>
   "位置（" +
   key(p) +
   "）" +
-  (name ? "有 " + name + " 挡住了，我不会拆除它。" : "暂时看不清或有危险，我先停工。");
+  (name ? "有" + blockLabel(name) + "挡住了，我不会拆除它。" : "暂时看不清或有危险，我先停工。");
 
 function targets(origin: Vec3, blocks: readonly HouseVoxel[]): Target[] {
   const invalid = "图纸包含重复、越界或不支持的方块，不能动工。";
@@ -116,9 +152,191 @@ function targets(origin: Vec3, blocks: readonly HouseVoxel[]): Target[] {
     .sort((a, b) => a.position.y - b.position.y);
 }
 
+// An open window leaves a lintel one block lower than each adjacent post.
+// Capping the two posts from the low span strands the builder between two
+// double steps. For a gable with a continuous walk around three walls, step
+// past each post before capping it, ending back on the reserved stair.
+function orderOpenEaves(main: Target[], origin: Vec3, width: number, landing: Vec3) {
+  const { x: west, y } = landing;
+  const east = origin.x + width - 2;
+  if (west !== origin.x + 1 || east - west < 6) return main;
+  const band = main.filter((t) => t.position.y === y);
+  const back = origin.z + 1;
+  const front = Math.max(...band.map((t) => t.position.z));
+  if (front <= landing.z) return main;
+  const built = new Set(main.filter((t) => t.position.y < y).map((t) => key(t.position)));
+  const at = (x: number, z: number) => ({ x, y, z });
+  const has = (x: number, z: number, below: number) => built.has(key({ x, y: y - below, z }));
+  const foot = (x: number, z: number) => up(at(x, z), has(x, z, 1) ? 0 : -1);
+  // Require a walkable lintel around both gables and a two-block-wide eave.
+  // No inference about solid blocks in window openings or unknown drawings.
+  const strip = new Map(band.map((t) => [key(t.position), t]));
+  let open = false;
+  for (let z = back; z <= front; z++) {
+    if (
+      !has(east, z, 2) ||
+      !strip.has(key(at(east, z))) ||
+      !strip.has(key(at(east - 1, z))) ||
+      !strip.has(key(at(west + 1, z))) ||
+      (z > landing.z && !has(west, z, 2))
+    )
+      return main;
+    if (!has(east, z, 1)) open = true;
+  }
+  if (!open) return main;
+  for (const z of [back, front]) {
+    for (let x = west; x <= east; x++) if (!has(x, z, 2)) return main;
+  }
+  const ordered: Target[] = [];
+  function take(x: number, z: number, stand: Vec3) {
+    const id = key(at(x, z));
+    const target = strip.get(id);
+    if (target) {
+      ordered.push({ ...target, closeFrom: stand });
+      strip.delete(id);
+    }
+  }
+  for (let x = west + 2; x <= east - 2; x++) take(x, back, foot(x + 1, back));
+  for (let z = back; z <= front; z++) {
+    // Pass both blocks before sealing the corner above the front wall.
+    const stand = z < front ? foot(east, z + 1) : foot(east - 2, front);
+    take(east, z, stand);
+    take(east - 1, z, stand);
+  }
+  for (let x = east - 2; x >= west + 2; x--) take(x, front, foot(x - 1, front));
+  take(west, landing.z, at(west, landing.z - 1));
+  for (const t of strip.values()) {
+    if (t.position.x !== west && t.position.x !== west + 1) return main;
+  }
+  const start = main.indexOf(band[0]!);
+  return main.slice(0, start).concat(ordered, [...strip.values()], main.slice(start + band.length));
+}
+
+// Optional placement preferences for a flat wooden lintel. Derive all
+// groups from the full drawing, keeping plan, scan and closure order intact.
+function postWalk(main: Target[], origin: Vec3, width: number, landing: Vec3, close: Target[]) {
+  const { x: west, z: top } = landing;
+  const y = landing.y - 1;
+  const back = origin.z + 1;
+  const east = origin.x + width - 2;
+  const upper = main.filter((t) => t.position.y > y);
+  const front = Math.max(...upper.filter((t) => t.position.y === y + 1).map((t) => t.position.z));
+  if (front <= top + 1 || front - back < 4) return;
+  const map = new Map(main.map((t) => [key(t.position), t]));
+  const cell = (x: number, z: number, h = y) => map.get(key({ x, y: h, z }));
+  const wood = (t?: Target) => t?.block === "oak_planks" || t?.block === "oak_log";
+  for (let x = west; x <= east; x++)
+    for (let z = back; z <= front; z++) if (cell(x, z, origin.y)?.block !== "oak_planks") return;
+  const band = main.filter((t) => t.position.y === y);
+  if (band.some((t) => t.closeFrom || !wood(t))) return;
+  const wall = band.filter(({ position: p }) => p.x === west && p.z > back && p.z <= top);
+  const gaps = close.filter((t) => t.position.y === y);
+  if (!cell(west, top) || gaps.some((t) => !wood(t)) || wall.length + gaps.length !== top - back)
+    return;
+  for (let z = top + 1; z < front; z++) if (!wood(cell(west, z, y - 1)) || cell(west, z)) return;
+
+  const posts = new Map<Target, Vec3>();
+  // Each corner belongs to the outgoing leg. Pass a group before
+  // filling it from far to near. Leave the last corner in front.
+  function leg(length: number, at: (i: number) => Vec3, last = false) {
+    const end = last ? length - 3 : length;
+    let stand = 0;
+    for (let i = 0; i < length; i++) {
+      const { x, z } = at(i);
+      if (!wood(cell(x, z, y - 1))) return false;
+      const post = cell(x, z);
+      if (!post) {
+        if (!i) return false;
+        continue;
+      }
+      if (post.block !== "oak_log" || i >= end) return false;
+      if (stand <= i) stand = Math.min(end, i + 3);
+      posts.set(post, at(stand));
+    }
+    return true;
+  }
+  const corner = cell(west, back);
+  if (
+    !leg(east - west, (i) => ({ x: west + i, y, z: front })) ||
+    !leg(front - back, (i) => ({ x: east, y, z: front - i })) ||
+    !leg(east - west, (i) => ({ x: east - i, y, z: back }), true) ||
+    corner?.block !== "oak_log" ||
+    !wood(cell(west, back, y - 1))
+  )
+    return;
+  posts.set(corner, { x: west + 3, y, z: back });
+  if (wall.length + posts.size !== band.length) return;
+
+  return (todo: ReadonlySet<Target>, work: Work[]) => {
+    if (upper.some((t) => !todo.has(t)) || close.some((t) => !todo.has(t))) return;
+    const onWall = wall.some((t) => todo.has(t));
+    let next: Target | undefined;
+    for (const post of posts.keys()) {
+      if (todo.has(post)) next ??= post;
+      else if (next || onWall) return; // Earlier build used another order.
+    }
+    const jobs = work.filter((w) => (onWall ? wall.includes(w.target) : w.target === next));
+    if (jobs.length) return { jobs, from: next && !onWall ? posts.get(next) : undefined };
+  };
+}
+
+// Reserve a staircase in a continuous side wall. Each tread is part of the
+// drawing. Leave three cells above it open for ascending jumps. The wall above
+// the opening can grow sideways from its solid end column. Recompute the same
+// order from the drawing on every resume, independent of the bot's position.
+function reserveStaircase(plan: Target[], origin: Vec3, width: number, depth: number) {
+  const solid = new Set(
+    plan
+      .filter((t) => t.block !== "poppy" && t.block !== "oxeye_daisy")
+      .map((t) => key(t.position)),
+  );
+  for (const x of [origin.x + 1, origin.x + width - 2]) {
+    const at = (step: number, y: number) => ({ x, y: origin.y + y, z: origin.z + 2 + step });
+    const has = (step: number, y: number) => solid.has(key(at(step, y)));
+    let height = 0;
+    while (has(-1, height + 1)) height++;
+    if (height < 6 || height + 2 >= depth) continue;
+    const exit = { ...at(0, 1), x: x === origin.x + 1 ? x - 1 : x + 1 };
+    if (!solid.has(key(up(exit, -1))) || solid.has(key(exit)) || solid.has(key(up(exit)))) continue;
+    // A full landing at the high end and an unobstructed way off the low
+    // end are both essential. Do not turn an arbitrary gap into a stair.
+    const steps = Array.from({ length: height + 1 }, (_, i) => i);
+    if (
+      !steps.every(
+        (i) => steps.every((y) => has(i, y)) && !has(i, height + 1) && !has(i, height + 2),
+      )
+    )
+      continue;
+    const deferred = new Map<string, Vec3>();
+    for (let i = height - 1; i >= 0; i--) {
+      const stand = i ? at(i - 1, i) : exit;
+      for (let y = i + 1; y <= Math.min(height, i + 3); y++) deferred.set(key(at(i, y)), stand);
+    }
+    const close: Target[] = [];
+    const flowers: Target[] = [];
+    const main = plan.filter((t) => {
+      // Flowers turn otherwise walkable garden cells into obstacles.
+      if (t.block === "poppy" || t.block === "oxeye_daisy") {
+        flowers.push(t);
+        return false;
+      }
+      const stand = deferred.get(key(t.position));
+      if (stand) close.push({ ...t, closeFrom: stand });
+      return !stand;
+    });
+    // Fill each column bottom-up from the next lower tread, highest column first.
+    close.sort((a, b) => b.position.z - a.position.z || a.position.y - b.position.y);
+    const landing = at(height, height);
+    const ordered = orderOpenEaves(main, origin, width, landing);
+    const walk = ordered === main ? undefined : postWalk(ordered, origin, width, landing, close);
+    return { plan: ordered.concat(close, flowers), walk, postLayer: landing.y - 1 };
+  }
+  return { plan, walk: undefined, postLayer: undefined };
+}
+
 // Match the SDK's actual reference selection. A different support is not interchangeable
 // when the first clickable neighbor is a chest, a partial block, or an unloaded cell.
-function supportFor(read: Terrain, t: Target): Vec3 | undefined {
+export function supportFor(read: Terrain, t: Target): Vec3 | undefined {
   const p = t.position;
   const refs = [
     up(p, -1),
@@ -144,7 +362,7 @@ function supportFor(read: Terrain, t: Target): Vec3 | undefined {
     return q;
   }
 }
-function intersects(p: Vec3, body: Vec3) {
+export function intersects(p: Vec3, body: Vec3) {
   return (
     Math.abs(body.x - p.x - 0.5) < 0.81 &&
     Math.abs(body.z - p.z - 0.5) < 0.81 &&
@@ -152,29 +370,83 @@ function intersects(p: Vec3, body: Vec3) {
     body.y + 1.8 > p.y
   );
 }
-function reachable(read: Terrain, body: Vec3, { target: { position: p }, support: s }: Work) {
+const survivalReach = 4.5;
+export function reachable(
+  read: Terrain,
+  body: Vec3,
+  { target: { position: p, block }, support: s }: Work,
+) {
   const eye = body.y + 1.62;
   if (
     intersects(p, body) ||
-    Math.hypot(p.x + 0.5 - body.x, p.y + 0.5 - eye, p.z + 0.5 - body.z) > 4.4
+    // Never plant the last exit shut while standing on the raised garden bed.
+    ((block === "poppy" || block === "oxeye_daisy") && body.y > p.y) ||
+    Math.hypot(p.x + 0.5 - body.x, p.y + 0.5 - eye, p.z + 0.5 - body.z) > survivalReach
   )
     return false;
   const dx = (s.x + p.x + 1) / 2 - body.x,
     dy = (s.y + p.y + 1) / 2 - eye,
     dz = (s.z + p.z + 1) / 2 - body.z;
   const distance = Math.hypot(dx, dy, dz);
-  if (distance > 4.4) return false;
-  // Stop at the clicked face or the reference itself. Never work through a wall.
-  const steps = Math.ceil(distance * 12);
-  for (let i = 1; i < steps; i++) {
-    const q = {
-      x: Math.floor(body.x + (dx * i) / steps),
-      y: Math.floor(eye + (dy * i) / steps),
-      z: Math.floor(body.z + (dz * i) / steps),
-    };
+  if (!Number.isFinite(distance) || distance > survivalReach) return false;
+  // Walk the open eye-to-face segment by voxel crossings. At a grid plane,
+  // start in the cell entered by the ray. A stationary axis uses floor.
+  const startCell = (v: number, d: number) => (d < 0 ? Math.ceil(v) - 1 : Math.floor(v));
+  const crossing = (v: number, d: number, cell: number) =>
+    d === 0 ? Infinity : (cell + (d > 0 ? 1 : 0) - v) / d;
+  let x = startCell(body.x, dx);
+  let y = startCell(eye, dy);
+  let z = startCell(body.z, dz);
+  // Each axis crosses at most five planes within 4.5 blocks. Fail closed
+  // if malformed coordinates ever prevent progress.
+  for (let i = 0; i < 16; i++) {
+    const q = { x, y, z };
     if (!sameCell(q, s) && !sameCell(q, p) && !read(q)?.clear) return false;
+    const tx = crossing(body.x, dx, x);
+    const ty = crossing(eye, dy, y);
+    const tz = crossing(body.z, dz, z);
+    const next = Math.min(tx, ty, tz);
+    if (next >= 1) return true;
+    // Step tied axes together. A corner touch alone enters neither side cell.
+    if (tx === next) x += Math.sign(dx);
+    if (ty === next) y += Math.sign(dy);
+    if (tz === next) z += Math.sign(dz);
   }
-  return true;
+  return false;
+}
+
+// The drawing may list the opposite end of each row first. On a level
+// floor, keep placing from the same side of the stand while possible.
+// Never move a closer tile in front of the original click ray.
+function floorWork(read: Terrain, body: Vec3, work: Work[], floor: number, last?: Vec3) {
+  const first = work.find((w) => reachable(read, body, w));
+  if (!first || !last || body.y < floor + 1 || last.y !== floor) return first;
+  const flat = (w: Work) =>
+    !w.target.closeFrom &&
+    w.target.position.y === floor &&
+    w.target.block === "oak_planks" &&
+    w.support.y === floor - 1;
+  if (!flat(first)) return first;
+  const dx = last.x + 0.5 - body.x;
+  const dz = last.z + 0.5 - body.z;
+  let best = first;
+  let bestAngle = Math.PI;
+  for (const w of work) {
+    if (!flat(w)) continue;
+    const p = w.target.position;
+    const x = p.x + 0.5 - body.x;
+    const z = p.z + 0.5 - body.z;
+    if (Math.hypot(x, z) > survivalReach) continue;
+    const angle = Math.atan2(Math.abs(x * dz - z * dx), x * dx + z * dz);
+    if (angle >= bestAngle) continue;
+    if (w !== first) {
+      if (!reachable(read, body, w)) continue;
+      if (!reachable((q) => (sameCell(q, p) ? undefined : read(q)), body, first)) continue;
+    }
+    bestAngle = angle;
+    best = w;
+  }
+  return best;
 }
 
 // Search dry, reversible steps. A player-provided stair is usable, but no temporary
@@ -185,6 +457,8 @@ function approach(
   work: Work[],
   owner: Vec3,
   visited: ReadonlySet<string>,
+  fitsWalk: (route: Vec3[]) => boolean,
+  stand?: Vec3,
 ): Vec3[] | undefined {
   const cached = new Map<string, ReturnType<Terrain>>();
   const read: Terrain = (p) => {
@@ -199,7 +473,7 @@ function approach(
     stop = 65;
   for (const { p, path } of queue) {
     if (path.length > stop || seen.size > 4096) break;
-    if (path.length > 1 && !visited.has(key(p))) {
+    if (path.length > 1 && !visited.has(key(p)) && (!stand || sameCell(p, stand))) {
       const body = { x: p.x + 0.5, y: p.y, z: p.z + 0.5 };
       let count = 0;
       for (const w of work) if (reachable(read, body, w)) count++;
@@ -230,7 +504,54 @@ function approach(
         queue.push({ p: to, path: [...path, to] });
       }
   }
-  return best;
+  // A level approach can settle short of the cell centre. Prefer the next
+  // checked stand on that same leg only when every click at the nearer one
+  // is fragile and all of them survive the same offset at the next stand.
+  if (!best || stand || constructionLeg(best).length !== best.length) return best;
+  const end = best.at(-1)!;
+  if (end.y !== start.y) return best;
+  const dx = end.x - best.at(-2)!.x;
+  const dz = end.z - best.at(-2)!.z;
+  const next = { x: end.x + dx, y: end.y, z: end.z + dz };
+  if (!seen.has(key(next)) || visited.has(key(next)) || sameCell(start, next)) return best;
+  const longer = [...best, next];
+  if (constructionLeg(longer).length !== longer.length || !fitsWalk(longer)) return best;
+  const feet = (p: Vec3, short: number) => ({
+    x: p.x + 0.5 - dx * short,
+    y: p.y,
+    z: p.z + 0.5 - dz * short,
+  });
+  for (const job of work) {
+    if (!reachable(read, feet(end, 0), job)) continue;
+    if (
+      reachable(read, feet(end, 0.2), job) ||
+      !reachable(read, feet(next, 0), job) ||
+      !reachable(read, feet(next, 0.2), job)
+    )
+      return best;
+  }
+  return longer;
+}
+
+function constructionLeg(route: readonly Vec3[]) {
+  // Mineflayer can cut the inside of a corner while landing a jump.
+  // End each change of elevation on its own square and replan there.
+  const segment = splitPath(route)[0]!;
+  const leg = segment.slice(0, 2);
+  const start = leg[0]!,
+    first = leg[1]!;
+  if (first.y === start.y)
+    for (const next of segment.slice(2)) {
+      const prev = leg.at(-1)!;
+      if (
+        next.y !== start.y ||
+        next.x - prev.x !== first.x - start.x ||
+        next.z - prev.z !== first.z - start.z
+      )
+        break;
+      leg.push(next);
+    }
+  return leg;
 }
 
 export async function runHouseConstruction(
@@ -238,10 +559,17 @@ export async function runHouseConstruction(
   origin: Vec3,
   blocks: readonly HouseVoxel[],
   progress: (count: number) => Promise<void>,
+  returning?: (distance: number) => Promise<void>,
 ): Promise<Result> {
   const { minecraft: mc, taskController: tasks, taskLease, budget, executor } = ctx;
   let built = 0;
-  const stopped = (reply: string): Result => ({ status: "stopped", reply, built });
+  let verifiedZero = false;
+  const stopped = (reply: string): Result => ({
+    status: "stopped",
+    reply,
+    built,
+    ...(verifiedZero ? { verifiedZero: true as const } : {}),
+  });
   const task = tasks.current();
   if (
     !task ||
@@ -272,16 +600,28 @@ export async function runHouseConstruction(
   const check = () => {
     if (!live()) throw new Pause(changed);
   };
+  // Counters are scoped to one lease. Never send items, positions or task IDs.
+  const timing = {
+    placements: 0,
+    immediate: 0,
+    slotHints: 0,
+    slotTimers: 0,
+    slotWaitMs: 0,
+    standChecks: 0,
+    standWaitMs: 0,
+  };
   let moving = false;
   const interrupt = () => {
     if (moving && tasks.isLeaseLive(taskLease)) executor.stopAll({ preserveTask: true });
   };
   signal.addEventListener("abort", interrupt);
   try {
-    const plan = targets(origin, blocks);
-    const width = Math.max(...plan.map((t) => t.position.x)) - origin.x + 1;
-    const depth = Math.max(...plan.map((t) => t.position.z)) - origin.z + 1;
-    const top = plan.at(-1)!.position.y;
+    const drawing = targets(origin, blocks);
+    const width = Math.max(...drawing.map((t) => t.position.x)) - origin.x + 1;
+    const depth = Math.max(...drawing.map((t) => t.position.z)) - origin.z + 1;
+    const top = drawing.at(-1)!.position.y;
+    const { plan, walk, postLayer } = reserveStaircase(drawing, origin, width, depth);
+    let useWalk = !!walk;
     const inside = (q: Vec3) =>
       q.x > origin.x - 0.31 &&
       q.x < origin.x + width + 0.31 &&
@@ -344,20 +684,28 @@ export async function runHouseConstruction(
     }
     const todo = new Set<Target>();
     const scan = () => {
+      verifiedZero = false;
+      let known = true;
       todo.clear();
       let reason: string | undefined;
       built = 0;
       for (const t of plan) {
         const cell = read(t.position);
+        if (!cell) known = false;
         if (cell?.name === t.block) {
           built++;
           continue;
         }
-        if (!cell || !air.has(cell.name)) reason ??= obstacle(t.position, cell?.name);
-        if (t.position.y === origin.y && !read(up(t.position, -1))?.ground)
-          reason ??= "地板下缺少稳固支撑，位置（" + key(t.position) + "）。";
+        if (!cell || !air.has(cell.name)) reason ??= describeHouseObstacle(t.position, cell?.name);
+        if (t.position.y === origin.y) {
+          const below = read(up(t.position, -1));
+          if (!below) known = false;
+          if (!below?.ground) reason ??= "地板下缺少稳固支撑，位置（" + key(t.position) + "）。";
+        }
         todo.add(t);
       }
+      // A known obstruction can stop a full scan with no matching blocks.
+      verifiedZero = known && built === 0;
       if (reason) throw new Pause(reason);
     };
     async function execute(
@@ -416,39 +764,172 @@ export async function runHouseConstruction(
     }
     check();
     scan();
-    await observe();
+    const initial = await observe();
     verifyZone(await ctx.safetyContextProvider());
     check();
+    // A timber run can end well beyond the local construction search. Keep
+    // this walk outside the 32 failed work-stand attempts, but on the same
+    // task lease, movement budget, cancellation signal and dispatch fence.
+    if (returning && todo.size) {
+      const from = walkingCell(mc, initial.botPosition);
+      const gap = (p: Vec3) =>
+        Math.hypot(
+          Math.max(0, origin.x - p.x, p.x - origin.x - width + 1),
+          Math.max(0, origin.z - p.z, p.z - origin.z - depth + 1),
+        );
+      if (gap(from) > 24) {
+        await returning(Math.ceil(gap(from)));
+        check();
+        const pair = mc.followPositions?.(ctx.ownerUsername);
+        if (!pair || !safe(initial)) throw new Pause(occupied);
+        const dry: Terrain = (p) => (intersects(p, pair.owner) ? undefined : read(p));
+        const floors = plan
+          .filter((t) => t.position.y === origin.y)
+          .map(({ position: p }) => (read(p)?.ground ? up(p) : p))
+          .filter((p) => dryStand(dry, p))
+          .sort((a, b) => horizontal(a, from) - horizontal(b, from));
+        let path: Vec3[] | undefined;
+        for (const goal of floors.slice(0, 3)) {
+          const route = planJourney(dry, from, goal, "high", undefined, "timber");
+          // A partial A* result is not a verified path back to the site.
+          if (route && !route.work && sameCell(route.path.at(-1)!, goal)) {
+            path = route.path;
+            break;
+          }
+        }
+        if (!path) throw new Pause("材料已齐，找不到回工地的安全步行路线，请留出干燥通道。");
+        for (let i = 0; i < path.length - 1 && gap(path[i]!) > 8;) {
+          const world = await observe();
+          const safety = await ctx.safetyContextProvider();
+          check();
+          verifyZone(safety);
+          const b = tasks.budgetSnapshot();
+          // planJourney uses cardinal steps. Even a short remaining travel
+          // allowance may advance part of a leg before the next resume.
+          const steps = Math.floor(
+            Math.min(
+              8,
+              b.limits.maxHorizontalTravel - b.horizontalTravel,
+              defaultSafetyLimits.travelConfirmationDistance - budget.unconfirmedTravel(),
+            ),
+          );
+          if (steps < 1) throw new Pause(limit);
+          const leg = path.slice(i, i + steps + 1);
+          const position = leg.at(-1)!;
+          const valid = () => {
+            const now = mc.followPositions?.(ctx.ownerUsername);
+            return (
+              !!now &&
+              live() &&
+              safe(world) &&
+              sameCell(walkingCell(mc, now.bot), leg[0]!) &&
+              leg.every((p) => !intersects(p, now.owner) && dryStand(read, p))
+            );
+          };
+          if (!valid()) throw new Pause("回工地的道路或玩家位置发生变化，请重新确认通道。");
+          await execute({ kind: "move_to", position }, safety, valid, leg);
+          const arrived = mc.followPositions?.(ctx.ownerUsername);
+          if (!arrived || !sameCell(walkingCell(mc, arrived.bot), position))
+            throw new Pause("没有到达预定的返程落脚点，已暂停施工。");
+          i += leg.length - 1;
+        }
+        check();
+        scan();
+      }
+    }
+    // Estimate only. Dispatch still validates and charges each actual leg.
+    function fitsWalk(route: Vec3[]) {
+      const b = tasks.budgetSnapshot();
+      let calls = 1; // Reserve a placement after the walk.
+      let travel = 0;
+      while (route.length > 1) {
+        const leg = constructionLeg(route);
+        calls++;
+        travel += pathCharge(leg);
+        route = route.slice(leg.length - 1);
+      }
+      return (
+        b.toolCalls + calls <= b.limits.maxToolCalls &&
+        b.horizontalTravel + travel <= b.limits.maxHorizontalTravel &&
+        budget.unconfirmedTravel() + travel <= defaultSafetyLimits.travelConfirmationDistance
+      );
+    }
     const visited = new Set<string>();
     let movesWithoutProgress = 0;
-    while (todo.size) {
-      const world = await observe();
+    let lastFloor: Vec3 | undefined;
+    let pendingSlot: { item: string; before: number } | undefined;
+    while (todo.size || pendingSlot) {
+      let world = await observe();
+      // The block update may precede the slot update. Use the successful
+      // full safety snapshot to select the next tile, without a second
+      // identical read. After any wait we always observe again.
+      if (pendingSlot) {
+        if (count(world, pendingSlot.item) < pendingSlot.before) timing.immediate++;
+        let hinted = false;
+        for (let attempt = 0; count(world, pendingSlot.item) >= pendingSlot.before; attempt++) {
+          if (attempt >= 24) throw new Pause("方块已经放好，但背包数量还没同步，先暂停建造。");
+          // The hint merely wakes the existing poll. Only a fresh, safe world
+          // snapshot can confirm consumption, including after the final tile.
+          const startWait = performance.now();
+          const wake =
+            !hinted && mc.waitForPlacementInventory
+              ? await mc.waitForPlacementInventory(pendingSlot.item, pendingSlot.before, signal)
+              : await delay(60, "timer" as const, { signal });
+          timing.slotWaitMs += performance.now() - startWait;
+          if (wake === "hint") {
+            // A transient slot rearrangement must not spin through 24 polls.
+            hinted = true;
+            timing.slotHints++;
+          } else timing.slotTimers++;
+          world = await observe();
+          if (wake === "hint" && count(world, pendingSlot.item) >= pendingSlot.before) {
+            // A transient debit must not shorten the last poll. Finish this
+            // same interval, even if there are no more attempts available.
+            const resumed = performance.now();
+            const remaining = Math.ceil(60 - (resumed - startWait));
+            if (remaining > 0) {
+              await delay(remaining, undefined, { signal });
+              timing.slotWaitMs += performance.now() - resumed;
+              timing.slotTimers++;
+              world = await observe();
+            }
+          }
+        }
+        pendingSlot = undefined;
+        if (!todo.size) break;
+      }
       const start = walkingCell(mc, world.botPosition);
       if (!dryStand(read, start)) throw new Pause("我脚下不稳定，站稳后再继续施工。");
-      const layer = todo.values().next().value!.position.y;
+      const firstTarget = todo.values().next().value!;
+      const layer = firstTarget.position.y;
+      const stand = firstTarget.closeFrom;
       const work: Work[] = [];
-      let missing: string | undefined;
+      let missing = false;
       for (const t of todo) {
-        if (t.position.y !== layer) break;
+        if (t.position.y !== layer || (t !== firstTarget && (stand || t.closeFrom))) break;
         const name = read(t.position)?.name;
-        if (!name || !air.has(name)) throw new Pause(obstacle(t.position, name));
+        if (!name || !air.has(name)) throw new Pause(describeHouseObstacle(t.position, name));
         const support = supportFor(read, t);
         if (!support) continue;
         if (!count(world, t.block)) {
-          missing ??= t.block;
+          missing = true;
           continue;
         }
         work.push({ target: t, support });
       }
       if (!work.length) {
-        if (missing)
-          throw new Pause(
-            "背包缺少 " +
-              missing +
-              "，这张图还需要 " +
-              [...todo].filter((t) => t.block === missing).length +
-              " 块。补给后可继续建造。",
-          );
+        if (missing) {
+          // The initial scan excludes matching blocks. Each verified placement
+          // also leaves todo before the next inventory snapshot.
+          const remaining = new Map<string, number>();
+          for (const { block } of todo) remaining.set(block, (remaining.get(block) ?? 0) + 1);
+          const shortages: string[] = [];
+          for (const [block, required] of remaining) {
+            const deficit = required - count(world, block);
+            if (deficit > 0) shortages.push(`${deficit} ${unit(block)}${blockLabel(block)}`);
+          }
+          throw new Pause("盖完这栋房子还缺 " + shortages.join("、") + "。补齐后说“继续建造”。");
+        }
         throw new Pause("第 " + (layer - origin.y + 1) + " 层缺少可安全点击的相邻支撑，先停工。");
       }
       const safety = await ctx.safetyContextProvider();
@@ -456,32 +937,37 @@ export async function runHouseConstruction(
       verifyZone(safety);
       const current = mc.followPositions?.(ctx.ownerUsername);
       if (!current || !safe(world)) throw new Pause(occupied);
-      const job = work.find((t) => reachable(read, current.bot, t));
+      // Try a preference only while the original unrestricted work list
+      // remains available. A failed route or an offset landing falls back
+      // immediately, with the original visited cells and movement budget.
+      const hint = useWalk && !stand && layer === postLayer ? walk?.(todo, work) : undefined;
+      const preferred =
+        hint && (!hint.from || sameCell(start, hint.from))
+          ? floorWork(read, current.bot, hint.jobs, origin.y, lastFloor)
+          : undefined;
+      let path =
+        hint && !preferred && !(hint.from && sameCell(start, hint.from))
+          ? approach(read, start, hint.jobs, current.owner, visited, fitsWalk, hint.from)
+          : undefined;
+      if (path && !fitsWalk(path) && floorWork(read, current.bot, work, origin.y, lastFloor))
+        path = undefined;
+      if (hint && !preferred && !path) useWalk = false;
+      const job =
+        preferred ??
+        (!path &&
+          (!stand || sameCell(start, stand)) &&
+          floorWork(read, current.bot, work, origin.y, lastFloor));
       if (!job) {
         // A checked cell centre can have a clear ray while the bot settles a few
         // centimetres to one side. Try another vantage point instead of oscillating.
+        lastFloor = undefined;
         visited.add(key(start));
-        const route = approach(read, start, work, current.owner, visited);
+        const route = path ?? approach(read, start, work, current.owner, visited, fitsWalk, stand);
         if (!route || ++movesWithoutProgress > 32)
           throw new Pause(
             "够不到第 " + (layer - origin.y + 1) + " 层，请在外侧留出通道或搭一段安全台阶再继续。",
           );
-        // Mineflayer can cut the inside of a corner while landing a jump.
-        // End each change of elevation on its own square and replan there.
-        const segment = splitPath(route)[0]!;
-        const leg = segment.slice(0, 2);
-        const first = leg[1]!;
-        if (first.y === start.y)
-          for (const next of segment.slice(2)) {
-            const prev = leg.at(-1)!;
-            if (
-              next.y !== start.y ||
-              next.x - prev.x !== first.x - start.x ||
-              next.z - prev.z !== first.z - start.z
-            )
-              break;
-            leg.push(next);
-          }
+        const leg = constructionLeg(route);
         const position = leg.at(-1)!;
         await execute(
           { kind: "move_to", position },
@@ -502,7 +988,10 @@ export async function runHouseConstruction(
           )
             break;
           previousFeet = p;
+          const startWait = performance.now();
           await delay(60, undefined, { signal });
+          timing.standWaitMs += performance.now() - startWait;
+          timing.standChecks++;
         }
         const pair = mc.followPositions?.(ctx.ownerUsername);
         if (!pair || !sameCell(walkingCell(mc, pair.bot), position))
@@ -514,7 +1003,7 @@ export async function runHouseConstruction(
       const observed = await mc.inspectBlock(position);
       check();
       if (!observed || !sameCell(observed.position, position) || !air.has(observed.name))
-        throw new Pause(obstacle(position, observed?.name));
+        throw new Pause(describeHouseObstacle(position, observed?.name));
       const ref = read(support);
       if (!ref?.ground) throw new Pause("支撑方块发生变化，已停工。");
       const action = { kind: "place_block", position, blockName } as const;
@@ -544,6 +1033,7 @@ export async function runHouseConstruction(
           now = supportFor(read, target);
         return (
           !!pair &&
+          (!stand || sameCell(walkingCell(mc, pair.bot), stand)) &&
           !!now &&
           sameCell(now, support) &&
           read(support)?.name === ref.name &&
@@ -552,22 +1042,25 @@ export async function runHouseConstruction(
           !world.nearbyEntities?.some((e) => intersects(position, e.position) && e.kind !== "item")
         );
       };
+      // Once dispatched, even a failed placement could have changed the site.
+      verifiedZero = false;
       await execute(action, safety, valid);
       if (read(position)?.name !== blockName)
-        throw new Pause("未能核实位置（" + key(position) + "）的 " + blockName + "，暂停施工。");
+        throw new Pause(
+          "未能核实位置（" + key(position) + "）的" + blockLabel(blockName) + "，暂停施工。",
+        );
+      lastFloor =
+        layer === origin.y && !stand && support.y < layer && blockName === "oak_planks"
+          ? position
+          : undefined;
       todo.delete(target);
       visited.clear();
       movesWithoutProgress = 0;
       built++;
+      timing.placements++;
       await progress(built);
       check();
-      // The placed block can arrive a tick before the server updates its inventory slot.
-      // Otherwise equip() can reselect an empty hand instead of opening the next stack.
-      const previous = count(world, blockName);
-      for (let attempt = 0; count(await observe(), blockName) >= previous; attempt++) {
-        if (attempt >= 24) throw new Pause("方块已经放好，但背包数量还没同步，先暂停建造。");
-        await delay(60, undefined, { signal });
-      }
+      pendingSlot = { item: blockName, before: count(world, blockName) };
     }
     await observe();
     scan();
@@ -581,5 +1074,16 @@ export async function runHouseConstruction(
     signal.removeEventListener("abort", interrupt);
     off();
     if (budget.checkLease(lease).ok) budget.end();
+    if (timing.placements || timing.standChecks) {
+      try {
+        ctx.trace?.("house_timing", {
+          ...timing,
+          slotWaitMs: Math.round(timing.slotWaitMs),
+          standWaitMs: Math.round(timing.standWaitMs),
+        });
+      } catch {
+        // Diagnostics cannot turn a pause into a success or alter construction.
+      }
+    }
   }
 }

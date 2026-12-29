@@ -77,7 +77,13 @@ export interface ChestContext {
 }
 
 export type ChestDepositResult =
-  "deposited" | "insufficient" | "no_space" | "unavailable" | "uncertain";
+  | "deposited"
+  | "insufficient"
+  | "no_space"
+  | "lid_blocked"
+  | "out_of_sight"
+  | "unavailable"
+  | "uncertain";
 
 export type FurnaceDepositResult = ChestDepositResult | "incompatible";
 export type FurnaceSlot = "input" | "fuel";
@@ -259,9 +265,19 @@ async function transfer(
 // Vanilla checks both lids before sending an open-window response. Reject
 // unloaded halves and solid full cubes before activating the chest. Transparent
 // blocks and partial shapes such as glass and slabs do not seal the lid.
+const lidBlocked = new Error("CHEST_LID_BLOCKED");
+const outOfSight = new Error("CONTAINER_OUT_OF_SIGHT");
 function assertChestClearance(bot: Bot, block: Block): void {
   const clear = (point: BlockPos) => {
     const above = bot.blockAt(point.offset(0, 1, 0), false);
+    // Only label a known full opaque cube. Missing or malformed shape data
+    // stays unverifiable, and either half of a double chest can be blocked.
+    if (
+      above?.boundingBox === "block" &&
+      above.transparent === false &&
+      above.shapes?.some((s) => s.length === 6 && s.every((v, i) => v === (i < 3 ? 0 : 1)))
+    )
+      throw lidBlocked;
     check(
       above &&
         (above.boundingBox === "empty" ||
@@ -403,12 +419,14 @@ async function deposit(
   // attest to the server cursor and can be synthesized from cached window items.
   async function withContainer<T>(inspect: (window: Window) => Promise<T>): Promise<T> {
     const block = target();
-    check(!bot.currentWindow && bot.inventory.selectedItem === null && bot.canSeeBlock(block));
+    check(!bot.currentWindow && bot.inventory.selectedItem === null);
+    if (!bot.canSeeBlock(block)) throw outOfSight;
     // Finish turning before accepting any new menu. The SDK activation then has
     // no pending rotation during which another window could claim this operation.
     await bounded(bot.lookAt(point.offset(0.5, 0.5, 0.5), false));
     target();
-    check(!bot.currentWindow && bot.inventory.selectedItem === null && bot.canSeeBlock(block));
+    check(!bot.currentWindow && bot.inventory.selectedItem === null);
+    if (!bot.canSeeBlock(block)) throw outOfSight;
     const type = block.getProperties().type;
     check(kind !== "chest" || type === "single" || type === "left" || type === "right");
     const size = slot ? 3 : kind === "barrel" || type === "single" ? 27 : 54;
@@ -524,8 +542,11 @@ async function deposit(
     target();
     check(!bot.currentWindow && after === before - count);
     return "deposited";
-  } catch {
-    return clicked ? "uncertain" : "unavailable";
+  } catch (error) {
+    if (clicked) return "uncertain";
+    if (error === lidBlocked) return "lid_blocked";
+    if (error === outOfSight) return "out_of_sight";
+    return "unavailable";
   } finally {
     clearTimeout(timer);
     signal.removeEventListener("abort", lost);

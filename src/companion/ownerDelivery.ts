@@ -145,6 +145,22 @@ const selection = new RegExp(
   "u",
 );
 const onlyAmount = new RegExp("^" + amount + units + "$", "u");
+export const deliveryCancelled = "好，已停止，不再转移物品。";
+
+/** A late answer cannot reopen a cancelled offer or authorize another action. */
+export function lateDeliveryReply(
+  text: string,
+  previous: { role: string; text: string } | undefined,
+) {
+  if (previous?.role !== "companion" || previous.text !== deliveryCancelled) return;
+  const value = text
+    .trim()
+    .replace(/[!！。]$/u, "")
+    .replace(/(?:就好|就行|吧)$/u, "");
+  if (!onlyAmount.test(value)) return;
+  return `听到你说“${value}”了。刚才的物品转移已取消，我没有动背包。要重新转移，请说清物品、数量和去向。`;
+}
+
 // Only a live follow-up can omit the destination. Keep the full remainder
 // anchored so that a quoted request, a question or a second clause cannot act.
 function quantityReply(part: string, storing: boolean): [string, string?] {
