@@ -713,6 +713,20 @@ export class ActionExecutor {
                 stop();
                 signal.removeEventListener("abort", stop);
               }
+            } else if (
+              job.action.kind === "dig_block" &&
+              job.action.blockName.endsWith("_leaves") &&
+              job.dispatchFence?.roadStillSafe
+            ) {
+              // A look can outlive the evidence for the approved leaf column.
+              const safe = job.dispatchFence.roadStillSafe;
+              await this.minecraft.digBlock(
+                job.action.position,
+                job.action.blockName,
+                signal,
+                undefined,
+                () => isLive() && applicable() && safe(),
+              );
             } else await this.dispatch(job.action, signal, job.corridor);
             if (job.action.kind === "say") {
               try {

@@ -8928,48 +8928,56 @@ describe("MineflayerAdapter", () => {
     },
   );
 
-  it.each(["cancel", "unsafe", "safe"] as const)(
-    "checks the camp swing after the asynchronous look: %s",
-    async (mode) => {
-      const bot = new FakeBot();
-      const position = new Vec3(1, 64, 1);
-      const block = { name: "oak_log", type: 17, stateId: 42, position };
-      Object.assign(bot.registry.blocksByName, { oak_log: { id: 17, name: "oak_log" } });
-      bot.blockAt.mockReturnValue(block);
-      createBot.mockReturnValue(bot);
-      const adapter = createOwnedAdapter(config());
-      const connecting = adapter.connect();
-      await flush();
-      bot.emit("spawn");
-      await connecting;
-      const looking = Promise.withResolvers<undefined>();
-      bot.lookAt.mockImplementationOnce(() => looking.promise);
-      const controller = new AbortController();
-      const safe = vi.fn(() => mode !== "unsafe");
-      const work = adapter.digBlock(position, "oak_log", controller.signal, undefined, safe);
-      const outcome = work.catch((error: unknown) => error);
-      await flush();
-      expect(bot.lookAt).toHaveBeenCalledWith(position.offset(0.5, 0.5, 0.5));
+  it.each([
+    ["oak_log", "cancel"],
+    ["oak_log", "unsafe"],
+    ["oak_log", "safe"],
+    ["oak_leaves", "unsafe"],
+    ["oak_leaves", "safe"],
+    ["oak_leaves", "changed state"],
+  ] as const)("checks the camp swing after the asynchronous look: %s %s", async (name, mode) => {
+    const bot = new FakeBot();
+    const position = new Vec3(1, 64, 1);
+    const block = { name, type: 17, stateId: 42, position };
+    Object.assign(bot.registry.blocksByName, { [name]: { id: 17, name } });
+    bot.blockAt.mockReturnValue(block);
+    createBot.mockReturnValue(bot);
+    const adapter = createOwnedAdapter(config());
+    const connecting = adapter.connect();
+    await flush();
+    bot.emit("spawn");
+    await connecting;
+    const looking = Promise.withResolvers<undefined>();
+    bot.lookAt.mockImplementationOnce(() => looking.promise);
+    const controller = new AbortController();
+    let allowed = true;
+    const safe = vi.fn(() => allowed);
+    const work = adapter.digBlock(position, name, controller.signal, undefined, safe);
+    const outcome = work.catch((error: unknown) => error);
+    await flush();
+    expect(bot.lookAt).toHaveBeenCalledWith(position.offset(0.5, 0.5, 0.5));
+    expect(bot.dig).not.toHaveBeenCalled();
+    expect(safe).not.toHaveBeenCalled();
+    if (mode === "unsafe") allowed = false;
+    if (mode === "changed state") bot.blockAt.mockReturnValue({ ...block, stateId: 43 });
+    if (mode === "cancel") {
+      controller.abort();
+      await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
+      Object.assign(bot, { targetDigBlock: { position: new Vec3(2, 64, 1) } });
+      bot.stopDigging.mockClear();
+    }
+    looking.resolve(undefined);
+    await flush();
+    if (mode === "safe") {
+      await work;
+      expect(bot.dig).toHaveBeenCalledExactlyOnceWith(block, "ignore");
+    } else {
+      await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
       expect(bot.dig).not.toHaveBeenCalled();
-      if (mode === "cancel") {
-        controller.abort();
-        await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
-        Object.assign(bot, { targetDigBlock: { position: new Vec3(2, 64, 1) } });
-        bot.stopDigging.mockClear();
-      }
-      looking.resolve(undefined);
-      await flush();
-      if (mode === "safe") {
-        await work;
-        expect(bot.dig).toHaveBeenCalledExactlyOnceWith(block, "ignore");
-      } else {
-        await expect(outcome).resolves.toMatchObject({ name: "AbortError" });
-        expect(bot.dig).not.toHaveBeenCalled();
-        expect(bot.stopDigging).not.toHaveBeenCalled();
-      }
-      expect(safe).toHaveBeenCalledTimes(mode === "cancel" ? 0 : 1);
-    },
-  );
+      expect(bot.stopDigging).not.toHaveBeenCalled();
+    }
+    expect(safe).toHaveBeenCalledTimes(mode === "cancel" || mode === "changed state" ? 0 : 1);
+  });
 
   it("accepts a resolved stopDigging thenable as the physical cancellation acknowledgement", async () => {
     const bot = new FakeBot();

@@ -195,6 +195,7 @@ describe("one owner-directed tree", () => {
         return { name, sky: 15, ground: name !== "air", clear: name === "air" };
       },
       campSafetySnapshot: () => world,
+      currentLoadedBlock: f.get,
       currentDroppedLogs: () => (live ? [item] : []),
       watchLogDrop: (p: Vec3) => {
         const valid = reason !== "unrelated" && (reason === "duplicate" || p.y === 69);
@@ -252,6 +253,181 @@ describe("one owner-directed tree", () => {
     ).toHaveLength(["collect", "unconfirmed"].includes(reason) ? 1 : 0);
     expect(result.status, result.reply).toBe(reason === "collect" ? "completed" : "stopped");
   });
+
+  it.each([
+    "collect",
+    "deny",
+    "moved",
+    "crowded",
+    "hostile after lower",
+    "persistent",
+    "wet",
+    "third",
+    "hidden upper",
+    "picked during grant",
+    "picked while settling",
+    "surplus while settling",
+    "upper replaced in preparation",
+    "lower flooded while aiming",
+    "grant withdrawn",
+    "one change left",
+  ] as const)(
+    "requires a separate bottom-up grant for two natural rim leaves: %s",
+    async (reason) => {
+      const f = setup({
+        maxToolCalls: 128,
+        maxBlockChanges: reason === "one change left" ? 7 : 14,
+        maxHorizontalTravel: 60,
+      });
+      f.tree(root, 6, "oak");
+      const upper = { ...offset(root, 4), z: root.z - 1 };
+      const lower = offset(upper, -1);
+      const leaf = "oak_leaves";
+      const natural = { persistent: false, distance: 1, waterlogged: false };
+      for (const p of [lower, upper]) f.put(p, leaf, natural);
+      if (reason === "third") f.put(offset(lower, -1), leaf, natural);
+      const { world } = f.mc;
+      Object.assign(world, {
+        health: 20,
+        food: 20,
+        nearbyHostiles: [],
+        weather: "clear",
+        timeOfDay: 3500,
+        worldSpawn: f.safety.spawn,
+        botPosition: { x: 4.5, y: 64, z: 0.5 },
+        ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+        inventorySummary: [],
+      });
+      f.safety.owner = world.ownerPosition!;
+      // Tangent on one axis, positive overlap only on the other.
+      const position = { x: root.x + 0.875, y: upper.y + 1, z: root.z + 0.08 };
+      const item = { id: 43, position };
+      let live = false;
+      let got = false;
+      const collect = () => {
+        live = false;
+        got = true;
+        world.inventorySummary.push({ name: "oak_log", count: 1 });
+      };
+      Object.assign(f.mc, {
+        journeyCell: (p: Vec3) => {
+          const name = f.get(p)?.name ?? (p.y === root.y - 1 ? "dirt" : "air");
+          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+        },
+        campSafetySnapshot: () => world,
+        currentLoadedBlock: f.get,
+        currentDroppedLogs: () => (live ? [item] : []),
+        watchLogDrop: (p: Vec3) => {
+          const valid = p.y === root.y + 5;
+          return {
+            matches: (id: number) => {
+              if (!valid || id !== item.id || !live) return false;
+              if (reason === "picked while settling" || reason === "surplus while settling")
+                queueMicrotask(() => {
+                  if (!live) return;
+                  collect();
+                  if (reason === "surplus while settling")
+                    world.inventorySummary.push({ name: "oak_log", count: 1 });
+                });
+              return true;
+            },
+            liveDrop: () => (valid && live ? item : undefined),
+            collected: (id: number) => valid && id === item.id && got,
+            removed: () => {},
+            dispose: () => {},
+          };
+        },
+      });
+      f.see.mockImplementation((p) =>
+        sameCell(p, upper)
+          ? reason !== "hidden upper" && f.get(lower)?.name === "air"
+          : p.y <= root.y + 1 || Math.floor(world.botPosition.x) === root.x,
+      );
+      const original = f.dig.getMockImplementation()!;
+      const order: string[] = [];
+      f.dig.mockImplementation(async (p, n, s, _tool?: string, canStart?: () => boolean) => {
+        if (n === leaf) {
+          if (reason === "lower flooded while aiming")
+            f.put(lower, leaf, { ...natural, waterlogged: true });
+          if (canStart && !canStart()) throw new Error("changed before swing");
+          order.push("dig");
+          f.put(p, "air");
+          if (sameCell(p, upper)) collect();
+          if (reason === "hostile after lower")
+            world.nearbyHostiles = [
+              { entityId: 91, kind: "skeleton", position: world.botPosition },
+            ];
+        } else if (p.y === root.y + 5) {
+          f.put(p, "air");
+          live = true;
+          f.put(lower, leaf, { ...natural, distance: 7, persistent: reason === "persistent" });
+          f.put(upper, leaf, { ...natural, distance: 7, waterlogged: reason === "wet" });
+        } else await original(p, n, s);
+      });
+      const grants: unknown[] = [];
+      const result = await runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+          stillApproved: async () => reason !== "grant withdrawn" || !order.includes("grant"),
+          safetyContextProvider: async () => {
+            if (reason === "upper replaced in preparation" && order.includes("grant"))
+              f.put(upper, leaf, { ...natural, persistent: true });
+            return f.ctx.safetyContextProvider();
+          },
+        },
+        async (targets) => {
+          grants.push(targets);
+          if (targets[0]?.blockName === leaf) {
+            order.push("grant");
+            if (reason === "deny") return "denied";
+            if (reason === "moved") position.z += 0.03;
+            if (reason === "crowded")
+              world.nearbyEntities = [{ id: 92, kind: "player", position: world.botPosition }];
+            if (reason === "picked during grant") collect();
+          }
+          return "allowed";
+        },
+      );
+      const expected =
+        reason === "collect"
+          ? [lower, upper]
+          : ["hidden upper", "hostile after lower"].includes(reason)
+            ? [lower]
+            : [];
+      const eligible = ![
+        "wet",
+        "persistent",
+        "third",
+        "picked while settling",
+        "surplus while settling",
+        "one change left",
+      ].includes(reason);
+      expect(grants, result.reply).toHaveLength(eligible ? 2 : 1);
+      if (eligible)
+        expect(grants[1]).toEqual(
+          [lower, upper].map((position) => ({ position, blockName: leaf })),
+        );
+      expect(order).toEqual(eligible ? ["grant", ...expected.map(() => "dig")] : []);
+      expect(f.dig.mock.calls.filter(([, n]) => n === "oak_log")).toHaveLength(6);
+      // Aiming enters the adapter. The veto must still precede the actual swing.
+      const attempted = reason === "lower flooded while aiming" ? [lower] : expected;
+      expect(f.dig.mock.calls.filter(([, n]) => n === leaf).map(([p]) => p)).toEqual(attempted);
+      if (reason === "lower flooded while aiming") {
+        expect(f.get(lower)?.name).toBe(leaf);
+        expect(f.get(lower)?.properties.waterlogged).toBe(true);
+        expect(f.get(upper)?.name).toBe(leaf);
+      }
+      expect(f.ctx.taskController.budgetSnapshot().toolCalls).toBeLessThanOrEqual(128);
+      const completed = ["collect", "picked during grant", "picked while settling"].includes(
+        reason,
+      );
+      if (reason === "surplus while settling") expect(result.reply).toContain("背包");
+      if (reason === "one change left") expect(result.reply).toContain("额度");
+      expect(result.status, result.reply).toBe(completed ? "completed" : "stopped");
+    },
+  );
   it.each([
     command,
     "帮我砍一棵我旁边的树",

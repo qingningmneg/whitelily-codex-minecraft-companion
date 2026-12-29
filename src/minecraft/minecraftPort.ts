@@ -130,6 +130,8 @@ export interface MinecraftPort {
   awaitViewStop?(): Promise<boolean>;
   findBlock(blockName: string, maxDistance: number): Promise<Vec3 | null>;
   inspectBlock(position: Vec3): Promise<InspectedBlock | null>;
+  /** Loaded state for a synchronous veto, never a substitute for the original inspection. */
+  currentLoadedBlock?(position: Vec3): InspectedBlock | null;
   findBlocks(query: BlockSearchQuery): Promise<BlockSearchResult>;
   /** Loaded ore within the local survey radius. No visibility or permission implied. */
   nearbyOreBlocks?(): readonly InspectedBlock[];
@@ -180,7 +182,7 @@ export interface MinecraftPort {
     expectedBlockName: string,
     signal: AbortSignal,
     approvedPickaxe?: string,
-    campStartSafe?: () => boolean,
+    swingStartSafe?: () => boolean,
   ): Promise<void>;
   placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void>;
   /** Wake a placement recheck only. Both outcomes require a fresh full snapshot. */

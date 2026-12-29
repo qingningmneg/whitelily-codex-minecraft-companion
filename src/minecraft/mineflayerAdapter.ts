@@ -1366,6 +1366,10 @@ export class MineflayerAdapter implements MinecraftPort {
   }
 
   async inspectBlock(position: Vec3): Promise<InspectedBlock | null> {
+    return this.currentLoadedBlock(position);
+  }
+
+  currentLoadedBlock(position: Vec3): InspectedBlock | null {
     const block = this.requireBot().blockAt(minecraftVec3(position));
     return block ? createInspectedBlock(block) : null;
   }
@@ -2447,7 +2451,7 @@ export class MineflayerAdapter implements MinecraftPort {
     expectedBlockName: string,
     signal: AbortSignal,
     approvedPickaxe?: string,
-    campStartSafe?: () => boolean,
+    swingStartSafe?: () => boolean,
   ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
@@ -2461,7 +2465,7 @@ export class MineflayerAdapter implements MinecraftPort {
     if (!block || block.name !== name) {
       throw new Error("block at position does not match expected block name");
     }
-    if (name === "oak_log" && campStartSafe) {
+    if ((name === "oak_log" || name.endsWith("_leaves")) && swingStartSafe) {
       const { world, _client: client } = bot;
       const dimension = bot.game.dimension;
       const stateId = block.stateId;
@@ -2480,7 +2484,7 @@ export class MineflayerAdapter implements MinecraftPort {
           !sameCell(current.position, pos) ||
           !bot.canDigBlock(current) ||
           bot.targetDigBlock ||
-          !campStartSafe()
+          !swingStartSafe()
         )
           throw abortError();
         this.assertActive(session, signal);

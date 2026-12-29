@@ -670,7 +670,9 @@ export async function runOwnerLogging(
       throw new Stop(
         action.kind === "move_to"
           ? "我没能安全走到树旁，先停下了。"
-          : "这次砍树没有核实，我先不重复操作。",
+          : action.blockName.endsWith("_leaves") && beforeDispatch
+            ? "转向这格树叶后没能确认清叶成功，已停止回收原木。"
+            : "这次砍树没有核实，我先不重复操作。",
       );
     if (kit && action.kind === "dig_block") {
       kit.usedOne();
@@ -1699,9 +1701,8 @@ export async function runOwnerLogging(
         // A falling log sometimes lands on the adjacent spruce canopy. Require
         // a new, stationary entity and a continuous column of verified leaves.
         const visible = drops();
-        // The original centre-cell test cannot see a rim contact. Resolve
-        // only one witnessed log over the cleared trunk, with air directly
-        // underneath it and no other leaf below the proposed cut.
+        // A single item over the cleared trunk can overlap the edge of
+        // a neighbouring leaf. Only clear a column seen before felling.
         if (site && removed - picked === 1 && previous && enough(16, 1)) {
           const candidates = visible.filter(
             (d) =>
@@ -1716,7 +1717,14 @@ export async function runOwnerLogging(
           if (item && support && witness && mc.campSafetySnapshot) {
             const leafName = name.replace(/_log$/u, "_leaves");
             const rest = { ...item.position };
-            const supported = () => {
+            const below = up(support, -1);
+            const lower = crown.find((p) => sameCell(p, below));
+            // A second leaf can block the line of sight to the support.
+            // Freeze the two targets before asking. Never extend this grant.
+            const column =
+              lower && mc.journeyCell?.(lower)?.name === leafName ? [lower, support] : [support];
+            const open = (p: Vec3) => air.has(mc.journeyCell?.(p)?.name ?? "");
+            const supported = (target: Vec3) => {
               const d = witness.liveDrop?.();
               return (
                 !!d &&
@@ -1724,23 +1732,28 @@ export async function runOwnerLogging(
                 witness.matches(item.id) &&
                 distance(d.position, rest) < 0.01 &&
                 stemEdgeSupport(root, d.position, crown) === support &&
-                mc.journeyCell?.(support)?.name === leafName &&
-                air.has(mc.journeyCell?.({ ...root, y: support.y })?.name ?? "") &&
-                air.has(mc.journeyCell?.(up(support, -1))?.name ?? "") &&
-                !!mc.canSeeTarget?.(support)
+                column.every((p) => {
+                  if (!open({ ...root, y: p.y })) return false;
+                  if (p.y < target.y) return open(p);
+                  const leaf = mc.currentLoadedBlock?.(p);
+                  return !!leaf && sameCell(leaf.position, p) && canopyLeaf(leaf, name);
+                }) &&
+                open(up(column[0]!, -1)) &&
+                !!mc.canSeeTarget?.(target)
               );
             };
-            const safe = () => {
+            const safe = (target: Vec3) => {
               const fresh = mc.campSafetySnapshot?.(ctx.ownerUsername);
               return (
                 !!fresh?.ownerPosition &&
                 live() &&
-                supported() &&
+                supported(target) &&
                 sameCell(walkingCell(mc, fresh.botPosition), root) &&
                 fresh.health === 20 &&
                 fresh.weather === "clear" &&
                 !loadedHostileWithin(fresh, fresh.botPosition, 24) &&
                 !loadedHostileWithin(fresh, fresh.ownerPosition, 18) &&
+                !column.some((p) => loadedHostileWithin(fresh, center(p), 24)) &&
                 stock(fresh, name) === before + removed - 1 &&
                 !unsafeCut(fresh, root) &&
                 horizontal(fresh.ownerPosition, root) >= 4 &&
@@ -1752,33 +1765,50 @@ export async function runOwnerLogging(
                 )
               );
             };
+            const checkColumn = async (target: Vec3) => {
+              if (!safe(target)) return false;
+              for (const p of column) {
+                if (p.y >= target.y && !canopyLeaf(await inspect(p), name)) return false;
+              }
+              return safe(target);
+            };
             await delay(200, undefined, { signal });
             confirmPickup(await snapshot());
-            if (picked < removed && safe() && canopyLeaf(await inspect(support), name) && safe()) {
-              requireUses(1);
-              await approve([{ position: support, blockName: leafName }]);
+            if (picked < removed && column.length === 2 && !enough(26, 2))
+              throw new Stop("原木卡在两层树叶上，本段剩余额度不足以清开两格并核对拾取。");
+            if (picked < removed) {
+              if (!open(up(column[0]!, -1)))
+                throw new Stop("原木下方没有核实到空格，我不会继续往下清叶。");
+              if (!(await checkColumn(column[0]!)))
+                throw new Stop("原木卡在树叶边缘，无法确认天然树叶、视线和安全落点，已暂停清叶。");
+              requireUses(column.length);
+              await approve(column.map((position) => ({ position, blockName: leafName })));
               confirmPickup(await snapshot());
-              if (picked < removed) {
-                if (!safe() || !canopyLeaf(await inspect(support), name) || !safe())
-                  throw new Stop("原木或承托它的树叶已变化，我不会清理其他树叶。");
+              for (const target of column) {
+                if (picked >= removed) break;
+                if (!mc.canSeeTarget?.(target))
+                  throw new Stop("看不到接下来要清的那格树叶，我已停止清叶。");
+                if (!(await checkColumn(target)))
+                  throw new Stop("原木位置、树叶或周围安全条件已变化，我已停止清叶。");
+                const permitted = () => safe(target);
                 await act(
                   world,
-                  { kind: "dig_block", position: support, blockName: leafName },
+                  { kind: "dig_block", position: target, blockName: leafName },
                   undefined,
                   root,
-                  safe,
-                  safe,
+                  permitted,
+                  permitted,
                 );
-                if (!air.has((await inspect(support)).name)) throw new Stop(changed);
+                if (!air.has((await inspect(target)).name)) throw new Stop(changed);
                 ++cleared;
                 confirmPickup(await snapshot());
-                await waitForPickup(removed);
-                if (!witness.collected(item.id) || picked !== removed)
-                  throw new Stop("树叶已清开，但还没同时核实这根原木的拾取记录和背包增量。");
               }
+              await waitForPickup(removed);
             }
-            if (picked < removed)
-              throw new Stop("原木卡在树叶边缘，未能核实安全落点，我没有继续清叶。");
+            // Include passive pickups during both observation and confirmation.
+            // picked is capped at removed, so check the uncapped inventory too.
+            if (picked !== removed || stock(world, name) !== before + removed)
+              throw new Stop("背包里的原木增量和这棵树砍下的数量不一致，已暂停回收。");
             if (!witness.collected(item.id))
               throw new Stop("背包数量变了，但没能核实树叶边缘这根原木的拾取记录。");
           }
