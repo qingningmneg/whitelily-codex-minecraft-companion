@@ -6256,19 +6256,21 @@ function englishFollowUp(
     !/\b(?:if|whether|how|why|imagine|suppose|have to|tell me|explain)\b/iu.test(utterance)
       ? blockColours(utterance)
       : [];
+  const diagonalSummary =
+    directPlacement && /\bdiagonal\b.*\bline\b/iu.test(utterance)
+      ? discussion?.choiceSummary(input.profile.language === "en")
+      : undefined;
+  const placementSpan =
+    diagonalSummary && /斜向|diagonally/iu.test(diagonalSummary) && !/[?？]/u.test(diagonalSummary)
+      ? diagonalSummary
+      : undefined;
   const supplyQuestion = (purpose: "gather" | "place") => {
     const en = input.profile.language === "en";
     if (directPlacement) {
       if (purpose !== "place") return;
-      const span = /\bdiagonal\b.*\bline\b/iu.test(utterance)
-        ? discussion?.choiceSummary(en)
-        : undefined;
       const subject =
-        span && /斜向|diagonally/iu.test(span) && !/[?？]/u.test(span)
-          ? span
-          : en
-            ? "You mentioned " + directPlacement + "."
-            : "你提到的是" + directPlacement + "。";
+        placementSpan ??
+        (en ? "You mentioned " + directPlacement + "." : "你提到的是" + directPlacement + "。");
       const question = subject + (en ? " " + materialQuestions.en : materialQuestions.zh);
       if (publicSpeech.safeParse(question).success)
         return JSON.stringify({ kind: "clarify", question });
@@ -7925,6 +7927,24 @@ function englishFollowUp(
         (raw.data.kind === "chat" && multipleDesignColours(raw.data.reply)));
     if (linked && raw?.success && raw.data.kind === "chat")
       rejectedLayout = !checkLinks(raw.data.links, raw.data.reply);
+    // A partial layout can answer a question about the two endpoints.
+    // A construction question or a proposal to act still needs the stock check.
+    const answeringCorners =
+      placementSpan &&
+      input.followsClarification &&
+      priorPlacement?.role === "owner" &&
+      recent.at(-3)?.role !== "owner" &&
+      raw?.success &&
+      raw.data.kind === "layout" &&
+      lastQuestion &&
+      /^(?:(?:你说的|你指的|指的)?(?:是)?哪(?:一组|两个|两处|一对|几(?:个)?)?(?:角|角点|端点)|(?:which|what) (?:two |pair of )?(?:corners|endpoints)(?: do you mean)?)[?？]$/iu.test(
+        lastQuestion.trim(),
+      );
+    // A delegated rise already checks the selected edge or refusal below.
+    const checkPlacement =
+      directPlacement &&
+      (!delegation?.rise || (raw?.success && raw.data.kind === "supplies")) &&
+      !answeringCorners;
     if (!directPlacement && raw?.success && raw.data.kind === "supplies") {
       const missing = supplyQuestion(raw.data.purpose);
       if (missing) return missing;
@@ -7949,7 +7969,7 @@ function englishFollowUp(
     if (
       supplyKind &&
       ((missingStock.length && ["chat", "layout", "clarify"].includes(supplyKind)) ||
-        (directPlacement &&
+        (checkPlacement &&
           ["chat", "layout", "clarify", "review", "supplies"].includes(supplyKind)))
     ) {
       checkedSupplies = true;
