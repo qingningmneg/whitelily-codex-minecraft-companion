@@ -9075,7 +9075,9 @@ function englishFollowUp(
             glossary.correction ||
             glossary.restatement ||
             glossary.statementOnly ||
-            sightClaim ||
+            // Discard the draft's analogy. The owner alone supplies the design
+            // question, which still passes the normal visual-claim checks.
+            claimsSight(original) ||
             unsupported ||
             seeksAdvice
           )

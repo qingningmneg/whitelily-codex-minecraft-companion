@@ -259,6 +259,36 @@ it.each([
   },
 );
 
+it.each([
+  ["蓝色方块在地面，看起来像一个字母。", true],
+  ["我看到蓝色方块在地面，看起来像一个字母。", false],
+] as const)("checks the owner's floor design after discarding %s", async (description, recover) => {
+  const message =
+    "On the floor, six more blue blocks to the left of the bottom block, forming a 'V'.";
+  const { result, prompts } = await checkPosition(
+    message,
+    upright,
+    {
+      subject: "six more blue blocks",
+      description,
+      links: { subject: [["blue blocks"], ["蓝色方块"]] },
+    },
+    [
+      { topic: "墙", basis: "plan", kind: "chat", reply: "粉色方块在墙上方。" },
+      { question: "蓝色方块在墙的右边吗？" },
+    ],
+  );
+  expect(prompts).toHaveLength(3);
+  const text = result.question ?? result.reply;
+  expect(text).not.toMatch(/我看到|看起来|粉色|墙|右边|上方|已经|我会/u);
+  if (recover) {
+    expect(result.kind).toBe("clarify");
+    expect(text).toMatch(/地面.*底部方块.*左侧.*(?:6|六)\s*个蓝色方块.*V/u);
+  } else {
+    expect(text).not.toMatch(/再加|底部方块/u);
+  }
+});
+
 it("answers coverage and keeps the plan without projecting or placing a post", async () => {
   const history = [...postPlan, [coverageQuery, "长边上有一个柱子朝外，覆盖范围还没定。"]];
   for (const draft of ["好的，保持原方案。", "我会向外放五格。", "柱子占满整条长边。"]) {
