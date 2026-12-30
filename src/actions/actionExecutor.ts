@@ -34,6 +34,8 @@ export interface AttributedActionResult {
 }
 
 export interface ActionDispatchFence {
+  /** Local stack preference only. Never part of a model action or confirmation. */
+  readonly housePlanks?: true;
   /** Supplied only by the local timber routines, never by the model or a queued proposal. */
   readonly timberInventory?: true;
   /** A fixed endpoint for a single, budgeted leg of local owner following. */
@@ -727,7 +729,14 @@ export class ActionExecutor {
                 undefined,
                 () => isLive() && applicable() && safe(),
               );
-            } else await this.dispatch(job.action, signal, job.corridor);
+            } else {
+              await this.dispatch(
+                job.action,
+                signal,
+                job.corridor,
+                job.dispatchFence?.housePlanks === true && !!job.dispatchFence.roadStillSafe,
+              );
+            }
             if (job.action.kind === "say") {
               try {
                 if (isLive()) this.onSay(job.action.message);
@@ -937,6 +946,7 @@ export class ActionExecutor {
     action: Exclude<GameAction, { kind: "consume_item" | "transfer_item" }>,
     signal: AbortSignal,
     corridor?: readonly Vec3[],
+    housePlanks = false,
   ): Promise<void> {
     if (signal.aborted) throw this.abortError();
     switch (action.kind) {
@@ -960,7 +970,9 @@ export class ActionExecutor {
         await this.minecraft.digBlock(action.position, action.blockName, signal);
         return;
       case "place_block":
-        await this.minecraft.placeBlock(action.position, action.blockName, signal);
+        if (housePlanks && action.blockName === "oak_planks")
+          await this.minecraft.placeBlock(action.position, action.blockName, signal, "house");
+        else await this.minecraft.placeBlock(action.position, action.blockName, signal);
         return;
       case "craft_item":
         await this.minecraft.craftItem(action.itemName, action.count, signal);

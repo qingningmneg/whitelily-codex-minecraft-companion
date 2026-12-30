@@ -3,6 +3,11 @@ import { validateBlockPlan } from "../actions/blockPlanValidator.js";
 import { survivalPriority } from "../autonomy/survival.js";
 import type { GameAction, Vec3, WorldSnapshot } from "../domain/types.js";
 import {
+  HOUSE_FREE_SLOT_REQUIRED,
+  HOUSE_INVENTORY_CHANGED,
+  HOUSE_PLAIN_PLANKS_REQUIRED,
+} from "../minecraft/minecraftPort.js";
+import {
   horizontal,
   pathCharge,
   sameCell,
@@ -803,10 +808,29 @@ export async function runHouseConstruction(
           {
             isLive: () => moving && live(),
             roadStillSafe: valid,
+            ...(action.kind === "place_block" && action.blockName === "oak_planks"
+              ? { housePlanks: true as const }
+              : {}),
             ...(corridor ? { corridor } : {}),
           },
         );
         check();
+        if (
+          result.status === "failed" &&
+          action.kind === "place_block" &&
+          action.blockName === "oak_planks"
+        ) {
+          switch (result.reason) {
+            case "Error: " + HOUSE_FREE_SLOT_REQUIRED:
+              throw new Pause("快捷栏已满，换木板时可能混入特殊木板。请腾出一格快捷栏再继续。");
+            case "Error: " + HOUSE_PLAIN_PLANKS_REQUIRED:
+              throw new Pause(
+                "没找到能安全使用的普通橡木板。请把未改名、没有附加属性的橡木板放到快捷栏。",
+              );
+            case "Error: " + HOUSE_INVENTORY_CHANGED:
+              throw new Pause("拿木板时背包状态有变化。请关掉容器，检查手上的木板后再继续。");
+          }
+        }
         if (result.status !== "completed")
           throw new Pause(
             result.status === "confirmation_required"

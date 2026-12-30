@@ -3074,21 +3074,30 @@ export function spatialReplyReview(input: OwnerIntentContext) {
       : perspective.startsWith("away")
         ? "远离你"
         : "朝你";
-    const ref = lateral ? "你面朝的方向为准的" + label + "侧" : "从参照物" + label + "的方向";
+    const ref = lateral ? "以你面朝的方向为准的" + label + "侧" : label + "的方向";
+    const away =
+      /(?:背离|远离)(?:你|您|主人|玩家)|离[你您]更远|\baway from (?:you|your (?:position|location))\b/iu;
+    const toward =
+      /(?:朝|向)(?:着)?(?:你|您|主人|玩家)|\btowards? (?:you|your (?:position|location))\b/iu;
     const check = lateral
       ? label === "左"
-        ? /左|left/iu
-        : /右|right/iu
+        ? /左|\bleft\b/iu
+        : /右|\bright\b/iu
       : label === "远离你"
-        ? /(?:背离|远离)(?:你|您|主人|玩家)|离[你您]更远|away from you/iu
-        : /(?:朝|向)(?:着)?(?:你|您|主人|玩家)|towards? you/iu;
+        ? away
+        : toward;
     return {
       guide:
         "玩家在试探一种参照系 " +
         ref +
-        "。原先方块自身的方向和玩家视角不能直接划等号。只用一个是非问句请玩家确认是否采用新参照系，保留已说的位移，不承认看见实物，不谈材料，不选定方向。",
+        "。原先方块自身的方向和玩家视角不能直接划等号。保留方案里的参照方块或位置作为起点，不能从你自己所在的位置或方向出发。只用一个是非问句请玩家确认是否采用新参照系，保留已说的位移，不承认看见实物，不谈材料，不选定方向。",
       accepts: (s: string) =>
         check.test(s) &&
+        (lateral || !(away.test(s) && toward.test(s))) &&
+        // A speaker can mention a block without being the origin of the offset.
+        !/(?:从|由|自|以)\s*(?:我|白百合)(?:自己)?(?:的?(?:方向|位置|方位|角度|视角|所在|站的(?:地方|位置)|[这那]边|这里|这儿|身边|脚下)|起(?:点|步)?|出发|开始|为起点|向|朝|往|[，,])|\b(?:from|at)\s+(?:me\b|my (?:own )?(?:position|location|direction|side|spot|viewpoint|perspective)\b|where i(?:['’]m| am| stand)\b)/iu.test(
+          s,
+        ) &&
         !/(?:远离|背离|朝|向|靠近)(?:着)?(?:我|白百合)|离我更远|(?:以|按)我(?:的|面朝|当前)|我(?:的)?[左右](?:侧|边)|\b(?:my (?:left|right)|away from me|towards? me)\b/iu.test(
           s,
         ) &&
@@ -3099,12 +3108,16 @@ export function spatialReplyReview(input: OwnerIntentContext) {
           s,
         ),
       fallback: en
-        ? "Should the design use the direction " +
-          perspective.replace("my ", "your ").replace("me", "you") +
-          "?"
+        ? lateral
+          ? "Should the offset be to your " +
+            (label === "左" ? "left" : "right") +
+            " based on the direction you’re facing?"
+          : "Should it extend from the reference block " + perspective.replace("me", "you") + "?"
         : lateral
           ? "这段偏移要按你面朝的方向，取你的" + label + "侧吗？"
-          : "设计里要从参照方块往" + label + "的方向延伸吗？",
+          : "设计里，是从参照方块" +
+            (label === "朝你" ? "朝你这边" : "向远离你的方向") +
+            "延伸吗？",
     };
   }
   // A geometric vertex does not determine an elevation. Only an explicit
@@ -8945,12 +8958,13 @@ function englishFollowUp(
                         ...roleEvidence,
                         ...(evidence?.guide ?? []),
                         "上次引文核对未通过。" + linkIssue,
-                        'links 必须是单个对象，不能套数组。格式 "links":{"subject":["原文","译文"],"relation":["原文","译文"],"anchor":["原文","译文"],"quantity":["原文","译文"],"changed":"更正字段名"}。替换全部占位词，无参照或用量时对应项填 null。reply 和各词对右侧必须用设置语言。',
-                        "用 " +
-                          quote(input.profile.language) +
-                          " 回复。只输出 JSON，依次填 topic、basis 固定为 plan、kind 固定为 chat、reply、links。changed 填实际更正项，对应左侧必须逐字来自 ownerMessage。",
+                        'links 必须是单个对象，不能套数组。无明确主体用量时格式为 "links":{"subject":["原文","译文"],"relation":["原文","译文"],"anchor":["原文","译文"],"quantity":null,"changed":"更正字段名"}。替换全部占位词。无参照时 anchor 也填单个 null。只有明确的主体用量才把 quantity 改为数词对，不引用距离或其他部件的数量。',
+                        "只输出 JSON，依次填 topic、basis 固定为 plan、kind 固定为 chat、reply、links。changed 填实际更正项，对应左侧必须逐字来自 ownerMessage。",
                         quote({ earlierOwnerMessages: ownerEvidence.slice(0, -1) }),
                         quote({ ownerMessage: input.ownerMessage }),
+                        "reply 和各词对右侧必须用设置语言" +
+                          (input.profile.language === "en" ? "英语" : "简体中文") +
+                          "。先写 reply，再逐字摘取其中的连续片段填右侧。左侧保留主人原文。",
                       ].join("\n"),
                     ),
                   ),

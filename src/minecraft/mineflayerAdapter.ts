@@ -38,6 +38,9 @@ import {
 } from "./mineflayerObservation.js";
 import {
   FOOD_FISH_ATTACK_REACH,
+  HOUSE_FREE_SLOT_REQUIRED,
+  HOUSE_INVENTORY_CHANGED,
+  HOUSE_PLAIN_PLANKS_REQUIRED,
   ORE_SURVEY_RADIUS,
   type BlockSearchQuery,
   type BlockSearchResult,
@@ -633,6 +636,57 @@ function hasSafeDryFoodFishPath(bot: Bot, standing: DryStandingPosition): boolea
   } catch {
     return false;
   }
+}
+
+type HouseStack = NonNullable<Bot["heldItem"]>;
+
+function housePlanks(bot: Bot, id: number) {
+  const bag = bot.inventory;
+  const selected = bot.quickBarSlot;
+  if (
+    bot.currentWindow ||
+    bag.selectedItem ||
+    bag.inventoryStart !== 9 ||
+    bag.inventoryEnd !== 45 ||
+    bag.hotbarStart !== 36 ||
+    !Number.isInteger(selected) ||
+    selected < 0 ||
+    selected > 8 ||
+    bag.slots[36 + selected] !== bot.heldItem
+  )
+    throw new Error(HOUSE_INVENTORY_CHANGED);
+  let hand: HouseStack | undefined;
+  let hot: HouseStack | undefined;
+  let main: HouseStack | undefined;
+  let special = false;
+  let specialHot = false;
+  for (const stack of bag.items()) {
+    if (stack.name !== "oak_planks") continue;
+    const slot = stack.slot;
+    if (!Number.isInteger(slot) || slot < 9 || slot >= 45 || bag.slots[slot] !== stack)
+      throw new Error(HOUSE_INVENTORY_CHANGED);
+    if (
+      stack.type !== id ||
+      stack.stackId !== null ||
+      stack.stackSize !== 64 ||
+      stack.count > 64 ||
+      !isPlainStack(stack)
+    ) {
+      special = true;
+      if (slot >= 36) specialHot = true;
+      continue;
+    }
+    if (slot === 36 + selected) hand = stack;
+    else if (slot >= 36) hot ??= stack;
+    else if (!main || stack.count > main.count) main = stack;
+  }
+  if (hand || hot) return hand ?? hot;
+  if (!main && special) throw new Error(HOUSE_PLAIN_PLANKS_REQUIRED);
+  // Mineflayer uses an empty slot first. Only a full bar risks silently
+  // merging into a component-bearing stack during automatic replacement.
+  if (main && specialHot && !bag.slots.slice(36, 45).includes(null))
+    throw new Error(HOUSE_FREE_SLOT_REQUIRED);
+  return main;
 }
 
 function inventoryCounts(bot: Bot): Map<string, number> {
@@ -2698,19 +2752,29 @@ export class MineflayerAdapter implements MinecraftPort {
     });
   }
 
-  async placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void> {
+  async placeBlock(
+    position: Vec3,
+    blockName: string,
+    signal: AbortSignal,
+    placement?: "house",
+  ): Promise<void> {
     this.assertNotAborted(signal);
     this.assertSafeAction({ kind: "place_block", position, blockName });
     const session = this.requireSession();
     const bot = session.bot;
     this.requireBlock(bot, blockName);
     const item = this.requireItem(bot, blockName);
-    const held = bot.inventory.items().find((candidate) => candidate.name === item.name);
+    const house = placement === "house" && blockName === "oak_planks" && bot.version === "1.21.5";
+    const held = house
+      ? housePlanks(bot, item.id)
+      : bot.inventory.items().find((candidate) => candidate.name === item.name);
     if (!held) throw new Error(`missing ${blockName} in inventory`);
     placementSupport(bot, position);
     await this.abortable(signal, session, "fence", async () => {
       await bot.equip(held, "hand");
       this.assertActive(session, signal);
+      if (house && (!bot.heldItem || housePlanks(bot, item.id) !== bot.heldItem))
+        throw new Error(HOUSE_INVENTORY_CHANGED);
       const { reference, face } = placementSupport(bot, position);
       try {
         await bot.placeBlock(reference, face);

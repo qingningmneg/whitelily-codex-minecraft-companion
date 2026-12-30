@@ -10809,6 +10809,148 @@ describe("MineflayerAdapter", () => {
     },
   );
 
+  describe("approved house plank selection", () => {
+    const target = { x: 1, y: 64, z: 1 };
+    const plank = (slot: number, count = 1) => ({
+      slot,
+      count,
+      type: 5,
+      name: "oak_planks",
+      metadata: 0,
+      stackSize: 64,
+      stackId: null,
+      nbt: null,
+      components: [],
+      removedComponents: [],
+      componentMap: new Map(),
+    });
+
+    async function setup(items: ReturnType<typeof plank>[]) {
+      const bot = new FakeBot();
+      const entry = { id: 5, name: "oak_planks" };
+      Object.assign(bot.registry.itemsByName, { oak_planks: entry });
+      Object.assign(bot.registry.blocksByName, { oak_planks: entry });
+      bot.blockAt.mockImplementation((value) => {
+        const at = value as typeof target;
+        return at.x === 1 && at.y === 63 && at.z === 1
+          ? { name: "dirt", position: at, boundingBox: "block" }
+          : { name: "air", position: at, boundingBox: "empty" };
+      });
+      createBot.mockReturnValue(bot);
+      const adapter = createOwnedAdapter(config());
+      const connecting = adapter.connect();
+      await flush();
+      bot.emit("spawn");
+      await connecting;
+      const slots = Array<FakeItem | null>(46).fill(null);
+      for (const item of items) slots[item.slot] = item;
+      Object.assign(bot.inventory, {
+        inventoryStart: 9,
+        inventoryEnd: 45,
+        hotbarStart: 36,
+        selectedItem: null,
+        slots,
+      });
+      Object.assign(bot, { version: "1.21.5", quickBarSlot: 2 });
+      bot.inventoryItems = items;
+      bot.heldItem = slots[38] ?? null;
+      bot.equip.mockImplementation(async (value) => {
+        const stack = value as ReturnType<typeof plank>;
+        if (stack.slot < 36) {
+          slots[stack.slot] = null;
+          stack.slot = 36;
+          slots[36] = stack;
+        }
+        Object.assign(bot, { quickBarSlot: stack.slot - 36 });
+        bot.heldItem = stack;
+      });
+      const place = (scope?: "house") =>
+        adapter.placeBlock(target, "oak_planks", new AbortController().signal, scope);
+      return { bot, adapter, place, slots };
+    }
+
+    it.each([
+      ["held", [plank(9, 64), plank(36), plank(38)], 2],
+      ["hotbar", [plank(9, 64), plank(44)], 1],
+      ["largest reserve", [plank(9), plank(35, 63)], 1],
+    ] as const)("keeps one equip and one placement for %s", async (_, stacks, index) => {
+      const { bot, adapter, place } = await setup([...stacks]);
+      await place("house");
+      expect(bot.equip).toHaveBeenCalledExactlyOnceWith(stacks[index], "hand");
+      expect(bot.placeBlock).toHaveBeenCalledTimes(1);
+      await adapter.disconnect();
+    });
+
+    it("keeps first-match selection for ordinary non-house actions", async () => {
+      const first = plank(9);
+      const { bot, adapter, place } = await setup([first, plank(38)]);
+      await place();
+      expect(bot.equip).toHaveBeenCalledExactlyOnceWith(first, "hand");
+      await adapter.disconnect();
+    });
+
+    it.each([
+      { customName: "Keepsake" },
+      { stackId: 1 },
+      { nbt: {} },
+      { metadata: 1 },
+      { components: [{}] },
+      { removedComponents: [1] },
+      { componentMap: new Map([["custom_name", 1]]) },
+      { components: undefined },
+      { type: 6 },
+      { count: 0 },
+    ])("skips nonstandard held planks %j", async (extra) => {
+      const spare = plank(36);
+      const special = Object.assign(plank(38), extra);
+      const { bot, adapter, place } = await setup([spare, special]);
+      await place("house");
+      expect(bot.equip).toHaveBeenCalledExactlyOnceWith(spare, "hand");
+      await adapter.disconnect();
+    });
+
+    it("uses an empty hotbar slot beside a named stack", async () => {
+      const main = plank(9);
+      const named = Object.assign(plank(38), { customName: "Keepsake" });
+      const { bot, adapter, place, slots } = await setup([main, named]);
+      await place("house");
+      expect(bot.equip).toHaveBeenCalledExactlyOnceWith(main, "hand");
+      expect(slots[38]).toBe(named);
+      await adapter.disconnect();
+    });
+
+    it("does not report named planks as missing", async () => {
+      const { bot, adapter, place } = await setup([
+        Object.assign(plank(9), { customName: "Keepsake" }),
+      ]);
+      await expect(place("house")).rejects.toThrow("HOUSE_PLAIN_PLANKS_REQUIRED");
+      expect(bot.equip).not.toHaveBeenCalled();
+      await adapter.disconnect();
+    });
+
+    it("stops before an SDK reserve swap into a special full hotbar", async () => {
+      const bar = Array.from({ length: 9 }, (_, index) =>
+        Object.assign(plank(36 + index), { metadata: 1 }),
+      );
+      const { bot, adapter, place } = await setup([plank(9), ...bar]);
+      await expect(place("house")).rejects.toThrow("HOUSE_FREE_SLOT_REQUIRED");
+      expect(bot.equip).not.toHaveBeenCalled();
+      expect(bot.placeBlock).not.toHaveBeenCalled();
+      await adapter.disconnect();
+    });
+
+    it("rechecks the held stack after equip", async () => {
+      const stack = plank(38);
+      const { bot, adapter, place } = await setup([stack]);
+      bot.equip.mockImplementationOnce(async () => {
+        stack.componentMap.set("custom_name", 1);
+      });
+      await expect(place("house")).rejects.toThrow();
+      expect(bot.placeBlock).not.toHaveBeenCalled();
+      await adapter.disconnect();
+    });
+  });
+
   it.each([
     ["below", { x: 1, y: 63, z: 1 }, { x: 0, y: 1, z: 0 }],
     ["west", { x: 0, y: 64, z: 1 }, { x: 1, y: 0, z: 0 }],

@@ -144,6 +144,20 @@ function setup(plan = house, landingOffsetX = 0) {
   };
 }
 
+it.each([
+  ["HOUSE_PLAIN_PLANKS_REQUIRED", "普通橡木板"],
+  ["HOUSE_FREE_SLOT_REQUIRED", "快捷栏"],
+  ["HOUSE_INVENTORY_CHANGED", "背包"],
+])("explains the specific plank selection pause for %s", async (reason, message) => {
+  const f = setup(unit);
+  f.place.mockRejectedValueOnce(new Error(reason));
+  const result = await f.run();
+  expect(result.status).toBe("stopped");
+  expect(result.reply).toContain(message);
+  expect(result.built).toBe(0);
+  expect(f.place).toHaveBeenCalledTimes(1);
+});
+
 it("prefers one checked straight leg when the nearer click loses reach off centre", async () => {
   const f = setup([{ x: 0, y: 4, z: 1, block: "oak_planks" }], 0.16);
   for (let y = 0; y <= 4; y++) f.put(point(0, y, 0), "oak_planks");

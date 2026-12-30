@@ -2,6 +2,9 @@ import type { Vec3, WorldSnapshot } from "../domain/types.js";
 import type { ResourceReadPort } from "../resources/resourceTypes.js";
 
 export const FOOD_FISH_ATTACK_REACH = 3;
+export const HOUSE_INVENTORY_CHANGED = "HOUSE_INVENTORY_CHANGED";
+export const HOUSE_FREE_SLOT_REQUIRED = "HOUSE_FREE_SLOT_REQUIRED";
+export const HOUSE_PLAIN_PLANKS_REQUIRED = "HOUSE_PLAIN_PLANKS_REQUIRED";
 // Survey only. Reaching and breaking ore always use the shorter physical limits.
 export const ORE_SURVEY_RADIUS = 6;
 
@@ -184,7 +187,12 @@ export interface MinecraftPort {
     approvedPickaxe?: string,
     swingStartSafe?: () => boolean,
   ): Promise<void>;
-  placeBlock(position: Vec3, blockName: string, signal: AbortSignal): Promise<void>;
+  placeBlock(
+    position: Vec3,
+    blockName: string,
+    signal: AbortSignal,
+    placement?: "house",
+  ): Promise<void>;
   /** Wake a placement recheck only. Both outcomes require a fresh full snapshot. */
   waitForPlacementInventory?(
     name: string,

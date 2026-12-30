@@ -763,6 +763,23 @@ describe("ActionExecutor", () => {
     expect(minecraft.chatLog).toEqual(["new"]);
   });
 
+  it("limits the local plank preference to checked house writes", async () => {
+    const minecraft = new FakeMinecraftPort();
+    const place = vi.spyOn(minecraft, "placeBlock");
+    const executor = createActionExecutorHarness(minecraft, { kind: "allow" });
+    const position = { x: 30, y: 64, z: 0 };
+    const action = { kind: "place_block", blockName: "oak_planks", position } as const;
+    const fence = { isLive: () => true, housePlanks: true, roadStillSafe: () => true } as const;
+    await executor.execute(action, context, fence);
+    expect(place).toHaveBeenNthCalledWith(1, position, "oak_planks", expect.anything(), "house");
+    await executor.execute(action, context);
+    expect(place).toHaveBeenNthCalledWith(2, position, "oak_planks", expect.anything());
+    await executor.execute({ ...action, blockName: "stone" }, context, fence);
+    expect(place).toHaveBeenNthCalledWith(3, position, "stone", expect.anything());
+    await executor.execute(action, context, { ...fence, roadStillSafe: () => false });
+    expect(place).toHaveBeenCalledTimes(3);
+  });
+
   it("holds cancellation and the port queue until an abort-ignoring action settles", async () => {
     vi.useFakeTimers();
     const minecraft = new FakeMinecraftPort();

@@ -1,7 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { heldItemReply } from "../../src/companion/heldItemReply.js";
 import { HARD_TASK_LIMITS } from "../../src/safety/taskBudget.js";
-import { buildLocalFollowUp, unsupportedBuildReply } from "../../src/companion/localDialogue.js";
+import {
+  buildLocalFollowUp,
+  spatialReplyReview,
+  unsupportedBuildReply,
+} from "../../src/companion/localDialogue.js";
 import {
   buildOwnerIntentTurn,
   parseOwnerIntentDecision,
@@ -789,3 +793,66 @@ it.each(["I can see it clearly.", "我看得见。"])(
     expect(complete.mock.calls.length).toBeGreaterThan(1);
   },
 );
+
+function reviewOffset(ownerMessage: string, language: "en" | "zh-CN" = "zh-CN") {
+  return spatialReplyReview({
+    ...current,
+    ownerMessage,
+    profile: { ...current.profile, language },
+    dialogue: {
+      ...dialogue,
+      recent: [
+        { role: "owner", text: "Extend the row from the block behind the arch." },
+        { role: "companion", text: "从拱门后面的方块延伸这一排。" },
+      ],
+    },
+  })!;
+}
+
+it("keeps a layout offset anchored to the design even when its endpoint is the player", () => {
+  const review = reviewOffset("Toward me?");
+  for (const line of [
+    "是从我的方向朝您那边延伸吗？",
+    "要从我所在的位置向你延伸吗？",
+    "Do you mean from me toward you?",
+    "Should the row extend from my position towards you?",
+    "Should it extend from where I stand toward you?",
+    "Should it extend away from you, then toward you?",
+    "是从拱门后面的方块朝我这边延伸吗？",
+  ])
+    expect(review.accepts(line), line).toBe(false);
+  for (const line of [
+    "是从拱门后面的方块朝你这边延伸吗？",
+    "要从我刚才说的位置朝您延伸吗？",
+    "Do you mean from the block I mentioned toward you?",
+  ])
+    expect(review.accepts(line), line).toBe(true);
+  expect(
+    reviewOffset("Away from me?").accepts("Should it extend from my side away from you?"),
+  ).toBe(false);
+  expect(spatialReplyReview({ ...current, ownerMessage: "Toward me?" })).toBeUndefined();
+});
+
+it("distinguishes the player from a structure owned by the player", () => {
+  const toward = reviewOffset("Toward me?", "en");
+  const away = reviewOffset("Away from me?", "en");
+  expect(toward.accepts("Should it extend away from your wall toward you?")).toBe(true);
+  expect(away.accepts("Should it extend toward your wall away from you?")).toBe(true);
+  expect(toward.accepts("Should it extend toward your tower?")).toBe(false);
+  expect(away.accepts("Should it extend away from your wall?")).toBe(false);
+  expect(toward.accepts("Should it extend toward your position?")).toBe(true);
+  expect(away.accepts("Should it extend away from your location?")).toBe(true);
+});
+
+it.each([
+  ["Towards me?", "从参照方块朝你这边延伸", "from the reference block towards you"],
+  ["Away from me?", "从参照方块向远离你的方向延伸", "from the reference block away from you"],
+  ["On my left?", "你的左侧", "to your left"],
+  ["My right?", "你的右侧", "to your right"],
+])("keeps the proposed frame in both fallback questions for %s", (question, zh, en) => {
+  for (const language of ["zh-CN", "en"] as const) {
+    const review = reviewOffset(question, language);
+    expect(review.fallback).toContain(language === "en" ? en : zh);
+    expect(review.accepts(review.fallback)).toBe(true);
+  }
+});

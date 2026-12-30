@@ -113,6 +113,42 @@ it("repeats the evidence format after a second error without accepting an invali
   }
 });
 
+it("keeps a prior distance out of the final correction and names the reply language", async () => {
+  const turns = [
+    ["Two blocks from the wall", "离墙两格。"],
+    ["The blue block is on the left side of the red tower", "蓝色方块在红色塔的左侧吗？"],
+  ];
+  const reply = "方案里，蓝色方块在红色塔的右侧。";
+  const links = {
+    subject: ["blue block", "蓝色方块"],
+    relation: ["right", "右侧"],
+    anchor: ["red tower", "红色塔"],
+    changed: "relation",
+  };
+  const revision = (quantity: unknown) => ({
+    kind: "chat",
+    basis: "plan",
+    topic: "方块位置",
+    reply,
+    links: { ...links, quantity },
+  });
+  const verify = (quantity: unknown) =>
+    checkPosition(
+      "Oops, I meant right",
+      turns,
+      { subject: "蓝色方块", description: reply, links: [] },
+      [revision(["Two blocks", "两格"]), revision(quantity)],
+    );
+  const { prompts, result } = await verify(null);
+  expect(prompts).toHaveLength(3);
+  expect(prompts[2]).toContain('"quantity":null');
+  expect(prompts[2]).toContain("reply 和各词对右侧必须用设置语言简体中文");
+  expect(result).toEqual({ kind: "chat", reply, memoryCandidates: [] });
+  const invalid = await verify([null, null]);
+  expect(invalid.prompts).toHaveLength(3);
+  expect(invalid.result.reply).toContain("没能把这次更正");
+});
+
 it("repairs facing alone for a counted layout increment", async () => {
   const { prompts, result } = await checkPosition(detail, plan.slice(0, 1), {
     subject: "蓝色方块",
