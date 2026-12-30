@@ -14,6 +14,65 @@ const plan = [
 const withView = [...plan, [view, "指朝您那边吗？"]];
 const guide = "只确认方案中的位置比原先更靠近门";
 
+it("retains an unnamed part of an outline without assigning it a shape or position", () => {
+  const base = "That looks like a blue T";
+  const turn = (tail: string) => designDiscussion(base + tail, ["Hello!"])!;
+  const plain = turn(".");
+  const plus = turn(" and something else.");
+  const next = turn(", and then something else!");
+  expect(plain.choiceSummary(true)).toMatch(/blue T\.$/u);
+  expect(plus.choiceSummary(false)).toContain("还有一部分");
+  expect(next.choiceSummary(true)).toContain("followed by something else");
+  expect(next.notes.join(" ")).toContain("先后");
+  for (const en of [false, true]) {
+    for (const fact of [plain, plus, next])
+      for (const draft of [plain, plus, next])
+        expect(fact.conflicts(draft.choiceSummary(en)!)).toBe(draft !== fact);
+  }
+  expect(plus.conflicts("你说它像蓝色的 T，还有其他部分。")).toBe(false);
+  expect(next.conflicts("You said it resembles a blue T and then something else.")).toBe(false);
+  expect(next.conflicts("你说它像蓝色的 T，然后还有一部分没说是什么。")).toBe(false);
+  expect(
+    next.conflicts("You said it looks like a blue T, then something else you didn’t describe."),
+  ).toBe(false);
+  expect(
+    plus.conflicts("You said it looks like a blue T and something else that wasn't specified."),
+  ).toBe(false);
+  for (const phrase of [
+    "You said it looks like a blue T, followed by something else on the right.",
+    "You said it looks like a blue T and nothing else.",
+    "你说它像蓝色的 T，旁边还有一部分。",
+    "你说它像蓝色的 T，接着还有一部分是台阶。",
+    "我看到它像蓝色的 T，接着还有一部分。",
+    "你说右边那部分是台阶，整体像蓝色的 T，接着还有一部分。",
+    "It has a staircase on the right. You said it resembles a blue T and then something else.",
+  ]) {
+    expect(plus.conflicts(phrase), phrase).toBe(true);
+    expect(next.conflicts(phrase), phrase).toBe(true);
+  }
+});
+
+it.each(["en", "zh-CN"] as const)(
+  "keeps the unknown part after rejected drafts in %s",
+  async (language) => {
+    const msg = "It looks like an orange R and then something else.";
+    const partial = language === "en" ? "You said it resembles an orange R." : "你说它像橙色的 R。";
+    const ctx = positionContext(msg, [["Hi!", "Hello!"]], language);
+    const follow = buildLocalFollowUp(ctx, buildOwnerIntentTurn(ctx))!;
+    const incomplete = async () =>
+      JSON.stringify({ kind: "chat", reply: partial, topic: msg, basis: "owner" });
+    const output = JSON.parse(await follow(incomplete, incomplete));
+    expect(output).toStrictEqual({
+      kind: "chat",
+      memoryCandidates: [],
+      reply: designDiscussion(msg, ["Hi!"])!.choiceSummary(language === "en"),
+    });
+    expect(output.reply).toMatch(
+      language === "en" ? /orange R.+something else/u : /橙色.+R.+接着/u,
+    );
+  },
+);
+
 function positionContext(
   ownerMessage: string,
   turns: readonly (readonly string[])[],

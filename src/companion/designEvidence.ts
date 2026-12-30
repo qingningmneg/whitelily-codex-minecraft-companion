@@ -4197,6 +4197,48 @@ function stackCapEvidence(message: string, prior: string) {
   };
 }
 
+// "And" adds a part, while "and then" also specifies its order. Neither
+// tells us its material, shape or position relative to the first part.
+function keepsUnnamedPart(
+  reply: string,
+  letter: string,
+  tint: { en: string; zh: string },
+  extra: "also" | "next" | undefined,
+) {
+  if (!extra)
+    return !/还有(?:一部分|其他|别的)|另有|\b(?:something else|another (?:\w+ )?part)\b/iu.test(
+      reply,
+    );
+  // Match only the attributed comparison. A true suffix cannot justify
+  // an invented description earlier in the same reply.
+  const text = reply
+    .trim()
+    .replace(/\bgrey\b/giu, "gray")
+    .replaceAll("淡蓝色", "浅蓝色");
+  const comparison = new RegExp(
+    "^(?:you (?:said|say|think|mean) (?:it|this|that) (?:looks like|resembles) (?:an? )?" +
+      tint.en +
+      " |(?:你|您)(?:说|觉得|提到)(?:它|这|那)?(?:的?轮廓|的?外形)?(?:看起来)?像(?:一个)?" +
+      tint.zh +
+      '的?\\s*)[“「"]?' +
+      letter +
+      '[”」"]?\\s*[,，]?\\s*',
+    "iu",
+  ).exec(text);
+  if (!comparison) return false;
+  const tail = text.slice(comparison[0].length);
+  const en =
+    /^(?:(and then|followed by|then)|and|plus) (?:something else|another (?:unspecified |unidentified )?part)(?: (?:you (?:did not|didn['’]t) describe|that (?:was not|wasn['’]t) specified))?[.!]?$/iu.exec(
+      tail,
+    );
+  const zh =
+    /^(接着|然后|之后|随后)?还有(?:一部分|其他部分|别的部分|别的东西)(?:没细说|没说是什么|没有具体说明)?[。！!]?$/u.exec(
+      tail,
+    );
+  const part = en ?? zh;
+  return !!part && !!part[1] === (extra === "next");
+}
+
 export function designDiscussion(
   message: string,
   owners: readonly string[],
@@ -4604,9 +4646,15 @@ export function designDiscussion(
   // A coloured silhouette can introduce the design after just a greeting.
   // Keep the original letter case and screen the entire adjective phrase.
   const likeness =
-    /^(?:it|that|this) looks like an? ([a-z]+(?: [a-z]+)?) ([a-z])(?:,? and (?:then )?something else)?[.! ]*$/iu.exec(
+    /^(?:it|that|this) looks like an? ([a-z]+(?: [a-z]+)?) ([a-z])(?:,? (and(?: then)?) something else)?[.! ]*$/iu.exec(
       message.trim(),
     );
+  const extraPart = !likeness?.[3]
+    ? undefined
+    : likeness[3].toLowerCase() === "and then"
+      ? "next"
+      : "also";
+  const orderedPart = extraPart === "next";
   const likenessColour = likeness?.[1]?.toLowerCase().replace(/\bgrey\b/u, "gray");
   const tint =
     likenessColour && Object.hasOwn(colours, likenessColour) && /^[A-Z]$/u.test(likeness![2]!)
@@ -5243,7 +5291,10 @@ export function designDiscussion(
               tint.zh +
               "和字母 " +
               illustration +
-              "，未说明的部分留空，不假定有人弄错或已经看见、施工。",
+              (extraPart
+                ? "，不假定已经看到或施工。还要提到另有一部分，不猜它的形状、颜色或位置。" +
+                  (orderedPart ? "保留先后顺序。" : "没有指定先后顺序。")
+                : "，未说明的部分留空，不假定有人弄错或已经看见、施工。"),
           ]
         : ["玩家把外形比作字母 “" + illustration + "”，保留这个比喻，不宣称自己看到了。"]
       : []),
@@ -5722,13 +5773,21 @@ export function designDiscussion(
           : "方案里，" + (glyphColour ? glyphColour.zh : "") + "图案按“" + glyph + "”的轮廓来排。";
       if (illustration && tint)
         return en
-          ? "You mean it looks like " +
+          ? (extraPart ? "You said it looks like " : "You mean it looks like ") +
               (/^[aeiou]/u.test(tint.en) ? "an " : "a ") +
               tint.en +
               " " +
               illustration +
-              "."
-          : "你说它的轮廓像一个" + tint.zh + "的 " + illustration + "。";
+              (orderedPart
+                ? ", followed by something else."
+                : extraPart
+                  ? " and something else."
+                  : ".")
+          : "你说它的轮廓像一个" +
+              tint.zh +
+              "的 " +
+              illustration +
+              (extraPart ? (orderedPart ? "，接着" : "，") + "还有一部分没细说。" : "。");
       if (illustration)
         return en
           ? "You mean it resembles “" + illustration + "”."
@@ -6377,6 +6436,7 @@ export function designDiscussion(
         tint &&
         illustration &&
         (!sameDesignColours(tint.en, reply) ||
+          !keepsUnnamedPart(reply, illustration, tint, extraPart) ||
           !/像|形似|类似|\b(?:like|resembles?|shaped)\b/iu.test(reply) ||
           /弄错|搞错|误解|理解错|听错|我的错|抱歉|对不起|我看见|我看到|\b(?:sorry|my fault|my mistake|mistaken|misunderstood|got it wrong|i (?:can )?see)\b/iu.test(
             reply,
