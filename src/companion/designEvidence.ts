@@ -2589,9 +2589,11 @@ function ordinalSideStack(prior: string) {
   const enStack = "a stack of " + blocks.en;
   const enPlan = enStack + " goes " + enSide;
   const zhPlan = zhSide + "把 " + blocks.zh + " 叠成一摞";
-  const enQuestion = "Do you mean " + enStack + " " + enSide;
+  // The plan locates the stack, but it cannot verify the block being pointed at.
+  const enQuestion =
+    "I can't tell which block you're pointing at. Do you mean " + enStack + " " + enSide;
   const enPoint = enQuestion.toLowerCase();
-  const zhPoint = "是指" + zhSide + "叠 " + blocks.zh + " 吗";
+  const zhPoint = "我无法确认你指的是哪一格。你是指" + zhSide + "叠 " + blocks.zh + "吗";
   const compact = (s: string) => s.replace(/[ \t]/gu, "");
   return {
     blocks,

@@ -108,3 +108,35 @@ it("does not borrow the base from outside the recent owner window", () => {
     "on top of each stack",
   );
 });
+
+it("distinguishes a pointed spot from the stack described in the plan", () => {
+  for (const point of ["Here?", "Right there?"]) {
+    const d = designDiscussion(point, [base])!;
+    const zh = d.choiceSummary(false)!;
+    const en = d.choiceSummary(true)!;
+    expect(zh).toMatch(/无法确认.*哪一格.*末端.*第三块红色方块.*侧边.*6 个粉色方块.*？$/u);
+    expect(en).toMatch(
+      /can't tell which block.*stack of 6 pink blocks beside the third red block from the end\?$/u,
+    );
+    expect(d.conflicts(zh)).toBe(false);
+    expect(d.conflicts(en)).toBe(false);
+    for (const bad of [
+      zh.replace("第三", "第二"),
+      zh.replace("侧边", "上面"),
+      zh.replace("6 个", "5 个"),
+      en.replace("pink", "green"),
+      en.replace("beside", "above"),
+      "Yes, I can see it. " + en,
+      "已经放好了。" + zh,
+    ])
+      expect(d.conflicts(bad), bad).toBe(true);
+  }
+});
+
+it("keeps the follow-up about the ground separate from pointing", () => {
+  const ground = designDiscussion(history[2]!, [base, "Here?"])!;
+  expect(ground.choiceSummary(true)).toContain("on the ground beside the third red block");
+  expect(ground.choiceSummary(false)).toContain("从地面开始");
+  const unrelated = designDiscussion("Here?", [base, "What time is it?"]);
+  expect(unrelated?.choiceSummary(true) ?? "").not.toContain("third red block");
+});
