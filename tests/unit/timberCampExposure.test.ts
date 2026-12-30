@@ -85,6 +85,23 @@ it("retains the nearer site when both lower banks have exposed headroom", () => 
   const f = banks("exposed");
   expect(chooseTimberCamp(f.game, f.world, site, [])).toEqual([west, east]);
 });
+it.each([
+  ["sheep", 2.2, 0, 0.74, true],
+  ["player", 2.2, 0, 0.74, true],
+  ["player", 0.5, 2, 0.5, true],
+  ["item", 2.2, 0, 0.74, false],
+  ["sheep", 2.32, 0, 0.74, false],
+  ["sheep", 2.2, 2, 0.74, false],
+] as const)("screens the full camp against %s at offset %s/%s/%s", (kind, x, y, z, blocked) => {
+  const f = banks("exposed");
+  Object.assign(f.game, { currentBotEntityId: () => 9 });
+  const position = { x: west.x + x, y: west.y + y, z: west.z + z };
+  f.world.nearbyEntities = [
+    { id: 9, kind: "player", position: west },
+    { id: 8, kind, position },
+  ];
+  expect(chooseTimberCamp(f.game, f.world, site, [])).toEqual(blocked ? [east] : [west, east]);
+});
 it.each([true, false])(
   "prefers a level north landing only with a connected return strip (%s)",
   (connected) => {

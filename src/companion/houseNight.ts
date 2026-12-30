@@ -11,7 +11,9 @@ import {
   campThreat,
   campWatch,
   chooseTimberCamp,
+  occupiedCampPost,
   recoveryFits,
+  reportCampObstruction,
   TimberCamp,
 } from "./timberCamp.js";
 
@@ -92,7 +94,11 @@ export class HouseNight {
       return "没能确认你还在关好门的临时屋里，暂停选址和采木。请先检查临时屋。";
     const from = walkingCell(mc, w.botPosition);
     const owner = w.ownerPosition;
-    const candidates = chooseTimberCamp(mc, w, site, [from]);
+    let occupied = false;
+    const candidates = chooseTimberCamp(mc, w, site, [from], (index) => {
+      if (!occupied) reportCampObstruction(ctx, "survey", index);
+      occupied = true;
+    });
     const counts = {
       nearBuild: 0,
       dryBlocked: 0,
@@ -229,6 +235,8 @@ export class HouseNight {
       return "快天黑了，我找到一处能步行到的过夜点。请查看桌面图纸，说“继续建造”后我会单独问你是否搭掩体。";
     }
     report(w.timeOfDay >= 10400 ? "no_site_by_sunset" : "deferred");
+    if (occupied && w.timeOfDay >= 10400)
+      return "有过夜点的搭建位置被其他实体占用，日落前没找到可安全往返的空地。天亮后再说“继续建造”。";
     if (w.timeOfDay >= 10400)
       return "日落前没找到可安全往返的空地，暂停采木。天亮后再说“继续建造”。";
     return;
@@ -293,6 +301,19 @@ export class HouseNight {
       }
       if (!sameCell(w.ownerPosition, initial.ownerPosition))
         return "你的位置已变化，请回到临时屋后再说“继续建造”。";
+      if (raising) {
+        const index = occupiedCampPost(camp.c, w, ctx.minecraft.currentBotEntityId?.());
+        if (index) {
+          this.pending = undefined;
+          reportCampObstruction(ctx, asking ? "proposal" : "approval", index);
+          return (
+            "掩体第 " +
+            index +
+            " 格的安全间距被其他实体占用。这次选址已取消，没用原木。" +
+            "说“继续建造”后，我会重新选址并单独请你确认。"
+          );
+        }
+      }
       if (!raising && (camp.remaining !== remaining || !camp.canRecover(ctx.minecraft, w))) {
         if (this.awaitingDawn) {
           this.failed =

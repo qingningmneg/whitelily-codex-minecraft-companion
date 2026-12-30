@@ -96,6 +96,32 @@ const layout = (c: Vec3) => {
     recover: [...open(south), up(c, 2), ...open(east), ...open(north), ...open(west), up(west, 2)],
   };
 };
+// The entity page is a snapshot, not permission to place. Keep the per-block
+// clearance check, including the bot's actual position, at dispatch.
+export function occupiedCampPost(c: Vec3, w: WorldSnapshot, botId?: number, placed = 0) {
+  const entities = w.nearbyEntities;
+  if (!entities?.length) return;
+  const index = layout(c).raise.findIndex(
+    (p, i) =>
+      i >= placed &&
+      entities.some((e) => e.kind !== "item" && e.id !== botId && intersects(p, e.position)),
+  );
+  return index < 0 ? undefined : index + 1;
+}
+
+export function reportCampObstruction(
+  ctx: ScoutContext,
+  stage: "survey" | "proposal" | "approval" | "arrival" | "placement",
+  targetIndex: number,
+  placed = 0,
+) {
+  try {
+    ctx.trace?.("camp_obstruction", { stage, targetIndex, placed });
+  } catch {
+    // A missing diagnostic sink must never change a refusal.
+  }
+}
+
 // On the first cut the south base occupies the only exit. A north-biased
 // landing cannot reach even a log wholly on the far edge of that base
 // (1.875 - 1.425 = 0.45). An approach is a preference, never pickup proof.
@@ -585,8 +611,9 @@ export function chooseTimberCamp(
   w: WorldSnapshot,
   site: Vec3,
   visited: readonly Vec3[],
+  onOccupied?: (index: number) => void,
 ) {
-  return eligible(w, "raise") ? clearings(mc, w, site, visited, true) : [];
+  return eligible(w, "raise") ? clearings(mc, w, site, visited, true, onOccupied) : [];
 }
 
 // This is a preference among already screened trees, not a destination.
@@ -794,17 +821,26 @@ function clearings(
   site: Vec3,
   visited: readonly Vec3[],
   surveying = false,
+  onOccupied?: (index: number) => void,
 ) {
   if (stock(w) < 10 || !mc.journeyCell || !w.worldSpawn || !w.ownerPosition) return [];
   const from = walkingCell(mc, w.botPosition),
     read: Terrain = (p) => mc.journeyCell?.(p);
   const candidates: Vec3[] = [];
   const flankLight = surveying ? new Map<Vec3, number>() : undefined;
+  const botId = surveying ? mc.currentBotEntityId?.() : undefined;
   for (let dx = -10; dx <= 10; dx++)
     for (let dz = -10; dz <= 10; dz++)
       for (const dy of [0, 1, -1, 2, -2]) {
         const c = { x: from.x + dx, y: from.y + dy, z: from.z + dz };
         if (horizontal(c, from) > 10 || !campGround(read, w, site, c, flankLight)) continue;
+        if (surveying) {
+          const occupied = occupiedCampPost(c, w, botId);
+          if (occupied) {
+            onOccupied?.(occupied);
+            continue;
+          }
+        }
         candidates.push(c);
       }
   return rankClearings(read, candidates, from, visited, flankLight);
@@ -1037,6 +1073,15 @@ export class TimberCamp {
     const observe = async () => {
       charge("get_state");
       return checkScene(await mc.snapshot(ownerUsername));
+    };
+    const checkRemainingPosts = (w: WorldSnapshot) => {
+      const placed = this.installed.size;
+      const index = occupiedCampPost(c, w, mc.currentBotEntityId?.(), placed);
+      if (!index) return;
+      reportCampObstruction(ctx, placed ? "placement" : "arrival", index, placed);
+      this.interruption =
+        "第 " + index + " 格的安全间距被其他实体占用，已放置 " + placed + " 根原木";
+      throw Error(this.interruption);
     };
     const execute = async (
       w: WorldSnapshot,
@@ -1313,6 +1358,7 @@ export class TimberCamp {
         }
         guard(ready(), "没有能避开四面墙的安全站位，尚未用料");
         guard(free(read, c) && stock(w) >= 10, "过夜空地或原木有变化");
+        checkRemainingPosts(w);
         this.before = stock(w);
       } else guard(this.canRecover(mc, w), "掩体或隔夜库存已变");
       const centred = () => {
@@ -2078,6 +2124,7 @@ export class TimberCamp {
           blockName: oak,
         } as const;
         const pre = (current: WorldSnapshot) => {
+          if (raising) checkRemainingPosts(current);
           const pair = ownerSafe();
           return !!(
             centred() &&

@@ -40,6 +40,40 @@ import { createDiagnosticEntries } from "../../src/diagnostics/diagnosticManifes
 import { diagnosticLog } from "../../src/diagnostics/diagnosticLogSummary.js";
 import { supportTrace } from "../../src/diagnostics/supportEvents.js";
 
+it.each([
+  { stage: "survey", targetIndex: 1, placed: 0 },
+  { stage: "proposal", targetIndex: 2, placed: 0 },
+  { stage: "approval", targetIndex: 3, placed: 0 },
+  { stage: "arrival", targetIndex: 4, placed: 3 },
+  { stage: "placement", targetIndex: 10, placed: 9 },
+])("keeps only bounded camp obstruction fields at $stage", (fields) => {
+  const event = "camp_obstruction";
+  const input = { ...fields, owner: "PRIVATE", x: 123, status: "stopped", standing: 4 };
+  const info = vi.fn();
+  supportTrace({ info })(event, input);
+  expect(info).toHaveBeenCalledWith(event, fields);
+
+  const row = { event, level: "info", at: "2020-01-02T00:00:00.000Z" };
+  const raw = JSON.stringify({ ...row, ...input, detail: { command: "PRIVATE" } });
+  const result = diagnosticLog(raw, false);
+  expect(JSON.parse(result.log.value)).toEqual({ ...row, ...fields });
+  expect(JSON.stringify(result)).not.toContain("PRIVATE");
+});
+
+it.each([
+  { stage: "survey PRIVATE", targetIndex: 0, placed: -1 },
+  { stage: "PLACEMENT", targetIndex: 11, placed: 10 },
+  { stage: "probe", targetIndex: 1.5, placed: 0.5 },
+  { stage: true, targetIndex: "1", placed: "0" },
+])("drops invalid camp obstruction fields in both streams %#", (input) => {
+  const event = "camp_obstruction";
+  const info = vi.fn();
+  supportTrace({ info })(event, input);
+  expect(info).toHaveBeenCalledWith(event, {});
+  const result = diagnosticLog(JSON.stringify({ event, ...input }), false);
+  expect(JSON.parse(result.log.value)).toEqual({ event });
+});
+
 it("retains only bounded log pickup measurements in both streams", () => {
   const event = "timber_pickup";
   const fields = { pickupStage: "search", inFootprint: 0, witnessedInside: 0, witnessedOutside: 1 };

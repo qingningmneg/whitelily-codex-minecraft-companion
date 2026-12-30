@@ -829,8 +829,131 @@ function diagonalSurvey(swap = false) {
   const hostiles = [{ entityId: 9, kind: "skeleton", position: at(77.6, 83.6) }];
   const plan = async (change: Partial<WorldSnapshot> = {}) =>
     night.plan(ctx, { ...(await ctx.minecraft.snapshot("Owner")), ...change }, site, 0);
-  return { at, hostiles, plan, night, data, probe, run: () => night.execute(ctx, site, ask) };
+  return {
+    at,
+    hostiles,
+    plan,
+    night,
+    data,
+    probe,
+    ask,
+    ctx,
+    minecraft,
+    run: () => night.execute(ctx, site, ask),
+  };
 }
+
+const blockedPost = [{ id: 12, kind: "sheep", position: { x: 102.2, y: 64, z: 100.74 } }];
+
+it("excludes an occupied post before probing a route or disclosing it", async () => {
+  const f = diagonalSurvey();
+  expect(await f.plan({ nearbyEntities: blockedPost })).toContain("占用");
+  expect(f.probe).not.toHaveBeenCalled();
+  expect(f.night.disclosure).toBeUndefined();
+  expect(f.data.events).toContainEqual({
+    event: "camp_obstruction",
+    stage: "survey",
+    targetIndex: 6,
+    placed: 0,
+  });
+});
+
+it.each(["proposal", "approval"] as const)("voids the site on obstruction at %s", async (stage) => {
+  const f = diagonalSurvey();
+  await f.plan();
+  expect(f.night.disclosure).toBeDefined();
+  const read = f.minecraft.campSafetySnapshot;
+  let occupied = stage === "proposal";
+  f.ask.mockImplementation(async () => {
+    occupied = true;
+    return true;
+  });
+  f.minecraft.campSafetySnapshot = () => ({
+    ...read(),
+    nearbyEntities: occupied ? blockedPost : [],
+  });
+  const stock = f.data.stock;
+  expect(await f.run()).toMatch(/第 6 格.*占用.*重新选址.*确认/);
+  expect(f.night.disclosure).toBeUndefined();
+  expect(f.data.events).toContainEqual({
+    event: "camp_obstruction",
+    stage,
+    targetIndex: 6,
+    placed: 0,
+  });
+  expect(f.data.stock).toBe(stock);
+  expect(f.data.moves).toEqual([]);
+  expect(f.data.travel).toBe(0);
+  occupied = false;
+  await f.run();
+  expect(f.ask).toHaveBeenCalledTimes(stage === "approval" ? 1 : 0);
+  expect(f.night.stoppedReason).toBeUndefined();
+});
+
+it.each([
+  [0, false],
+  [5, false],
+  [5, true],
+] as const)(
+  "reports the occupied post after %i confirmed placements, dispatch only=%s",
+  async (count, dispatchOnly) => {
+    const f = diagonalSurvey();
+    await f.plan();
+    const read = f.minecraft.snapshot;
+    const terrain = f.minecraft.journeyCell;
+    const installed = new Set<string>();
+    const key = (p: Vec3) => [p.x, p.y, p.z].join();
+    const stock = f.data.stock;
+    const execute = f.ctx.executor.execute.bind(f.ctx.executor);
+    Object.assign(f.minecraft, {
+      snapshot: async () => ({
+        ...(await read()),
+        nearbyEntities:
+          !dispatchOnly && f.data.moves.length === 6 && installed.size === count ? blockedPost : [],
+      }),
+      inspectBlock: async (position: Vec3) => ({ name: "air", position }),
+      journeyCell: (p: Vec3) =>
+        installed.has(key(p)) ? { name: "oak_log", ground: true, clear: false } : terrain(p),
+    });
+    Object.assign(f.ctx.executor, {
+      execute: async (
+        a: { kind: string; position: Vec3 },
+        context: unknown,
+        fence: { roadStillSafe(): boolean },
+      ) => {
+        if (a.kind !== "place_block")
+          return Reflect.apply(execute, f.ctx.executor, [a, context, fence]);
+        if (dispatchOnly && installed.size === count)
+          f.data.change = { nearbyEntities: blockedPost };
+        if (!fence.roadStillSafe()) return { status: "denied" };
+        installed.add(key(a.position));
+        f.data.stock--;
+        return { status: "completed" };
+      },
+    });
+    expect(await f.run()).toMatch(/第 6 格.*占用/);
+    expect(f.data.events).toContainEqual({
+      event: "camp_obstruction",
+      stage: count ? "placement" : "arrival",
+      targetIndex: 6,
+      placed: count,
+    });
+    expect(f.data.stock).toBe(stock - count);
+    expect(installed.size).toBe(count);
+    expect(f.ask).toHaveBeenCalledOnce();
+    expect(f.night.stoppedReason).toContain("已放置 " + count + " 根");
+    await f.run();
+    expect(f.ask).toHaveBeenCalledOnce();
+  },
+);
+
+it("keeps rejecting an occupied site even when reporting fails", async () => {
+  const f = diagonalSurvey();
+  f.data.breakObserver = true;
+  expect(await f.plan({ nearbyEntities: blockedPost })).toContain("占用");
+  expect(f.night.disclosure).toBeUndefined();
+  expect(f.probe).not.toHaveBeenCalled();
+});
 
 it.each([false, true])(
   "rejects a hostile beside one diagonal corner, transpose=%s",

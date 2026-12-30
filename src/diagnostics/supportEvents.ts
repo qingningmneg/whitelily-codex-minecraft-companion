@@ -5,6 +5,7 @@ import type { SafeLogger } from "../logging/safeLogger.js";
 export const supportEvents = [
   "journey",
   "camp_survey",
+  "camp_obstruction",
   "camp_pickup",
   "camp_watch",
   "house_timing",
@@ -27,6 +28,15 @@ export const supportEvents = [
   "model_failure",
   "companion_outcome_stopped",
 ] as const;
+
+const obstructionStages = new Set(["survey", "proposal", "approval", "arrival", "placement"]);
+
+function isCampObstructionField(key: string, value: unknown): boolean {
+  if (key === "stage") return typeof value === "string" && obstructionStages.has(value);
+  if (typeof value !== "number" || !Number.isInteger(value)) return false;
+  if (key === "targetIndex") return value >= 1 && value <= 10;
+  return key === "placed" && value >= 0 && value <= 9;
+}
 
 const watchPhases = new Set(["survey", "probe", "consent", "swing", "halt"]);
 const watchBands = new Set(["inner", "near", "far", "unseen"]);
@@ -213,6 +223,8 @@ export function supportFieldFilter(event: string) {
       return isTimberSelectionField;
     case "camp_survey":
       return isCampSurveyField;
+    case "camp_obstruction":
+      return isCampObstructionField;
     case "camp_pickup":
       return isCampPickupField;
     case "camp_watch":
