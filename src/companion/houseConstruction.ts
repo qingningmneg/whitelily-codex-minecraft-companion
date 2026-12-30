@@ -383,6 +383,10 @@ export function reachable(
 ) {
   const eye = body.y + 1.62;
   if (
+    // A single axis can rule a target out. Survivors still need both
+    // full reach checks and an unobstructed ray to the support face.
+    Math.abs(p.x + 0.5 - body.x) > survivalReach ||
+    Math.abs(p.z + 0.5 - body.z) > survivalReach ||
     intersects(p, body) ||
     // Never plant the last exit shut while standing on the raised garden bed.
     ((block === "poppy" || block === "oxeye_daisy") && body.y > p.y) ||
@@ -418,6 +422,34 @@ export function reachable(
     if (tz === next) z += Math.sign(dz);
   }
   return false;
+}
+
+export function layerWork(
+  read: Terrain,
+  todo: ReadonlySet<Target>,
+  count: (block: string) => number,
+) {
+  const firstTarget = todo.values().next().value!;
+  const layer = firstTarget.position.y;
+  const stand = firstTarget.closeFrom;
+  const work: Work[] = [];
+  // This synchronous pass uses one snapshot. Never carry stock across actions.
+  const available = new Map<string, boolean>();
+  let missing = false;
+  for (const t of todo) {
+    if (t.position.y !== layer || (t !== firstTarget && (stand || t.closeFrom))) break;
+    const name = read(t.position)?.name;
+    if (!name || !air.has(name)) throw new Pause(describeHouseObstacle(t.position, name));
+    const support = supportFor(read, t);
+    if (!support) continue;
+    if (!available.has(t.block)) available.set(t.block, count(t.block) > 0);
+    if (!available.get(t.block)) {
+      missing = true;
+      continue;
+    }
+    work.push({ target: t, support });
+  }
+  return { layer, stand, work, missing };
 }
 
 // The drawing may list the opposite end of each row first. On a level
@@ -456,7 +488,7 @@ function floorWork(read: Terrain, body: Vec3, work: Work[], floor: number, last?
 
 // Search dry, reversible steps. A player-provided stair is usable, but no temporary
 // scaffold outside the approved drawing may be added or removed by this task.
-function approach(
+export function approach(
   source: Terrain,
   start: Vec3,
   work: Work[],
@@ -483,6 +515,9 @@ function approach(
       const body = { x: p.x + 0.5, y: p.y, z: p.z + 0.5 };
       let count = 0;
       for (const w of work) if (reachable(read, body, w)) count++;
+      // Each stand is enqueued once. With a fixed destination, no other
+      // cell can improve this result, even if every click is blocked.
+      if (stand) return count ? path : undefined;
       if (count) {
         stop = Math.min(stop, path.length + 3);
         const rating = count / (1 + path.length * 0.18);
@@ -972,23 +1007,7 @@ export async function runHouseConstruction(
       }
       const start = walkingCell(mc, world.botPosition);
       if (!dryStand(read, start)) throw new Pause("我脚下不稳定，站稳后再继续施工。");
-      const firstTarget = todo.values().next().value!;
-      const layer = firstTarget.position.y;
-      const stand = firstTarget.closeFrom;
-      const work: Work[] = [];
-      let missing = false;
-      for (const t of todo) {
-        if (t.position.y !== layer || (t !== firstTarget && (stand || t.closeFrom))) break;
-        const name = read(t.position)?.name;
-        if (!name || !air.has(name)) throw new Pause(describeHouseObstacle(t.position, name));
-        const support = supportFor(read, t);
-        if (!support) continue;
-        if (!count(world, t.block)) {
-          missing = true;
-          continue;
-        }
-        work.push({ target: t, support });
-      }
+      const { layer, stand, work, missing } = layerWork(read, todo, (block) => count(world, block));
       if (!work.length) {
         if (missing) {
           // The initial scan excludes matching blocks. Each verified placement

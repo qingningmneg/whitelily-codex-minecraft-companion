@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { designDiscussion } from "../../src/companion/designEvidence.js";
 import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
 import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
@@ -82,6 +83,122 @@ const postPlan = [
 ];
 const coverageQuery = "Entire long end?";
 const approval = "Nope, it is fine!";
+
+const uncertainEdit = [
+  ["One blue block outward.", "蓝色块向外。"],
+  ["Nearer to the tower.", "要更靠近塔吗？"],
+  ["One more nearer to the tower.", "是再加一个蓝色方块，更靠近塔一些吗？"],
+];
+const mirror = "The same on the opposite side?";
+
+it.each([
+  "是再加一个蓝色方块，更靠近塔一些吗？",
+  "把原来的方块移近一格吗？",
+  "要再加一个蓝色方块，还是把原块挪近一格？",
+])("advises on symmetry after an unresolved edit question %s", async (prior) => {
+  const turns = [...uncertainEdit.slice(0, 2), [uncertainEdit[2]![0]!, prior]];
+  const { result } = await checkPosition(mirror, turns, { question: "另一侧也这样处理吗？" });
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/另一侧.*建议.*对称。.*蓝色方块.*还是.*原块.*一格/u);
+});
+
+it("answers a symmetry question without deciding which edit to make", async () => {
+  const { result } = await checkPosition(mirror, uncertainEdit, {
+    reply: "Should the other side be the same?",
+  });
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/other side.*balance.*one blue block or moving the original/u);
+});
+
+it.each([
+  ["Nearer to the bridge.", "One more nearer to the tower.", "再加一个蓝色方块吗？"],
+  ["Nearer to the tower.", "Move it closer.", "再加一个蓝色方块吗？"],
+  ["Nearer to the tower.", "One more nearer to the tower.", "你想钓鱼吗？"],
+])(
+  "does not manufacture a design choice across a change of focus %s %s %s",
+  async (focus, change, prior) => {
+    const turns = [uncertainEdit[0]!, [focus, "是这个位置吗？"], [change, prior]];
+    const { result } = await checkPosition(mirror, turns, { question: "另一侧也这样处理吗？" });
+    expect(result.question ?? result.reply).not.toContain("把原块挪近一格");
+  },
+);
+
+const upright = [
+  ["Place a pink block by the orange wall.", "粉色方块在橙色墙旁。"],
+  ["Add two more pink blocks on top of it.", "两个粉色方块在原有方块上方吗？"],
+];
+
+it("does not complete missing or conflicting floor instructions from history", () => {
+  const head = "On the floor, five more red blocks ";
+  const tail = "to the right of the bottom block, forming a 'P'.";
+  for (const text of [
+    head + "to the left or " + tail,
+    head + "to my left, forming a 'P'.",
+    head + "to the right, forming a 'P'.",
+    head + "to the left of the bottom block.",
+    head + tail + " Actually, two more blue blocks.",
+    "Do not put " + head + tail,
+    head + tail.replace("bottom", "top"),
+    head + tail.replace("'P'", "'P' or 'D'"),
+  ]) {
+    expect(designDiscussion(text, [head + tail])?.floorQuestion, text).toBeUndefined();
+  }
+});
+
+it("uses the owner's letter case and direction when asking in English", async () => {
+  const message =
+    "On the floor, five more red blocks going to the left of the bottom block, so it looks like a 'b'.";
+  const { result } = await checkPosition(
+    message,
+    upright,
+    {
+      reply: "The pink blocks are next to the orange wall.",
+    },
+    [{}, { question: "Is it on the right?" }],
+  );
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/add 5 red blocks.*ground.*left of the bottom block.*'b'/u);
+});
+
+it.each([
+  [
+    "On the floor, two more pink blocks extending to the left of the bottom block, forming a 'T'.",
+    "左",
+    "T",
+  ],
+  [
+    "On the ground, four more pink blocks going to the right of the bottom block, so it looks like a 'J'",
+    "右",
+    "J",
+  ],
+])(
+  "recovers only the stated ground-level addition after bad citations %s",
+  async (message, side, glyph) => {
+    const { result, prompts } = await checkPosition(
+      message,
+      upright,
+      {
+        subject: "pink blocks",
+        description: "粉色方块在所指物体的旁边。",
+        links: { subject: [["pink blocks"], ["粉色方块"]] },
+      },
+      [
+        { topic: "上方", basis: "plan", kind: "chat", reply: "粉色方块仍在墙上方。" },
+        { question: "粉色方块在橙色墙旁吗？" },
+      ],
+    );
+    expect(prompts).toHaveLength(3);
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toMatch(/地面|贴地|地板/u);
+    expect(result.question).toContain("底部方块");
+    expect(result.question).toContain(side);
+    expect(result.question).toContain(glyph);
+    expect(result.question).toMatch(
+      side === "左" ? /(?:2|两|二)\s*个粉色方块/u : /(?:4|四)\s*个粉色方块/u,
+    );
+    expect(result.question).not.toMatch(/橙色|上方|完成|已经|我会|检查/u);
+  },
+);
 
 it("answers coverage and keeps the plan without projecting or placing a post", async () => {
   const history = [...postPlan, [coverageQuery, "长边上有一个柱子朝外，覆盖范围还没定。"]];

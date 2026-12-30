@@ -2416,24 +2416,55 @@ function repeatedConnection(message: string, history: readonly string[]) {
     " of " +
     material +
     " blocks.";
+  // The line repeats as a unit. Consume the entire assertion so the
+  // quantifiers for the side and the row cannot license an extra length.
+  const both = sides === "both sides";
+  const scopeZh = both ? "两[侧边]" : "(?:每一?|各)[侧边]";
+  const scopeEn = both ? "both sides" : "(?:each|every) side";
+  const row = "一(?:排|行|条)" + colours[material] + "色方块";
+  const line = new RegExp(
+    "^(?:(?:明白|好的|按设计|按方案|方案里|设计中)[，, ]*)?(?:在)?" +
+      scopeZh +
+      "[，, ]*(?:都|各|分别)?(?:用" +
+      row +
+      "(?:来)?(?:连接|连起)" +
+      endZh +
+      "(?:起来)?|" +
+      endZh +
+      "(?:都)?用" +
+      row +
+      "(?:连接|相连|连起来))[。！!.]?$",
+    "u",
+  );
+  const prefix = new RegExp(
+    "^(?:the plan for " +
+      scopeEn +
+      " is to |(?:in the (?:design|plan),? )?(?:on )?" +
+      scopeEn +
+      ",? )",
+    "u",
+  );
+  const suffix = new RegExp(" on " + scopeEn + "[.!]?$", "u");
   return {
-    note: note + "。本轮范围适用于完整的连接线。保留端点、线材和相对位置，不推测每排块数。",
+    scoped: true,
+    note:
+      note + "。本轮范围适用于完整的连接线。保留端点、线材和相对位置，不补充块数、长度或延伸方向。",
     summary: (english: boolean) => (english ? en : zh),
     conflicts(reply: string) {
-      const text = reply.toLowerCase().replaceAll("grey", "gray");
-      if (/[?？\d]|不要|不连|没有|\b(?:not|never|one|single)\b/u.test(text)) return true;
-      if (!sameDesignColours(source, text)) return true;
-      const chinese =
-        /两[边侧]|每一?[侧边]|各[侧边]/u.test(text) &&
-        /连接|连起|相连|连成/u.test(text) &&
-        text.includes("一排" + colours[material] + "色方块") &&
-        text.includes(endZh);
-      const english =
-        /\b(?:both sides|each side|every side)\b/u.test(text) &&
-        /\b(?:connect|link|join)(?:ed|s)?\b/u.test(text) &&
-        text.includes(end) &&
-        text.includes(shape + " of " + material + " blocks");
-      return !chinese && !english;
+      const text = reply.trim().toLowerCase();
+      if (line.test(text)) return false;
+      const detail = prefix.test(text)
+        ? text.replace(prefix, "")
+        : suffix.test(text)
+          ? text.replace(suffix, "").replace(/^the plan is to /u, "")
+          : undefined;
+      const candidate = detail && blockConnection(detail);
+      return (
+        !candidate ||
+        candidate.shape !== shape ||
+        candidate.end !== end ||
+        candidate.material !== material
+      );
     },
   };
 }
@@ -3203,8 +3234,12 @@ function strokeEvidence(
           )
         )
           return false;
-        // A bare example supplies meaning, not a new component, location or edit.
+        // Check asserted edits outside the quoted words. Leave room for a
+        // paraphrase of the warning, or a question about actual lettering.
         if (example) {
+          const embellishment =
+            /(?:配有|带有|加上|加了|多了|附有|出现|新增|加印|加写|增添|印上|写下|有).{0,16}(?:字样|字幕|题词|文字|标语|口号|斜杠|边框)|\b(?:has|bears|features|includes|with|added|adds|contains|displays)\b.{0,45}\b(?:lettering|text|captions?|slogans?|inscriptions?|borders?)\b/iu;
+          if (embellishment.test(part)) return true;
           const component =
             /方块|砖块|木板|羊毛|混凝土|玻璃|石块|[一二三四五六七八九十\d]+格|\b(?:blocks?|bricks?|tiles?|planks?|wool|concrete|glass)\b/iu;
           const placement =
@@ -3628,7 +3663,34 @@ function floorAddition(line: string) {
     )
   )
     return;
+  // Only a complete relation in this turn can supply a fallback question.
+  // Do not fill a missing landmark or letter from earlier drafts.
+  const extension =
+    /^ (?:going |extending )?to the (left|right) of (?:the )?bottom block,? (?:so it looks like|forming|to form) an? (?:'([a-z])'|"([a-z])")[.!]?$/iu.exec(
+      source.slice(lead[0].length),
+    );
+  const side = extension?.[1]?.toLowerCase();
+  const letter = extension?.[2] ?? extension?.[3];
   return {
+    question:
+      side && letter && /\bmore\b/iu.test(lead[1]!)
+        ? (en: boolean) =>
+            en
+              ? "In the design, should we add " +
+                mention.en +
+                " along the ground to the " +
+                side +
+                " of the bottom block to form a '" +
+                letter +
+                "'?"
+              : "设计里，是在地面上从底部方块的" +
+                (side === "left" ? "左" : "右") +
+                "侧再加 " +
+                mention.zh +
+                "，形成“" +
+                letter +
+                "”形吗？"
+        : undefined,
     note:
       "本句开头指定贴地。保留地面、数量、颜色和相对方向。若填写 links，subject 左边逐字摘取 " +
       JSON.stringify(lead[1]) +
@@ -5423,6 +5485,7 @@ export function designDiscussion(
     offset,
     // The owner history establishes both operations, never the previous draft.
     mirroredAdjustment: pending?.mirror === true,
+    floorQuestion: floor?.question,
     connectionFollowUp: !!followUp,
     // A complete relation can be re-stated without trusting a bad draft.
     explicitRelation:
@@ -5758,6 +5821,8 @@ export function designDiscussion(
         time?.conflicts(subject) ||
         time?.conflicts(description) ||
         crossing ||
+        (followUp && "scoped" in followUp && followUp.conflicts(description)) ||
+        stroke?.example ||
         stroke?.conflicts(subject) ||
         stroke?.conflicts(description) ||
         figure?.conflicts(description) ||

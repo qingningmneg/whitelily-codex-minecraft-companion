@@ -8775,10 +8775,12 @@ function englishFollowUp(
           discussion?.mirroredAdjustment &&
           recent.at(-2)?.role === "owner" &&
           lastQuestion &&
-          /还是|或者|\bor\b/iu.test(lastQuestion) &&
-          ((question && !/还是|或者|\bor\b/iu.test(original)) ||
-            (/(?:加|增|添)|\badd(?:ing)?\b/iu.test(lastQuestion) &&
-              /挪|移动|移近|\b(?:mov(?:e|ing)|shift(?:ing)?)\b/iu.test(lastQuestion)))
+          // The assistant may have asked about only one interpretation.
+          // Use that question to check continuity, never as the source of an edit.
+          /方块|原块|\b(?:blocks?|original)\b/iu.test(lastQuestion) &&
+          /加|增|添|挪|移动|移近|\b(?:add(?:ing)?|mov(?:e|ing)|shift(?:ing)?)\b/iu.test(
+            lastQuestion,
+          )
         ) {
           // Keep a complete, grounded choice, including a named landmark.
           // "Here or on the other side" alone is only a choice of location.
@@ -8982,6 +8984,37 @@ function englishFollowUp(
             : undefined;
         const safeRevision = (s: string, asking: boolean, stage?: "linkedQuestion") =>
           acceptable(s, asking, stage) && (!evidence || evidence.supports(s));
+        // A rejected layout is never repaired into a placement. Only an
+        // unambiguous owner sentence can supply this final design question.
+        const floorClarification = () => {
+          if (
+            !discussion?.floorQuestion ||
+            !freeConversation ||
+            context.speaker !== "owner" ||
+            !canQuote(utterance) ||
+            frame ||
+            travelTarget ||
+            checkStep ||
+            proposalText ||
+            !evidence ||
+            checkedSupplies ||
+            missingStock.length ||
+            glossary.correction ||
+            glossary.restatement ||
+            glossary.statementOnly ||
+            sightClaim ||
+            unsupported ||
+            seeksAdvice
+          )
+            return;
+          const text = discussion.floorQuestion(input.profile.language === "en");
+          if (
+            canQuote(text, "companion") &&
+            publicSpeech.safeParse(text).success &&
+            safeRevision(text, true, linked ? "linkedQuestion" : undefined)
+          )
+            return JSON.stringify({ kind: "clarify", question: text });
+        };
         if (
           outwardPiece?.conflicts(original, question) &&
           !linked &&
@@ -9363,7 +9396,8 @@ function englishFollowUp(
             )
               return JSON.stringify({ kind: "clarify", question });
           }
-          return frameFallback(true);
+          const floor = floorClarification();
+          return floor ?? frameFallback(true);
         }
         if (!checkedSupplies && repairSpeech && performance.now() - started < 10_000) {
           // Keep the reply being acknowledged, including its uncertainty.
@@ -9485,6 +9519,8 @@ function englishFollowUp(
           acceptable(sideClarification, true)
         )
           return JSON.stringify({ kind: "clarify", question: sideClarification });
+        const floor = floorClarification();
+        if (floor) return floor;
         if (frame) return frameFallback(frame.correction);
         const en = input.profile.language === "en";
         if (
