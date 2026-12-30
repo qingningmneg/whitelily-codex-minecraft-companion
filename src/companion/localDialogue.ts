@@ -1062,12 +1062,6 @@ function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
 // owner statement can establish separate groups. Inventory "left" and
 // unanswered placement questions cannot supply a partition.
 function removalLocation(owner: string, history: readonly string[], line: string, en: boolean) {
-  if (
-    !/哪(?:一|个)?(?:侧|边)|左右|左边|右边|[左右]侧|\b(?:which|what) side\b|\b(?:left|right) (?:side|group)\b/iu.test(
-      line,
-    )
-  )
-    return;
   const target =
     /^(?:can|could|would) you (?:please )?remove (?:these|those) ([a-z]+(?: [a-z]+)?) blocks\s*[?？]?$/u.exec(
       owner.trim().toLowerCase().replaceAll("grey", "gray"),
@@ -1075,6 +1069,25 @@ function removalLocation(owner: string, history: readonly string[], line: string
   if (!target || !canQuote(owner)) return;
   const [colour] = blockColours(owner);
   if (!colour || colour.en !== target[1]) return;
+  // Preserve a plural target without borrowing a count from inventory.
+  // A singular landmark in a longer question may be intentional.
+  const singular =
+    /^(?:(?:你|您)?(?:想|需要|要)?(?:移除|拆掉|拆除|拆)的(?:是)?|(?:你|您)指的是)哪一?块(.+?)方块[?？]$/u.exec(
+      line.trim(),
+    )?.[1] === colour.zh ||
+    /^which ([a-z]+(?: [a-z]+)?) block (?:should i remove|do you mean|do you want me to remove)\?$/u.exec(
+      line.trim().toLowerCase().replaceAll("grey", "gray"),
+    )?.[1] === colour.en;
+  if (singular && canQuote(line, "companion"))
+    return en
+      ? "Which " + colour.en + " blocks do you mean?"
+      : "你指的是哪些" + colour.zh + "方块？";
+  if (
+    !/哪(?:一|个)?(?:侧|边)|左右|左边|右边|[左右]侧|\b(?:which|what) side\b|\b(?:left|right) (?:side|group)\b/iu.test(
+      line,
+    )
+  )
+    return;
   const groups = new RegExp(
     "^(?:there are |we have |i have |(?:the |those |these )?)" +
       colour.en +
@@ -3041,13 +3054,16 @@ export function unsupportedBuildReply(text: string) {
     /(?:^|[，,。！!\s])(?:我|白百合)(?:已经|刚才|现在|先|会|这就|接着|马上|来|再|帮你|为你){0,3}(?:放[一个上下了置]|搭建|建造|盖好|拆[了掉除]|挖掉|堆叠|往上建)|(?:位置|坐标|方块|柱子|台阶|楼梯)(?:已经|现在|都|是|完全|摆放|放得|放置|的|摆得|很){0,3}(?:正确|没问题|一致|对齐了|放好了|摆好了)[。！!，,]|(?:放置|搭建|建造|拆除|移动)(?:完成|成功|完毕)/u.test(
       text,
     ) ||
-    // “Is the block right of …?” asks about a direction, not correctness.
-    // Keep the ordinary claim checks for statements and for every other clause.
+    // “Which block should I remove first?” asks for an order. Scope this
+    // exception to one whole question so adjacent claims are still blocked.
+    // “Is the block right of …?” asks about a direction.
     /\bi(?:['’]ve|['’]ll| have| will| just)? (?:placed?|built|build|stacked?|removed?)\b|\b(?:position|blocks?|placement|coordinates?) (?:is |are |look |looks )?(?:correct|right|aligned)\b/iu.test(
-      text.replace(
-        /(^|[.!?。！？]\s*)((?:is|should)\s+[^?!.。！？;\n]{1,80}\bblock )right of (?=[^?!.。！？;\n]{1,80}[?？])/giu,
-        "$1$2to the right of ",
-      ),
+      text
+        .replace(/^which (?:[a-z]+ ){0,2}block should i remove first\?$/iu, "")
+        .replace(
+          /(^|[.!?。！？]\s*)((?:is|should)\s+[^?!.。！？;\n]{1,80}\bblock )right of (?=[^?!.。！？;\n]{1,80}[?？])/giu,
+          "$1$2to the right of ",
+        ),
     )
   );
 }
@@ -9720,6 +9736,31 @@ function englishFollowUp(
               ? "Which block marks the boundary of the building area?"
               : "你说的建筑区域边界，是以哪一块为界？",
           });
+        // With no target to locate, ask about the player's comparison.
+        // Never reintroduce a noun supplied only by a rejected draft.
+        if (
+          freeConversation &&
+          !discussion &&
+          !placement &&
+          !travelTarget &&
+          !proposalText &&
+          !linked &&
+          !checkedSupplies &&
+          /^(?:it|this|that) (?:looks (?:a bit |just )?like|resembles) (?:an?|the) [a-z]+(?: [a-z]+){0,2}[.!]?$/iu.test(
+            utterance.trim(),
+          ) &&
+          unsupportedAppearance(utterance) &&
+          unsupportedAppearance(original)
+        ) {
+          const ask = en ? "Which part gave you that impression?" : "你觉得哪部分最像？";
+          if (
+            publicSpeech.safeParse(ask).success &&
+            canQuote(ask, "companion") &&
+            !repeatsSpeech(ask, recent, true) &&
+            acceptable(ask, true)
+          )
+            return JSON.stringify({ kind: "clarify", question: ask });
+        }
         if (correction.success && correction.data.basis === "missing" && unsupported)
           return missingTarget();
         if (!unsupported || unsupportedBuildReply(original)) return missingTarget();
@@ -9804,7 +9845,9 @@ function englishFollowUp(
       const confirmation =
         relation && (value.kind !== "clarify" || !relation.keeps(draft))
           ? relation.question(input.profile.language === "en")
-          : undefined;
+          : !relation && freeConversation && value.kind === "clarify"
+            ? removalLocation(utterance, designHistory, draft, input.profile.language === "en")
+            : undefined;
       const publicLine = confirmation ?? draft;
       if (
         confirmation &&
@@ -9844,7 +9887,9 @@ function englishFollowUp(
         (!input.world.inventorySummary.length && claimsBuildReadiness(publicLine)) ||
         reportsTravel(publicLine) ||
         unsupportedBuildReply(publicLine) ||
-        ((proposalText || /方块|结构|摆放|放置|拆掉|移除/u.test(publicLine)) &&
+        ((proposalText ||
+          (!relation && confirmation) ||
+          /方块|结构|摆放|放置|拆掉|移除/u.test(publicLine)) &&
           repeatsSpeech(publicLine, recent))
       )
         return missingTarget();

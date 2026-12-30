@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
-import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
+import { buildLocalFollowUp, unsupportedBuildReply } from "../../src/companion/localDialogue.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
 
 // Synthetic conversation only. The English follow-up can answer in either language.
@@ -10,7 +10,7 @@ type Language = "zh-CN" | "en";
 async function converse(
   ownerMessage: string,
   language: Language,
-  draft: Draft,
+  draft: Draft | { kind: "review" },
   revision?: unknown,
   retry?: unknown,
   prior?: [string, string],
@@ -70,6 +70,130 @@ async function converse(
 }
 
 const shell = "The canopy reminds me of a seashell.";
+
+it.each([
+  "I remove the blue block first.",
+  "I removed the blue block. Which blue block should I remove first?",
+  "Which blue block should I remove first? I will remove it.",
+  "Which blue block should I remove first? I placed another.",
+  "Which blue block should I remove first? I removed the others.",
+] as const)("keeps blocking action claims in %s", (line) => {
+  expect(unsupportedBuildReply(line)).toBe(true);
+});
+
+it.each([
+  ["zh-CN", "Could you remove these blue blocks?", "要拆的是哪一块蓝色方块？", "哪些蓝色方块"],
+  ["zh-CN", "Can you remove those red blocks?", "需要移除的是哪一块红色方块？", "哪些红色方块"],
+  [
+    "en",
+    "Would you please remove those blue blocks?",
+    "Which blue block should I remove?",
+    "Which blue blocks",
+  ],
+] as const)(
+  "preserves a plural removal question in %s: %s",
+  async (language, owner, question, expected) => {
+    const { result, calls } = await converse(
+      owner,
+      language,
+      { kind: "clarify", question },
+      undefined,
+      undefined,
+      ["Five blocks left.", "OK."],
+    );
+    expect(calls).toEqual(["complete"]);
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toContain(expected);
+    expect(result.question).not.toMatch(/5|five|all|全部|所有|五/iu);
+  },
+);
+
+it.each([
+  ["Could you remove that blue block?", "要拆的是哪一块蓝色方块？"],
+  ["Could you remove these blue blocks?", "这些蓝色方块靠近哪一块白色方块？"],
+  ["Which one of these blue blocks should I remove?", "要拆的是哪一块蓝色方块？"],
+  ["Could you remove these blue blocks?", "这些蓝色方块在哪儿？"],
+  ["Could you remove these blue blocks?", "要先拆掉哪一块蓝色方块？"],
+] as const)("preserves the rest of the question for %s: %s", async (owner, question) => {
+  const { result } = await converse(owner, "zh-CN", { kind: "clarify", question });
+  expect(result).toStrictEqual({ kind: "clarify", question });
+});
+
+it.each([
+  ["Five blocks left.", "Which blue block should I remove?", "Which blue blocks do you mean?"],
+  ["Five blocks left.", "Which side do you mean?", "Where are the blue blocks you want to remove?"],
+  ["Blue blocks are on both sides.", "Which side do you mean?", "Which side do you mean?"],
+  [
+    "Blue blocks are on both sides.",
+    "Which blue block should I remove first?",
+    "Which blue block should I remove first?",
+  ],
+] as const)("keeps the scope after review for %s and %s", async (history, question, expected) => {
+  const { result, calls } = await converse(
+    "Could you remove these blue blocks?",
+    "en",
+    { kind: "review" },
+    { kind: "clarify", question },
+    undefined,
+    [history, "OK."],
+  );
+  expect(calls).toEqual(["complete", "complete"]);
+  expect(result).toStrictEqual({ kind: "clarify", question: expected });
+});
+
+it("does not repeat a plural question when reviewing a removal request", async () => {
+  const prior = "Which blue blocks do you mean?";
+  const { line } = await converse(
+    "Could you remove these blue blocks?",
+    "en",
+    { kind: "review" },
+    { kind: "clarify", question: "Which blue block should I remove?" },
+    undefined,
+    ["I was thinking about the blue blocks.", prior],
+  );
+  expect(line).not.toBe(prior);
+  expect(line).not.toContain("Which blue block should I remove?");
+});
+
+it.each(["en", "zh-CN"] as const)(
+  "asks about the comparison after unsupported drafts in %s",
+  async (language) => {
+    const owner = "This looks like a kite.";
+    const reply = language === "en" ? "It looks like a kite." : "看起来像一只风筝。";
+    const { line, result, calls } = await converse(
+      owner,
+      language,
+      { kind: "chat", reply },
+      { kind: "chat", topic: owner, basis: "owner", reply },
+      { reply },
+    );
+    expect(calls).toEqual(["complete", "complete", "repair"]);
+    expect(result.kind).toBe("clarify");
+    expect(line).toMatch(language === "en" ? /part|impression/iu : /哪.*像/u);
+    expect(line).not.toMatch(/方块|位置|风筝|block|kite|place|reference/iu);
+  },
+);
+
+it.each([
+  ["That resembles a paper kite!", true],
+  ["This looks like a good idea.", false],
+  ["It looks like a short walk.", false],
+] as const)("does not borrow the rejected subject for %s", async (owner, comparison) => {
+  const reply = "It looks like a dragon.";
+  const { line, result } = await converse(
+    owner,
+    "en",
+    { kind: "chat", reply },
+    { kind: "chat", topic: owner, basis: "owner", reply },
+    { reply },
+  );
+  expect(line).not.toMatch(/dragon/iu);
+  expect(/part|impression/iu.test(line)).toBe(comparison);
+  if (comparison) {
+    expect(result.kind).toBe("clarify");
+    expect(line).not.toMatch(/block|place|reference/iu);
+  }
+});
 
 it.each([
   ["zh-CN", shell, "没错，看上去很像一枚贝壳。", "你觉得它像一枚贝壳。"],
