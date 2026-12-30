@@ -1,6 +1,24 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createCompanionHarness, teardownCompanionHarnesses } from "../support/companionHarness.js";
 
+// Make one cooldown timer wake early. Leave the system clock and subsequent
+// waits real, including the original uninterrupted follow test below.
+const early = vi.hoisted(() => ({ armed: false, interrupted: false }));
+vi.mock("node:timers/promises", async (importOriginal) => {
+  const real = await importOriginal<typeof import("node:timers/promises")>();
+  return {
+    ...real,
+    setTimeout: (ms: number, ...args: unknown[]) => {
+      if (early.armed && ms > 2000 && ms <= 4000) {
+        early.armed = false;
+        early.interrupted = true;
+        return real.setTimeout(ms - 200, ...args);
+      }
+      return real.setTimeout(ms, ...args);
+    },
+  };
+});
+
 const active: Awaited<ReturnType<typeof createCompanionHarness>>[] = [];
 afterEach(async () => teardownCompanionHarnesses(active.splice(0)));
 const point = (x: number, z = 0) => ({ x, y: 64, z });
@@ -129,6 +147,32 @@ const catchOwner = (game: Awaited<ReturnType<typeof setup>>["game"]) => {
   Object.assign(game, { teleportToOwner: tp });
   return tp;
 };
+it("waits out the remaining cooldown after an early wake without dropping the follow", async () => {
+  const { h, game, step, tell, until } = await setup();
+  const tp = catchOwner(game);
+  step.mockRejectedValue(impassable());
+  game.world.ownerPosition = point(8);
+  const started = Date.now();
+  tell("跟我走");
+  await until(() => expect(game.chatLog.join("")).toContain("已传送"));
+  const id = h.taskController.current()!.id;
+  early.armed = true;
+  try {
+    game.world.ownerPosition = point(14);
+    await until(() => expect(step).toHaveBeenCalledTimes(2));
+    expect(tp).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(tp).toHaveBeenCalledTimes(2), { timeout: 5500, interval: 30 });
+    expect(early.interrupted).toBe(true);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(4000);
+    expect(game.world.botPosition).toEqual(point(14));
+    expect(h.taskController.current()?.id).toBe(id);
+  } finally {
+    early.armed = false;
+    early.interrupted = false;
+    tell("停下");
+  }
+}, 9000);
+
 it("recovers a dry-walk failure on the next leg after recall, honoring the shared cooldown", async () => {
   const { h, game, step, tell, until } = await setup();
   const tp = catchOwner(game);

@@ -7141,8 +7141,21 @@ export class CompanionService {
           };
           const followRecovery: Parameters<typeof runOwnerFollow>[2] = {
             prepare: async (signal) => {
-              const wait = this.nextRecallAt - Date.now();
-              if (wait > 0) await waitForRecall(Math.min(4000, wait), undefined, { signal });
+              // A timer can wake just before the wall-clock deadline. Finish
+              // this cooldown only, without waiting through a new reservation.
+              const deadline = this.nextRecallAt;
+              const stopWaitingAt = performance.now() + 4000;
+              let now = Date.now();
+              while (now < deadline) {
+                const remaining = deadline - now;
+                const available = Math.ceil(stopWaitingAt - performance.now());
+                if (remaining > 4000 || available <= 0 || !current() || signal.aborted)
+                  return false;
+                await waitForRecall(Math.min(remaining, available), undefined, { signal });
+                const wake = Date.now();
+                if (wake < now || deadline !== this.nextRecallAt) return false;
+                now = wake;
+              }
               if (
                 !current() ||
                 signal.aborted ||
