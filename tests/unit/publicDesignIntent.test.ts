@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { designDiscussion } from "../../src/companion/designEvidence.js";
 import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
 import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
@@ -10,6 +11,7 @@ type Scene = {
   purpose: "discuss" | "place";
   draft: object;
   repair?: object;
+  earlier?: { role: "owner" | "companion"; text: string }[];
 };
 
 async function simulate(scene: Scene) {
@@ -28,6 +30,7 @@ async function simulate(scene: Scene) {
       preferences: {},
       hasNewEvidence: true,
       recent: [
+        ...(scene.earlier ?? []),
         { role: "owner", text: "The sketch uses blocks." },
         { role: "companion", text: "我们在讨论草图。" },
         { role: "owner", text: scene.prior },
@@ -50,6 +53,11 @@ async function simulate(scene: Scene) {
   let drafted = false;
   const respond = async (prompt: string) => {
     if (/\bpurpose\b/u.test(prompt) && /\bdiscuss\b/u.test(prompt) && /\bgather\b/u.test(prompt)) {
+      if (scene.earlier) {
+        const record = JSON.parse(prompt.split("\n").at(-1)!);
+        expect(record.recent).toEqual(input.dialogue?.recent?.slice(-12));
+        expect(record.ownerMessage).toBe(scene.current);
+      }
       checked = true;
       return JSON.stringify({ purpose: scene.purpose });
     }
@@ -156,4 +164,33 @@ it("checks a placement proposal even when a corner question is pending", async (
   expect(checked).toBe(true);
   expect(result.kind).toBe("clarify");
   expect(result.question).toMatch(/右下.*左上.*背包.*空/u);
+});
+
+it("keeps the same six turns when checking who should place blocks", async () => {
+  const earlier = Array.from({ length: 5 }, (_, i) => [
+    { role: "owner" as const, text: "Detail " + i },
+    { role: "companion" as const, text: "Part " + i },
+  ]).flat();
+  const { checked, result } = await simulate({
+    ...diagonal,
+    earlier,
+    answer: "Which corners do you mean?",
+    purpose: "place",
+    draft: { kind: "review" },
+  });
+  expect(checked).toBe(true);
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/背包.*空/u);
+});
+
+it("clarifies whether an aligned colour change means stacking or replacing", () => {
+  const d = designDiscussion("Same spot?", ["A row of six blocks.", "Next blue."]);
+  const zh = d?.choiceSummary(false);
+  const en = d?.choiceSummary(true);
+  expect(zh).toMatch(/蓝色.*上方.*替换.*？$/u);
+  expect(en).toMatch(/blue.*above.*replace.*[?]$/u);
+  for (const line of [zh, en]) expect(d?.conflicts(line!)).toBe(false);
+  expect(
+    designDiscussion("Same spot?", ["Walk to the gate.", "Next blue."])?.choiceSummary(false) ?? "",
+  ).not.toContain("替换");
 });

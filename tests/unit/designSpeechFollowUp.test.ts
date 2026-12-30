@@ -75,6 +75,52 @@ async function checkPosition(
   return { result, prompts };
 }
 
+const postPlan = [
+  ["Please select either long end for a post.", "设计中，我选一条长边作为柱子的起点。"],
+  ["Extend five blocks up.", "设计中，柱子向上延伸五格。"],
+  ["1 post outwards!", "柱子朝向外侧。"],
+];
+const coverageQuery = "Entire long end?";
+const approval = "Nope, it is fine!";
+
+it("answers coverage and keeps the plan without projecting or placing a post", async () => {
+  const history = [...postPlan, [coverageQuery, "长边上有一个柱子朝外，覆盖范围还没定。"]];
+  for (const draft of ["好的，保持原方案。", "我会向外放五格。", "柱子占满整条长边。"]) {
+    const context = positionContext(approval, history, "zh-CN");
+    const follow = buildLocalFollowUp(context, buildOwnerIntentTurn(context))!;
+    const complete = async () => JSON.stringify({ kind: "chat", reply: draft });
+    const result = JSON.parse(await follow(complete, complete));
+    expect(result).toEqual({
+      kind: "chat",
+      reply: "好，柱子不占满整条长边，就维持当前方案。",
+      memoryCandidates: [],
+    });
+  }
+});
+
+it("keeps both meanings in English when the model only acknowledges the plan", async () => {
+  const prior = "One post faces outward on the long edge. Its width isn't specified.";
+  const { result } = await checkPosition(approval, [...postPlan, [coverageQuery, prior]], {
+    reply: "Sounds good.",
+  });
+  expect(result.kind).toBe("chat");
+  expect(result.reply).toBe(
+    "The post doesn't span the whole long edge. Let's keep the current plan.",
+  );
+});
+
+it.each([
+  "Do you mean its height?",
+  "Should it extend by a block?",
+  "One post faces outward on the short edge. Its width isn't specified.",
+  "One post faces outward on the long edge. Its width isn't specified. Is it tall?",
+])("keeps a neutral acknowledgement after a competing reference %s", async (prior) => {
+  const { result } = await checkPosition(approval, [...postPlan, [coverageQuery, prior]], {
+    reply: "Sounds good.",
+  });
+  expect(result.reply).toBe("Sounds good.");
+});
+
 it("repeats the evidence format after a second error without accepting an invalid link", async () => {
   const previous = [
     ["The red block is on the left side of the blue tower", "你是指红色方块在蓝色塔的左侧吗？"],
@@ -106,6 +152,9 @@ it("repeats the evidence format after a second error without accepting an invali
     checkPosition("Oops, I meant right", previous, first, [second, last]);
   const { result, prompts } = await verify(good);
   expect(prompts).toHaveLength(3);
+  expect(prompts[2]).toContain(previous[0]![1]!);
+  expect(prompts[2]).toContain(reply);
+  expect(prompts[2]).toContain("单独更正左右方向只摘最短方位词");
   expect(prompts[2]).toContain("没有逐字引用最新消息");
   expect(prompts[2]).toContain('"links":{"subject":["原文","译文"]');
   expect(prompts[2]).toContain("reply 和各词对右侧必须用设置语言");

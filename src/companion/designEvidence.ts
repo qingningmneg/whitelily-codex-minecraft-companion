@@ -5021,7 +5021,7 @@ export function designDiscussion(
       ? [
           "刚换到" +
             sameLayout.zh +
-            "部分。确认方案里是否沿用此前的方块位置，不能把这句话当成人物是否移动，也不能断定已经放置。",
+            "部分，具体位置还没定。问清是叠在原位置上方，还是替换原处的方块。不要判断人物是否移动，也不要声称已经放置。",
         ]
       : []),
     ...(floor ? [floor.note] : []),
@@ -5468,8 +5468,10 @@ export function designDiscussion(
           : "是指朝" + landmarkColour.zh + "部分的" + sideTerm + "侧靠近 " + closer + " 格吗？";
       if (sameLayout)
         return en
-          ? "Should the " + sameLayout.en + " blocks use the same positions in the design?"
-          : "方案里的" + sameLayout.zh + "部分也沿用之前的方块位置吗？";
+          ? "Should the " +
+              sameLayout.en +
+              " blocks go above the original positions or replace the blocks there?"
+          : "设计里，" + sameLayout.zh + "方块要叠在原位置上方，还是替换原来的方块？";
       if (middle) return middle.summary(en);
       if (corners) return corners.summary(en);
       if (centre) return centre.summary(en);
