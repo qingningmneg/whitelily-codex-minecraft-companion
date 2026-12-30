@@ -7798,6 +7798,261 @@ describe("MineflayerAdapter", () => {
       const controller = new AbortController();
       return { bot, adapter, controller, signal: controller.signal };
     }
+    describe("camp pickup stop", () => {
+      async function pickupFixture(dx = 1, dz = 0) {
+        const fixture = await dryFixture();
+        const { bot, adapter, signal } = fixture;
+        const controls = new Set<string>();
+        bot.setControlState.mockImplementation((key: string, down: boolean) => {
+          if (down) controls.add(key);
+          else controls.delete(key);
+        });
+        bot.clearControlStates.mockImplementation(() => controls.clear());
+        Object.assign(bot, {
+          getControlState: (key: string) => controls.has(key),
+          jumpQueued: false,
+          physicsEnabled: true,
+          physics: {
+            movementSpeedAttribute: "speed",
+            defaultSlipperiness: 0.6,
+            sneakSpeed: 0.3,
+            playerHalfWidth: 0.3,
+          },
+        });
+        const speed = { value: 0.10000000149, modifiers: [] };
+        const entity = Object.assign(bot.entity, {
+          width: 0.6,
+          yaw: Math.atan2(-dx, -dz),
+          velocity: { x: 0, y: -0.0784, z: 0 },
+          onGround: true,
+          isCollidedHorizontally: false,
+          isInWater: false,
+          isInLava: false,
+          effects: {},
+          attributes: { speed },
+        });
+        const finder = Object.assign(bot.pathfinder, {
+          goal: null as unknown,
+          isMoving: () => false,
+          isMining: () => false,
+          isBuilding: () => false,
+        });
+        const target = cell(dx, dz);
+        const feet = { x: 0.5 + dx * 0.82, y: 64, z: 0.5 + dz * 0.82 };
+        const item = {
+          x: feet.x + dx * 1.44 + dz * 0.6,
+          y: 64,
+          z: feet.z + dz * 1.44 + dx * 0.6,
+        };
+        const stop = {
+          begin: vi.fn(() => performance.now() + 245),
+          sample: vi.fn<() => typeof item | undefined>(() => item),
+          applied: vi.fn(),
+        };
+        const walk = (mode = "ok") => {
+          finder.goto.mockImplementationOnce(async (goal) => {
+            entity.position = feet;
+            finder.goal = goal;
+            bot.emit("goal_reached", mode === "wrong" ? {} : goal);
+            if (mode !== "busy") finder.goal = null;
+          });
+          return adapter.moveTo(target, signal, [cell(0), target], undefined, undefined, stop);
+        };
+        return { ...fixture, controls, speed, entity, feet, item, stop, walk };
+      }
+
+      it.each([
+        [1, 0],
+        [-1, 0],
+        [0, 1],
+        [0, -1],
+      ] as const)("holds forward for one tick only along %i,%i", async (dx, dz) => {
+        const { bot, controls, feet, stop, walk } = await pickupFixture(dx, dz);
+        const listeners = ["move", "physicsTick", "goal_reached"].map((e) => bot.listenerCount(e));
+        const moving = walk();
+        await settleMicrotasks();
+        expect([...controls]).toEqual(["sneak", "forward"]);
+        bot.emit("move");
+        expect(controls.has("sneak")).toBe(true);
+        feet.x += dx * 0.0294;
+        feet.z += dz * 0.0294;
+        bot.emit("physicsTick");
+        expect([...controls]).toEqual(["sneak"]);
+        bot.emit("move");
+        expect(controls.size).toBe(0);
+        stop.sample.mockReturnValue(undefined);
+        bot.emit("physicsTick");
+        await moving;
+        expect(stop.begin).toHaveBeenCalledOnce();
+        expect(stop.applied).toHaveBeenCalledOnce();
+        expect(stop.sample.mock.calls.length).toBeGreaterThanOrEqual(3);
+        expect(bot.pathfinder.goto).toHaveBeenCalledOnce();
+        expect(["move", "physicsTick", "goal_reached"].map((e) => bot.listenerCount(e))).toEqual(
+          listeners,
+        );
+      });
+
+      it.each([
+        "wrong",
+        "busy",
+        "yaw",
+        "moving",
+        "speed",
+        "near",
+        "far",
+        "side",
+        "center",
+        "late",
+        "gone",
+      ])("skips unsupported arrival %s", async (mode) => {
+        const { bot, feet, item, speed, entity, stop, walk } = await pickupFixture();
+        if (mode === "yaw") entity.yaw = 0;
+        if (mode === "moving") entity.velocity.z = 0.001;
+        if (mode === "speed") speed.value = 0.11;
+        if (mode === "near") item.x = feet.x + 1.424;
+        if (mode === "far") item.x = feet.x + 1.446;
+        if (mode === "side") item.z = feet.z + 1.391;
+        if (mode === "center") {
+          feet.x = 1.43;
+          item.x = feet.x + 1.44;
+        }
+        if (mode === "late") stop.begin.mockImplementation(() => performance.now() + 40);
+        if (mode === "gone") stop.sample.mockReturnValue(undefined);
+        await walk(mode);
+        expect(bot.setControlState).not.toHaveBeenCalled();
+        expect(stop.applied).not.toHaveBeenCalled();
+      });
+
+      it.each(["plain", "missing", "modified", "ambiguous", "fallback", "version"])(
+        "checks the protocol and physics speed keys for 1.21.5 (%s)",
+        async (mode) => {
+          const { bot, entity, speed, controls, stop, walk } = await pickupFixture();
+          const require = createRequire(import.meta.url);
+          const data = require("minecraft-data")("1.21.5");
+          const physics = require("prismarine-physics").Physics(data, {});
+          const packet = data.protocol.play.toClient.types.packet_entity_update_attributes;
+          const names = packet[1][1].type[1].type[1][0].type[1].mappings;
+          const key = Object.values(names).find((k) => k === "generic.movement_speed");
+          expect(key).toBe("generic.movement_speed");
+          expect(physics.movementSpeedAttribute).toBe("minecraft:movement_speed");
+          if (mode === "fallback") physics.playerSpeed = 0.12;
+          Object.assign(bot, { version: mode === "version" ? "1.20" : "1.21.5", physics });
+          Object.assign(entity, {
+            attributes: {
+              ...(mode === "missing"
+                ? {}
+                : { [String(key)]: mode === "modified" ? { ...speed, modifiers: [{}] } : speed }),
+              ...(mode === "ambiguous" ? { [physics.movementSpeedAttribute]: speed } : {}),
+            },
+          });
+          const walking = walk();
+          await settleMicrotasks();
+          const active = [...controls];
+          stop.sample.mockReturnValue(undefined);
+          bot.emit("physicsTick");
+          await walking;
+          expect(active).toEqual(mode === "plain" ? ["sneak", "forward"] : []);
+        },
+      );
+
+      it("allows a small heading offset with room for all lateral glide", async () => {
+        const { bot, entity, feet, stop, controls, walk } = await pickupFixture();
+        feet.z -= 0.029906;
+        entity.yaw = Math.atan2(-0.179197, -0.029906);
+        const moving = walk();
+        await settleMicrotasks();
+        expect(controls.has("forward")).toBe(true);
+        stop.sample.mockReturnValue(undefined);
+        bot.emit("physicsTick");
+        await moving;
+        expect(stop.applied).toHaveBeenCalledOnce();
+      });
+
+      it("keeps sneak through the position event even if collection arrives on the first tick", async () => {
+        const { bot, stop, feet, controls, walk } = await pickupFixture();
+        const moving = walk();
+        await settleMicrotasks();
+        stop.sample.mockReturnValue(undefined);
+        feet.x += 0.0294;
+        bot.emit("physicsTick");
+        const beforePacket = [...controls];
+        bot.emit("move");
+        await moving;
+        expect(beforePacket).toEqual(["sneak"]);
+        expect(controls.size).toBe(0);
+        expect(stop.applied).toHaveBeenCalledOnce();
+      });
+
+      it("clears a stalled input at the shared deadline without claiming a tick", async () => {
+        const { bot, stop, controls, walk } = await pickupFixture();
+        vi.useFakeTimers();
+        try {
+          stop.begin.mockImplementation(() => performance.now() + 210);
+          const moving = walk();
+          await settleMicrotasks();
+          expect(controls.has("forward")).toBe(true);
+          await vi.advanceTimersByTimeAsync(210);
+          await moving;
+          bot.emit("physicsTick");
+          expect(controls.size).toBe(0);
+          expect(stop.applied).not.toHaveBeenCalled();
+        } finally {
+          vi.useRealTimers();
+        }
+      });
+
+      it("does not count a navigation reset as a physical tick", async () => {
+        const { bot, stop, controls, walk } = await pickupFixture();
+        const moving = walk();
+        await settleMicrotasks();
+        bot.emit("goal_updated", {});
+        expect(controls.size).toBe(0);
+        expect(stop.applied).not.toHaveBeenCalled();
+        await expect(moving).rejects.toThrow();
+      });
+
+      it("ignores the option on an approach or a longer corridor", async () => {
+        const { bot, adapter, signal, stop } = await pickupFixture();
+        for (const n of [1, 2]) {
+          bot.entity.position = cell(0);
+          bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+            Object.assign(bot.pathfinder, { goal });
+            bot.entity.position = { x: n + 0.32, y: 64, z: 0.5 };
+            bot.emit("goal_reached", goal);
+            Object.assign(bot.pathfinder, { goal: null });
+          });
+          const route = n === 1 ? [cell(0), cell(1)] : [cell(0), cell(1), cell(2)];
+          await adapter.moveTo(
+            cell(n),
+            signal,
+            route,
+            undefined,
+            n === 1 ? () => true : undefined,
+            stop,
+          );
+        }
+        expect(stop.begin).not.toHaveBeenCalled();
+      });
+
+      it.each(["abort", "unsafe"])("releases immediately on %s", async (reason) => {
+        const { bot, controls, controller, stop, walk } = await pickupFixture();
+        const moving = walk();
+        await settleMicrotasks();
+        expect(controls.has("forward")).toBe(true);
+        if (reason === "abort") controller.abort();
+        else {
+          stop.sample.mockImplementation(() => {
+            throw new Error("unsafe");
+          });
+          bot.emit("physicsTick");
+        }
+        expect(controls.size).toBe(0);
+        await expect(moving).rejects.toThrow();
+        bot.emit("physicsTick");
+        expect(controls.size).toBe(0);
+      });
+    });
+
     it("revokes the pending terrain restart when the adapter loses the walk", async () => {
       const { bot, adapter, signal } = await dryFixture();
       const navigation = await import("../../src/minecraft/explorationNavigation.js");

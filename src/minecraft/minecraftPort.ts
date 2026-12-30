@@ -11,6 +11,14 @@ export const ORE_SURVEY_RADIUS = 6;
 export type DryProbeFailure =
   "dryStartBlocked" | "dryEndBlocked" | "dryNoPath" | "dryInvalidPath" | "dryRecheckBlocked";
 
+// Local to one already approved recovery step. The returned deadline is
+// monotonic and shared with the normal post-arrival settling window.
+export interface CampPickupStop {
+  begin(): number;
+  sample(): Vec3 | undefined;
+  applied(): void;
+}
+
 export interface InspectedBlock {
   readonly name: string;
   readonly position: Vec3;
@@ -157,6 +165,7 @@ export interface MinecraftPort {
     corridor?: readonly Vec3[],
     purpose?: "retreat",
     timberApproachSafe?: () => boolean,
+    campPickupStop?: CampPickupStop,
   ): Promise<void>;
   followPositions?(username: string): { bot: Vec3; owner: Vec3 } | undefined;
   watchOwnerSafety?(username: string, stop: (reason: "hurt" | "lost") => void): () => void;

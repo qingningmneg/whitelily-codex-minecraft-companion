@@ -1,7 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Vec3, WorldSnapshot, GameAction } from "../domain/types.js";
 import { loadedHostileWithin } from "../minecraft/mineflayerObservation.js";
-import type { MinecraftPort } from "../minecraft/minecraftPort.js";
+import type { CampPickupStop, MinecraftPort } from "../minecraft/minecraftPort.js";
 import { validateBlockPlan } from "../actions/blockPlanValidator.js";
 import { horizontal, walkingCell, sameCell, pathCharge } from "../resources/explorationRoute.js";
 import { up, dryStand, type Terrain } from "./journeyRoute.js";
@@ -1088,6 +1088,7 @@ export class TimberCamp {
       a: CampAction,
       pre: (current: WorldSnapshot) => boolean,
       corridor?: Vec3[],
+      campPickupStop?: CampPickupStop,
     ) => {
       const travel = corridor ? pathCharge(corridor) : 0;
       const estimatedTravelDistance = budget.unconfirmedTravel() + travel;
@@ -1170,6 +1171,7 @@ export class TimberCamp {
             }
           },
           ...(corridor ? { corridor } : {}),
+          ...(campPickupStop ? { campPickupStop } : {}),
         },
       );
       if (refusal) {
@@ -1186,6 +1188,14 @@ export class TimberCamp {
         result.status === "completed" && ok(),
         "掩体动作未确认：" + a.kind + " " + result.status,
       );
+    };
+    let adjustmentPending = false;
+    const traceStop = (adjustment: "eligible" | "applied" | "collected" | "unconfirmed") => {
+      try {
+        ctx.trace?.("camp_pickup", { adjustment });
+      } catch {
+        // A diagnostic cannot change the control state or prove collection.
+      }
     };
     const ownerSafe = () => mc.followPositions?.(ownerUsername);
     const seen = this.recovered;
@@ -1222,15 +1232,15 @@ export class TimberCamp {
       const move = async (
         path: Vec3[],
         permitted: (snapshot: WorldSnapshot) => boolean = () => true,
+        atPost?: (snapshot: WorldSnapshot) => Vec3 | undefined,
       ) => {
         const from = path[0]!,
           to = path.at(-1)!;
-        const pre = (current: WorldSnapshot) => {
+        const safeAt = (current: WorldSnapshot, feet: Vec3) => {
           const pair = ownerSafe();
           return !!(
             pair &&
-            permitted(current) &&
-            sameCell(walkingCell(mc, pair.bot), from) &&
+            sameCell(walkingCell(mc, pair.bot), feet) &&
             path.every(
               (p, i) =>
                 campCornersSafe(path[i - 1], p, current, site, pair.owner) &&
@@ -1242,9 +1252,57 @@ export class TimberCamp {
             )
           );
         };
+        const pre = (current: WorldSnapshot) => permitted(current) && safeAt(current, from);
         guard(pre(w), "过夜路线不是空旷干路");
-        await execute(w, { kind: "move_to", position: to }, pre, path);
-        await sleep(245, undefined, { signal });
+        // This is the original settling window, shared with the in-cell stop.
+        // pre() intentionally applies to the departure cell only.
+        const spawn = w.worldSpawn!;
+        let until: number | undefined;
+        let active = true;
+        const stop: CampPickupStop | undefined = atPost
+          ? {
+              begin: () => {
+                guard(active && ok(), "掩体回收授权已失效");
+                if (until === undefined) {
+                  until = performance.now() + 245;
+                  traceStop("eligible");
+                }
+                const b = tasks.budgetSnapshot();
+                guard(b.active && b.startedAt !== null, "掩体回收额度已失效");
+                return Math.min(
+                  until,
+                  performance.now() + (b.startedAt + b.limits.maxDurationMs - Date.now()),
+                );
+              },
+              sample: () => {
+                guard(active && ok() && mc.campSafetySnapshot, "无法复核回收落脚点");
+                const current = checkScene(mc.campSafetySnapshot(ownerUsername));
+                guard(
+                  intact() &&
+                    safeAt(current, to) &&
+                    sameCell(current.worldSpawn!, spawn) &&
+                    sameCell(walkingCell(mc, current.botPosition), to) &&
+                    Math.abs(current.botPosition.y - to.y) < 0.03 &&
+                    recoveryFits(current.timeOfDay, this.installed.size, true),
+                  "掩体回收落脚点或时段发生变化",
+                );
+                return atPost(current);
+              },
+              applied: () => {
+                if (active && !adjustmentPending) {
+                  adjustmentPending = true;
+                  traceStop("applied");
+                }
+              },
+            }
+          : undefined;
+        try {
+          await execute(w, { kind: "move_to", position: to }, pre, path, stop);
+        } finally {
+          active = false;
+        }
+        const settle = until === undefined ? 245 : until - performance.now();
+        if (settle > 0) await sleep(settle, undefined, { signal });
         w = await observe();
         guard(
           sameCell(walkingCell(mc, w.botPosition), to) && Math.abs(w.botPosition.y - to.y) < 0.03,
@@ -1887,6 +1945,79 @@ export class TimberCamp {
                 ),
               "侧柱外掉落物已变化",
             );
+            // Only a single known log just beyond the far diagonal of this
+            // cleared post can benefit from stopping closer to its centre.
+            // No new destination, extra leg or change to the return check.
+            const original = unclaimed.length === 1 ? unclaimed[0] : undefined;
+            const matchesOriginal = (d: ColumnDrop) => {
+              if (
+                !original ||
+                d.witness !== original.witness ||
+                d.id !== original.id ||
+                !d.witness.matches(d.id) ||
+                seen.has(d.id)
+              )
+                return false;
+              const pos = d.position;
+              return (
+                landed(pos) &&
+                gap(pos, center(side)) <= 1.75 &&
+                Math.abs(Math.floor(pos.x) - side.x) === 1 &&
+                Math.abs(Math.floor(pos.z) - side.z) === 1 &&
+                Math.floor(pos.x) === Math.floor(original.position.x) &&
+                Math.floor(pos.z) === Math.floor(original.position.z) &&
+                gap(pos, original.position) <= 0.04
+              );
+            };
+            let atPost: ((current: WorldSnapshot) => Vec3 | undefined) | undefined;
+            const drop = afterProbe.length === 1 ? afterProbe[0] : undefined;
+            if (
+              this.pickupScope === "cleared-column" &&
+              !prior &&
+              drop &&
+              missing === 1 &&
+              horizontal(c, side) === 1 &&
+              matchesOriginal(drop)
+            ) {
+              const along =
+                (drop.position.x - side.x - 0.5) * (side.x - c.x) +
+                (drop.position.z - side.z - 0.5) * (side.z - c.z);
+              const spare = tasks.budgetSnapshot();
+              if (
+                along > 1.22 &&
+                along < 1.37 &&
+                spare.active &&
+                spare.startedAt !== null &&
+                spare.startedAt + spare.limits.maxDurationMs - Date.now() > 3000 &&
+                spare.toolCalls + 10 + 6 * this.installed.size <= spare.limits.maxToolCalls &&
+                spare.horizontalTravel + 2 <= Math.min(24, spare.limits.maxHorizontalTravel) &&
+                recoveryFits(w.timeOfDay + 20, this.installed.size, true)
+              ) {
+                await probe(side, c);
+                w = await observe();
+                atPost = (current) => {
+                  const pending = drops();
+                  // The inventory packet may trail the pickup event. Stop
+                  // input immediately, then require both in the normal check.
+                  if (
+                    !pending.length &&
+                    drop.witness.collectedId?.() === drop.id &&
+                    drop.witness.collected(drop.id)
+                  )
+                    return;
+                  const now = pending[0];
+                  guard(
+                    now &&
+                      pending.length === 1 &&
+                      stock(current) === wanted - 1 &&
+                      matchesOriginal(now) &&
+                      gap(now.position, drop.position) <= 0.04,
+                    "原木拾取凭据、位置或库存已变化",
+                  );
+                  return now.position;
+                };
+              }
+            }
             // The executor can await preparation between the probe and dispatch.
             // Reuse the live inventory and our own witnesses for each outward
             // step. Return legs do not require a drop to still exist.
@@ -1949,7 +2080,7 @@ export class TimberCamp {
                 return unchanged;
               };
               try {
-                await move([from, to], permitted);
+                await move([from, to], permitted, extra ? undefined : atPost);
                 return true;
               } catch (error) {
                 // Only the exact pre-dispatch refusal can skip an outward
@@ -2038,6 +2169,10 @@ export class TimberCamp {
         }
         guard(stock(w) === this.before - this.installed.size && centred(), "掩体原木未收齐");
         finishColumn();
+        if (adjustmentPending) {
+          adjustmentPending = false;
+          traceStop("collected");
+        }
       };
       if (!raising && this.loose) {
         const prior = this.loose;
@@ -2365,6 +2500,7 @@ export class TimberCamp {
       });
       return false;
     } finally {
+      if (adjustmentPending) traceStop("unconfirmed");
       for (const watch of watches) watch.dispose();
       if (budget.checkLease(lease).ok) budget.end();
     }

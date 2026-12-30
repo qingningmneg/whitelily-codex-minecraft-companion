@@ -3,6 +3,7 @@ import { ActionExecutor, type ActionSafety } from "../../src/actions/actionExecu
 import type { GameAction, SafetyDecision } from "../../src/domain/types.js";
 import { FakeMinecraftPort } from "../../src/minecraft/fakeMinecraftPort.js";
 import type {
+  MinecraftPort,
   BlockSearchResult,
   FoodDelta,
   FurnaceSnapshot,
@@ -1015,6 +1016,32 @@ describe("ActionExecutor", () => {
     await expect(wait).resolves.toEqual({ status: "failed", reason: "action timed out" });
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it.each(["live", "no inventory", "no guard", "no corridor", "stale"] as const)(
+    "limits the pickup stop to a live local camp move (%s)",
+    async (mode) => {
+      const mc = new FakeMinecraftPort();
+      const executor = createActionExecutorHarness(mc, { kind: "allow" });
+      const target = { x: 5, y: 64, z: 3 };
+      const corridor = [{ ...target, x: 4 }, target];
+      const state = { live: true };
+      const sample = vi.fn(() => target);
+      const move = vi.spyOn(mc as MinecraftPort, "moveTo").mockImplementation(async (...args) => {
+        if (mode === "stale") state.live = false;
+        args[5]?.sample();
+      });
+      const result = await executor.execute({ kind: "move_to", position: target }, context, {
+        isLive: () => state.live,
+        ...(mode === "no inventory" ? {} : { timberInventory: true }),
+        ...(mode === "no guard" ? {} : { roadStillSafe: () => true }),
+        ...(mode === "no corridor" ? {} : { corridor }),
+        campPickupStop: { begin: () => performance.now() + 245, sample, applied: () => {} },
+      });
+      expect(move).toHaveBeenCalledOnce();
+      expect(sample).toHaveBeenCalledTimes(mode === "live" ? 1 : 0);
+      if (mode === "stale") expect(result.status).not.toBe("completed");
+    },
+  );
 
   it.each(["entered", "unknown", "safe", "ordinary"] as const)(
     "polls only an active camp swing and drains its timer: %s",

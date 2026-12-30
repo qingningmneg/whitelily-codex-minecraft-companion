@@ -45,6 +45,7 @@ import {
   type BlockSearchQuery,
   type BlockSearchResult,
   type BreakTarget,
+  type CampPickupStop,
   type FoodDelta,
   type FurnaceSnapshot,
   type InspectedBlock,
@@ -970,6 +971,101 @@ function corridorTrace(bot: Bot, route: readonly Vec3[]) {
       });
     },
   };
+}
+
+// prismarine-physics 1.11.0 advances 0.0294 on the first crouched tick.
+// With friction 0.546 the entire glide is <0.065, including that tick.
+function pickupFooting(bot: Bot, target: Vec3) {
+  const entity = bot.entity as Bot["entity"] & {
+    isInWater?: boolean;
+    isInLava?: boolean;
+    isInWeb?: boolean;
+    isCollidedHorizontally?: boolean;
+    attributes?: Record<string, { value: number; modifiers: unknown[] }>;
+  };
+  const physics = bot.physics as Bot["physics"] & {
+    movementSpeedAttribute?: string;
+    playerSpeed?: number;
+    defaultSlipperiness?: number;
+    sneakSpeed?: number;
+    playerHalfWidth?: number;
+  };
+  const key = physics?.movementSpeedAttribute;
+  const direct = key && entity.attributes?.[key];
+  // In 1.21.5 the protocol decoder uses the old attribute name. The
+  // physics library then uses its own default. Verify BOTH values and
+  // reject conflicting evidence rather than rewriting entity attributes.
+  const packet = entity.attributes?.["generic.movement_speed"];
+  const speed =
+    key === "minecraft:movement_speed" && packet
+      ? bot.version === "1.21.5" && !direct && physics.playerSpeed === 0.1 && packet
+      : direct;
+  const feet = minecraftVec3(target);
+  const support = bot.blockAt(feet.offset(0, -1, 0), false);
+  const finder = bot.pathfinder;
+  return (
+    finder.goal === null &&
+    finder.isMoving?.() === false &&
+    finder.isMining?.() === false &&
+    finder.isBuilding?.() === false &&
+    bot.physicsEnabled === true &&
+    bot.game.gameMode === "survival" &&
+    !bot.isSleeping &&
+    !entity.vehicle &&
+    !entity.elytraFlying &&
+    "jumpQueued" in bot &&
+    bot.jumpQueued === false &&
+    entity.onGround === true &&
+    entity.isInWater === false &&
+    entity.isInLava === false &&
+    !entity.isInWeb &&
+    entity.isCollidedHorizontally === false &&
+    entity.width === 0.6 &&
+    entity.position.y === target.y &&
+    Math.abs(entity.position.x - target.x - 0.5) <= 0.2 &&
+    Math.abs(entity.position.z - target.z - 0.5) <= 0.2 &&
+    entity.velocity?.y >= -0.08 &&
+    entity.velocity.y <= 0 &&
+    Object.keys(entity.effects ?? {}).length === 0 &&
+    physics.defaultSlipperiness === 0.6 &&
+    physics.sneakSpeed === 0.3 &&
+    physics.playerHalfWidth === 0.3 &&
+    speed &&
+    Number.isFinite(speed.value) &&
+    Math.abs(speed.value - 0.1) <= 1e-8 &&
+    Array.isArray(speed.modifiers) &&
+    speed.modifiers.length === 0 &&
+    support &&
+    ["stone", "dirt", "grass_block", "coarse_dirt", "podzol"].includes(support.name) &&
+    bot.blockAt(feet, false)?.name === "air" &&
+    bot.blockAt(feet.offset(0, 1, 0), false)?.name === "air"
+  );
+}
+
+function canStartPickup(bot: Bot, from: Vec3, to: Vec3, item: Vec3) {
+  const { position, velocity, yaw } = bot.entity;
+  const dx = to.x - from.x;
+  const dz = to.z - from.z;
+  const along = (item.x - position.x) * dx + (item.z - position.z) * dz;
+  const across = (item.x - position.x) * dz - (item.z - position.z) * dx;
+  const center = (to.x + 0.5 - position.x) * dx + (to.z + 0.5 - position.z) * dz;
+  return (
+    pickupFooting(bot, to) &&
+    velocity.x === 0 &&
+    velocity.z === 0 &&
+    // At cos >= 0.98 the first tick gains >0.028 along the corridor.
+    // Total lateral drift is <0.014, even before velocity truncation.
+    -Math.sin(yaw) * dx - Math.cos(yaw) * dz >= 0.98 &&
+    Math.abs((to.x + 0.5 - position.x) * dz - (to.z + 0.5 - position.z) * dx) <= 0.185 &&
+    center >= 0.08 &&
+    Math.floor(item.y) === to.y &&
+    along > 1.425 &&
+    along <= 1.445 &&
+    Math.abs(across) <= 1.39 &&
+    (["forward", "back", "left", "right", "jump", "sprint", "sneak"] as const).every(
+      (key) => bot.getControlState?.(key) === false,
+    )
+  );
 }
 
 export class MineflayerAdapter implements MinecraftPort {
@@ -1956,6 +2052,7 @@ export class MineflayerAdapter implements MinecraftPort {
     corridor?: readonly Vec3[],
     purpose?: "retreat",
     timberApproachSafe?: () => boolean,
+    campPickupStop?: CampPickupStop,
   ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
@@ -1995,9 +2092,20 @@ export class MineflayerAdapter implements MinecraftPort {
         };
         if (!goal.isValid()) throw new Error("Timber approach no longer safe");
       }
+      const [from, to] = corridor;
+      const allowPickup =
+        campPickupStop &&
+        !purpose &&
+        !timberApproachSafe &&
+        corridor.length === 2 &&
+        from &&
+        to &&
+        to.y === from.y &&
+        Math.abs(to.x - from.x) + Math.abs(to.z - from.z) === 1;
       await this.walkToGoal(session, signal, goal, {
         dry: true,
         corridor,
+        ...(allowPickup ? { campPickupStop } : {}),
         hasArrived: () =>
           goal.isValid() && sameCell(dryFeetCell(bot, bot.entity.position), position),
       });
@@ -2078,7 +2186,12 @@ export class MineflayerAdapter implements MinecraftPort {
     session: MineflayerSession,
     signal: AbortSignal,
     goal: PathfinderGoals.Goal,
-    options: { dry?: boolean; hasArrived?: () => boolean; corridor?: readonly Vec3[] } = {},
+    options: {
+      dry?: boolean;
+      hasArrived?: () => boolean;
+      corridor?: readonly Vec3[];
+      campPickupStop?: CampPickupStop;
+    } = {},
   ): Promise<void> {
     const { bot } = session;
     const inWater = () => options.dry && "isInWater" in bot.entity && bot.entity.isInWater === true;
@@ -2107,6 +2220,7 @@ export class MineflayerAdapter implements MinecraftPort {
           return reached(feet) || (onPartialBlock && reached(feet.offset(0, 1, 0)));
         },
         options.corridor,
+        options.campPickupStop,
       );
     } catch (error) {
       if (!signal.aborted && this.connection.isCurrentSession(session)) {
@@ -4787,6 +4901,7 @@ export class MineflayerAdapter implements MinecraftPort {
     goal: Parameters<Bot["pathfinder"]["goto"]>[0],
     hasArrived: () => boolean,
     corridor?: readonly Vec3[],
+    pickup?: CampPickupStop,
   ): Promise<void> {
     const trace = corridor ? corridorTrace(session.bot, corridor) : undefined;
     let pathStatus = "unobserved";
@@ -4801,7 +4916,13 @@ export class MineflayerAdapter implements MinecraftPort {
     const resetGuardRestorers: Array<() => void> = [];
     let checkContinuation: (() => void) | undefined;
     let cancelContinuation: (() => void) | undefined;
-    const onContinuationTick = () => checkContinuation?.();
+    let reached = false;
+    let onPickupMove: (() => void) | undefined;
+    let onPickupTick: (() => void) | undefined;
+    const onContinuationTick = () => {
+      checkContinuation?.();
+      onPickupTick?.();
+    };
     const arrivalError = () => {
       const error = new Error(
         "navigation completed without a confirmed arrival " +
@@ -4811,7 +4932,16 @@ export class MineflayerAdapter implements MinecraftPort {
       error.name = "NavigationArrivalNotConfirmed";
       return error;
     };
+    const invalidatePickup = () => {
+      if (!reached) return;
+      reached = false;
+      if (onPickupTick) {
+        continuationFailure ??= arrivalError();
+        cancelContinuation?.();
+      }
+    };
     const invalidateContinuation = () => {
+      invalidatePickup();
       if (observing && sawEmptyPartial) {
         continuationFailure ??= arrivalError();
         checkContinuation?.();
@@ -4904,6 +5034,7 @@ export class MineflayerAdapter implements MinecraftPort {
     };
     const onPathUpdate = (value: unknown) => {
       if (!observing) return;
+      invalidatePickup();
       // Keep only classifications, a bounded count and weak search identity;
       // never retain path nodes, positions or arbitrary SDK-provided strings.
       pathStatus = "unknown";
@@ -4974,6 +5105,8 @@ export class MineflayerAdapter implements MinecraftPort {
     const observers: Array<{
       event:
         | "path_update"
+        | "goal_reached"
+        | "move"
         | "physicsTick"
         | "goal_updated"
         | "path_reset"
@@ -5009,6 +5142,19 @@ export class MineflayerAdapter implements MinecraftPort {
         attempted: false,
       },
     ];
+    if (pickup) {
+      observers.push(
+        {
+          event: "goal_reached",
+          listener: (value) => {
+            if (onPickupTick) invalidatePickup();
+            else reached = value === goal && session.bot.pathfinder.goal === goal;
+          },
+          attempted: false,
+        },
+        { event: "move", listener: () => onPickupMove?.(), attempted: false },
+      );
+    }
     const stopObserving = () => {
       if (corridor) noteCorridorReset(goal, "released");
       observing = false;
@@ -5117,6 +5263,110 @@ export class MineflayerAdapter implements MinecraftPort {
         if (!arrived) {
           throw arrivalError();
         }
+        const { bot } = session;
+        if (!pickup || !corridor || !reached || ownsPartial || bot.pathfinder.goal !== null) return;
+        const from = corridor[0]!;
+        const to = corridor[1]!;
+        const deadline = Math.min(performance.now() + 245, pickup.begin());
+        this.assertActive(session, signal);
+        const item = pickup.sample();
+        this.assertActive(session, signal);
+        if (
+          !item ||
+          !canStartPickup(bot, from, to, item) ||
+          !reached ||
+          !(deadline - performance.now() >= 200)
+        )
+          return;
+
+        // Reuse the original observers, cancellation hook and motion ownership.
+        // physicsTick follows simulation but precedes the position packet. Drop
+        // forward synchronously, then release sneak on the corresponding move.
+        const start = { ...bot.entity.position };
+        await new Promise<void>((resolve, reject) => {
+          let finished = false;
+          let stepped = false;
+          let finishAfterMove = false;
+          let timer: ReturnType<typeof setTimeout>;
+          const finish = (error?: Error) => {
+            if (finished) return;
+            finished = true;
+            clearTimeout(timer);
+            cancelContinuation = onPickupTick = onPickupMove = undefined;
+            if (this.connection.isCurrentSession(session)) {
+              try {
+                bot.setControlState("forward", false);
+                bot.setControlState("sneak", false);
+              } catch (cause) {
+                error ??= asError(cause);
+              }
+            }
+            if (error) reject(error);
+            else resolve();
+          };
+          cancelContinuation = () => finish(continuationFailure ?? abortError());
+          onPickupMove = () => {
+            if (!stepped || finished) return;
+            try {
+              this.assertActive(session, signal);
+              const p = bot.entity.position;
+              if (p.x !== start.x || p.z !== start.z) {
+                onPickupMove = undefined;
+                bot.setControlState("sneak", false);
+                if (finishAfterMove) finish();
+              }
+            } catch (error) {
+              finish(asError(error));
+            }
+          };
+          onPickupTick = () => {
+            if (finished) return;
+            try {
+              this.assertActive(session, signal);
+              if (!stepped) {
+                stepped = true;
+                bot.setControlState("forward", false);
+                pickup.applied();
+              } else if (onPickupMove) {
+                onPickupMove = undefined;
+                bot.setControlState("sneak", false);
+              }
+              if (continuationFailure) throw continuationFailure;
+              const p = bot.entity.position;
+              if (
+                !hasArrived() ||
+                !pickupFooting(bot, to) ||
+                Math.hypot(p.x - start.x, p.z - start.z) > 0.066
+              )
+                throw arrivalError();
+              const pending = pickup.sample();
+              this.assertActive(session, signal);
+              if (!pending && onPickupMove) finishAfterMove = true;
+              if ((!pending && !onPickupMove) || performance.now() >= deadline) finish();
+            } catch (error) {
+              finish(asError(error));
+            }
+          };
+          timer = setTimeout(() => finish(), deadline - performance.now());
+          try {
+            this.assertActive(session, signal);
+            bot.setControlState("sneak", true);
+            this.assertActive(session, signal);
+            if (
+              finished ||
+              stepped ||
+              !reached ||
+              bot.pathfinder.goal !== null ||
+              !bot.getControlState("sneak") ||
+              deadline - performance.now() < 200
+            )
+              return finish();
+            bot.setControlState("forward", true);
+          } catch (error) {
+            finish(asError(error));
+          }
+        });
+        this.assertActive(session, signal);
       },
       stopObserving,
       true,

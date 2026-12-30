@@ -1,4 +1,6 @@
 import { expect, it, vi } from "vitest";
+import { supportFieldFilter } from "../../src/diagnostics/supportEvents.js";
+import type { CampPickupStop } from "../../src/minecraft/minecraftPort.js";
 import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
 import { HouseNight } from "../../src/companion/houseNight.js";
 import type { HouseShelter } from "../../src/companion/houseShelter.js";
@@ -53,6 +55,7 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     time: 3000,
     stock: 99 - remaining,
     witnessed: true,
+    otherItem: false,
     cuts: 0,
     moves: [] as Vec3[],
     blocked: [] as Vec3[],
@@ -149,7 +152,11 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
         removed: () => {
           if (!data.loose) data.stock++;
         },
-        liveDrop: () => (data.loose ? { id, position: { ...data.loose } } : undefined),
+        matches: (n: number) => data.witnessed && id === n,
+        liveDrop: () =>
+          data.loose
+            ? { id: data.otherItem ? id + 1 : id, position: { ...data.loose } }
+            : undefined,
         collectedId: () => (data.witnessed && !data.loose ? id : undefined),
         collected: (n: number) => data.witnessed && n === id,
         dispose: () => {
@@ -1029,6 +1036,155 @@ it("never renews the same loose ticket after a completed round trip interrupted 
   expect(notes.at(-1)?.event).toBe("stopped");
   expect(notes.some((v) => v.event === "checkpoint")).toBe(false);
   expect(data.disposed).toBe(1);
+});
+
+function diagonalStop() {
+  const f = scenario(1, false, true);
+  // A single landed item just beyond the pickup box at the near edge
+  // of the approved west post. The diagonal cell is not a waypoint.
+  f.data.loose = { x: 98.24, y: 64, z: 101.12 };
+  const probes = vi.spyOn(f.minecraft, "probeDryPath");
+  const snapshot = f.ctx.taskController.budgetSnapshot;
+  vi.spyOn(f.ctx.taskController, "budgetSnapshot").mockImplementation(() => ({
+    ...snapshot(),
+    active: true,
+    toolCalls: 8,
+    startedAt: Date.now() - 1000,
+  }));
+  const dispatch = f.ctx.executor.execute.bind(f.ctx.executor);
+  const sample = vi.fn<(stop: CampPickupStop) => void>();
+  vi.spyOn(f.ctx.executor, "execute").mockImplementation(async (a, context, fence) => {
+    const result = await dispatch(a, context, fence);
+    if (result.status === "completed" && fence?.campPickupStop) {
+      f.bot.x += 0.18;
+      sample(fence.campPickupStop);
+    }
+    return result;
+  });
+  const adjustments = () => f.data.events.map((e) => e.adjustment).filter(Boolean);
+  return { ...f, probes, sample, adjustments };
+}
+
+it("shares the post settling window with one witnessed pickup stop and still verifies the return", async () => {
+  const f = diagonalStop();
+  const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+  delay.mockClear();
+  f.sample.mockImplementation((stop) => {
+    expect(stop.begin()).toBe(1245);
+    expect(stop.sample()).toEqual(f.data.loose);
+    clock.mockReturnValue(1100);
+    expect(stop.begin()).toBe(1245);
+    stop.applied();
+    f.data.stock++;
+    f.data.loose = undefined;
+    expect(stop.sample()).toBeUndefined();
+  });
+  try {
+    await f.run();
+    expect(f.sample).toHaveBeenCalledOnce();
+    expect(f.probes.mock.calls).toEqual([
+      [centre, side, f.ctx.signal],
+      [side, centre, f.ctx.signal],
+      [side, centre, f.ctx.signal],
+    ]);
+    expect(f.data.moves).toEqual([side, centre]);
+    expect(delay.mock.calls.map(([ms]) => ms).slice(-2)).toEqual([145, 245]);
+    expect(f.adjustments()).toEqual(["eligible", "applied", "collected"]);
+    expect(f.notes.at(-1)?.event).toBe("done");
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each([
+  "wrong item",
+  "merge",
+  "owner",
+  "weather",
+  "danger",
+  "shifted",
+  "footing",
+  "spawn",
+  "deadline",
+  "revoked",
+] as const)("cancels the pickup stop when the endpoint changes (%s)", async (issue) => {
+  const f = diagonalStop();
+  f.sample.mockImplementation((stop) => {
+    stop.begin();
+    expect(stop.sample()).toBeDefined();
+    if (issue === "wrong item") f.data.otherItem = true;
+    if (issue === "merge") f.data.witnessed = false;
+    if (issue === "owner") f.data.change.ownerPosition = { ...side };
+    if (issue === "weather") f.data.change.weather = "rain";
+    if (issue === "danger")
+      f.data.change.nearbyHostiles = [{ entityId: 91, kind: "skeleton", position: side }];
+    if (issue === "shifted") f.data.loose!.z += 0.05;
+    if (issue === "footing") f.data.blocked.push(centre);
+    if (issue === "spawn") f.data.change.worldSpawn = { x: 40, y: 64, z: 80 };
+    if (issue === "deadline") f.data.time = 6480;
+    if (issue === "revoked") f.ctx.isCurrent = () => false;
+    stop.sample();
+  });
+  await f.run();
+  expect(f.data.moves).toEqual([side]);
+  expect(f.sample).toHaveBeenCalledOnce();
+  expect(f.adjustments()).toEqual(["eligible"]);
+  expect(f.notes.at(-1)?.event).not.toBe("done");
+});
+
+it.each([
+  "near",
+  "insufficient calls",
+  "blocked return",
+  "no receipt",
+  "unchanged",
+  "expired",
+  "changed before probe",
+] as const)(
+  "does not grant another move or assume receipt at a pickup stop (%s)",
+  async (issue) => {
+    const f = diagonalStop();
+    if (issue === "near") f.data.loose!.x = 98.83;
+    if (issue === "insufficient calls" || issue === "expired") {
+      const snap = f.ctx.taskController.budgetSnapshot();
+      vi.mocked(f.ctx.taskController.budgetSnapshot).mockReturnValue({
+        ...snap,
+        toolCalls: issue === "expired" ? 8 : 125,
+        startedAt: Date.now() - (issue === "expired" ? 89999 : 10),
+      });
+    }
+    if (issue === "blocked return" || issue === "changed before probe") {
+      f.probes.mockImplementation(async (a, b) => {
+        if (issue === "changed before probe") f.data.loose!.z += 0.06;
+        if (issue === "blocked return" && a.x === side.x) return [];
+        return [a, b];
+      });
+    }
+    f.sample.mockImplementation((stop) => {
+      stop.begin();
+      expect(stop.sample()).toBeDefined();
+      stop.applied();
+      if (issue === "no receipt") {
+        f.data.witnessed = false;
+        f.data.stock++;
+        f.data.loose = undefined;
+      }
+    });
+    await f.run();
+    const applied = issue === "no receipt" || issue === "unchanged";
+    expect(f.sample).toHaveBeenCalledTimes(applied ? 1 : 0);
+    expect(f.data.moves).toEqual(issue === "blocked return" ? [] : [side, centre]);
+    expect(f.adjustments()).toEqual(applied ? ["eligible", "applied", "unconfirmed"] : []);
+    expect(f.notes.at(-1)?.event).not.toBe("done");
+  },
+);
+
+it("only accepts fixed pickup stop outcomes in support traces", () => {
+  const allow = supportFieldFilter("camp_pickup")!;
+  for (const outcome of ["eligible", "applied", "collected", "unconfirmed"])
+    expect(allow("adjustment", outcome)).toBe(true);
+  expect(allow("adjustment", "coordinate or player name")).toBe(false);
+  expect(allow("adjustment", 1)).toBe(false);
 });
 
 function inspectedRecovery(stopAt: number, update: (state: WorldSnapshot) => void) {

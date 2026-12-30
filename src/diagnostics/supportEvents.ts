@@ -139,6 +139,13 @@ const pickupStates = new Set(["count_mismatch", "height_unconfirmed", "out_of_ra
 function isCampPickupField(key: string, value: unknown): boolean {
   if (key === "status") return value === "stopped";
   if (key === "reason") return typeof value === "string" && pickupReasons.has(value);
+  if (key === "adjustment")
+    return (
+      value === "eligible" ||
+      value === "applied" ||
+      value === "collected" ||
+      value === "unconfirmed"
+    );
   if (key === "dropState") return typeof value === "string" && pickupStates.has(value);
   if (key === "pickupXInside" || key === "pickupZInside" || key === "dropSameCellXZ")
     return typeof value === "boolean";

@@ -1,6 +1,11 @@
 import type { GameAction, SafetyDecision, Vec3 } from "../domain/types.js";
 import { isOreBlock, ORE_CONFIRM_REQUIRED } from "../minecraft/oreGuard.js";
-import type { FoodDelta, MinecraftPort, SmeltingOperation } from "../minecraft/minecraftPort.js";
+import type {
+  CampPickupStop,
+  FoodDelta,
+  MinecraftPort,
+  SmeltingOperation,
+} from "../minecraft/minecraftPort.js";
 import type { ConfirmationStore } from "../safety/confirmationStore.js";
 import type { SafetyContext } from "../safety/safetyEngine.js";
 import { WALK_TARGET_MISMATCH, type WalkRouteDecision } from "../safety/walkRoute.js";
@@ -44,6 +49,8 @@ export interface ActionDispatchFence {
   readonly corridor?: readonly Vec3[];
   /** Local veto only for an ordinary, already authorized timber approach corridor. */
   readonly timberApproachSafe?: () => boolean;
+  /** One cleared post, with a live local drop witness. Never taken from an action. */
+  readonly campPickupStop?: CampPickupStop;
   /** Never serialized. A queued, confirmed or model-supplied action alone cannot transfer items. */
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
   /** Local, single-use capability bound to one target of the owner's approved preview. */
@@ -647,6 +654,39 @@ export class ActionExecutor {
                 job.corridor,
                 undefined,
                 job.dispatchFence.timberApproachSafe,
+              );
+            } else if (
+              job.action.kind === "move_to" &&
+              job.corridor?.length === 2 &&
+              job.dispatchFence?.timberInventory &&
+              job.dispatchFence.roadStillSafe &&
+              job.dispatchFence.campPickupStop
+            ) {
+              const stop = job.dispatchFence.campPickupStop;
+              const live = () => {
+                if (signal.aborted || !isLive() || !applicable() || Date.now() >= actionDeadlineAt)
+                  throw this.abortError();
+              };
+              await this.minecraft.moveTo(
+                job.action.position,
+                signal,
+                job.corridor,
+                undefined,
+                undefined,
+                {
+                  begin: () => {
+                    live();
+                    return Math.min(
+                      stop.begin(),
+                      performance.now() + (actionDeadlineAt - Date.now()),
+                    );
+                  },
+                  sample: () => {
+                    live();
+                    return stop.sample();
+                  },
+                  applied: () => stop.applied(),
+                },
               );
             } else if (job.action.kind === "attack_hostile" && job.dispatchFence?.guardInPlace) {
               await this.minecraft.attackHostile(job.action.entityId, signal, isLive);
