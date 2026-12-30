@@ -364,3 +364,180 @@ it("keeps a subsequent direction correction open between the plan and the report
   expect(result.question).toMatch(/前面/u);
   expect(result.question).toMatch(/方案.*还是.*描述/u);
 });
+
+const sideHistory = [
+  ["The rings are 3x3", "方案里，环的尺寸是3x3。"],
+  ["One yellow block away from the edge", "方案里，黄色方块离边缘一格。"],
+];
+const sideTurn = [
+  "Please look at it so the yellow block is on the right side of the red base",
+  "黄色方块在红色底座的右侧吗？",
+];
+const sideEdit = "Sorry, I meant the left side";
+const sideLink = {
+  subject: ["黄色方块"],
+  relation: ["在...的左侧"],
+  anchor: ["红色底座"],
+  quantity: ["1"],
+  changed: "none",
+};
+const sideDraft = {
+  subject: "黄色方块",
+  description: "方案里，黄色方块在红色底座的左侧。",
+  links: [sideLink],
+};
+
+it("grounds a single translated side edit in the adjacent nouns and the new direction", async () => {
+  const { result, prompts } = await checkPosition(sideEdit, [...sideHistory, sideTurn], sideDraft);
+  expect(result).toEqual({ kind: "chat", reply: sideDraft.description, memoryCandidates: [] });
+  expect(prompts).toHaveLength(1);
+
+  const punctuated = await checkPosition(
+    "Sorry, I meant left!",
+    [...sideHistory, [sideTurn[0] + ".", "是这个位置吗？"]],
+    sideDraft,
+  );
+  expect(punctuated.result).toEqual(result);
+  expect(punctuated.prompts).toHaveLength(1);
+
+  const reverse = await checkPosition(
+    "Oops, I meant right",
+    [
+      ...sideHistory,
+      ["The blue block is on the left side of the yellow base", "蓝色方块在黄色底座左侧吗？"],
+    ],
+    {
+      subject: "蓝色方块",
+      description: "方案里，蓝色方块在黄色底座的右侧。",
+      links: [
+        {
+          ...sideLink,
+          subject: ["蓝色方块"],
+          relation: ["在...的右侧"],
+          anchor: ["黄色底座"],
+        },
+      ],
+    },
+  );
+  expect(reverse.result).toEqual({
+    kind: "chat",
+    reply: "方案里，蓝色方块在黄色底座的右侧。",
+    memoryCandidates: [],
+  });
+  expect(reverse.prompts).toHaveLength(1);
+});
+
+it("rejects ambiguous or contradictory singleton side annotations", async () => {
+  const turns = [...sideHistory, sideTurn];
+  for (const links of [
+    [sideLink, sideLink],
+    [{ ...sideLink, quantity: ["2"] }],
+    [{ ...sideLink, anchor: ["蓝色底座"] }],
+    [{ ...sideLink, subject: ["红色方块"] }],
+    [{ ...sideLink, relation: ["在...的右侧"] }],
+    [{ ...sideLink, relation: ["在...的左侧", "左侧"] }],
+    [{ ...sideLink, extra: true }],
+  ]) {
+    const { result } = await checkPosition(sideEdit, turns, { ...sideDraft, links });
+    expect(result.reply).not.toBe(sideDraft.description);
+  }
+  for (const previous of [
+    "Two yellow blocks are on the right side of the red base",
+    "The yellow block is one block to the right side of the red base",
+    "The yellow block is on the left side of the red base",
+    "The yellow block and blue wall are on the right side of the red base",
+    "Okay",
+  ]) {
+    const { result } = await checkPosition(
+      sideEdit,
+      [...turns, [previous, "是这样吗？"]],
+      sideDraft,
+    );
+    expect(result.reply).not.toBe(sideDraft.description);
+  }
+  for (const conflicting of [
+    "Sorry, I meant left and two blocks up",
+    "Sorry, I meant left or right",
+    "I left the base",
+    "Sorry, I meant the left side. No, wait!",
+    "Oops, I meant left?",
+    "Oops, I meant left from the opposite viewpoint",
+    "Sorry, I meant left. Put it there now.",
+  ]) {
+    const { result } = await checkPosition(conflicting, turns, sideDraft);
+    expect(result.reply).not.toBe(sideDraft.description);
+  }
+  const action = sideDraft.description + "我去放好。";
+  const { result } = await checkPosition(sideEdit, turns, { ...sideDraft, description: action });
+  expect(result.reply).not.toBe(action);
+  const combined = {
+    kind: "chat",
+    basis: "plan",
+    topic: "方块位置",
+    reply: sideDraft.description,
+    links: {
+      subject: ["yellow block", "黄色方块"],
+      relation: ["on the left side of the red base", "在红色底座的左侧"],
+      anchor: ["red base", "红色底座"],
+      quantity: null,
+      changed: "relation",
+    },
+  };
+  const invalid = await checkPosition(
+    sideEdit,
+    turns,
+    { ...sideDraft, links: [{ ...sideLink, quantity: ["2"] }] },
+    [combined, combined],
+  );
+  expect(invalid.prompts).toHaveLength(3);
+  expect(invalid.result.reply).toContain("没能把这次更正");
+  const context = positionContext(sideEdit, turns, "zh-CN");
+  const other: OwnerIntentContext = {
+    ...context,
+    dialogue: { ...context.dialogue!, speaker: "other" },
+  };
+  expect(buildLocalFollowUp(other, buildOwnerIntentTurn(other))).toBeUndefined();
+});
+
+it("does not turn leaving a landmark into a side edit on retry", async () => {
+  const turns = [
+    ["The green block is on the right side of the purple tower", "绿色方块在紫色塔的右侧吗？"],
+  ];
+  const reply = "方案里，绿色方块在紫色塔的左侧。";
+  const links = {
+    subject: ["green block", "绿色方块"],
+    relation: ["left", "左侧"],
+    anchor: ["purple tower", "紫色塔"],
+    quantity: null,
+    changed: "relation",
+  };
+  const chat = { kind: "chat", reply, links };
+  const layout = { kind: "layout", subject: "绿色方块", description: reply, links };
+  const verify = async (message: string, first: typeof chat | typeof layout) => {
+    const context = positionContext(message, turns, "zh-CN");
+    const follow = buildLocalFollowUp(context, buildOwnerIntentTurn(context));
+    if (!follow) throw new Error("Expected a local follow-up");
+    const correction = { ...chat, basis: "plan", topic: "方块位置", links: first.links };
+    const drafts = [first, correction, correction];
+    const complete = async () => JSON.stringify(drafts.shift() ?? {});
+    const result = JSON.parse(await follow(complete, complete));
+    expect(result).not.toHaveProperty("task");
+    expect(result.memoryCandidates ?? []).toEqual([]);
+    return result;
+  };
+  for (const message of ["I left the tower.", "Oops, I left that tower."]) {
+    for (const changed of ["none", "relation"]) {
+      for (const first of [layout, chat]) {
+        const result = await verify(message, { ...first, links: { ...links, changed } });
+        expect(result.kind).toBe("clarify");
+        expect(result.question).toMatch(/自己.*方案/u);
+        expect(result.question).not.toContain("左侧");
+      }
+    }
+  }
+  expect(await verify("Oops, I meant left.", chat)).toEqual({
+    kind: "chat",
+    reply,
+    memoryCandidates: [],
+  });
+});

@@ -1453,6 +1453,42 @@ function nestedSideCitation(
   latest: string,
 ) {
   const cell = z.tuple([citedTerm]);
+  // A translation-only row is not a quote. Bind both singular nouns to the
+  // adjacent description and let layoutCitation verify the entire edit.
+  if (Array.isArray(annotation)) {
+    const row = z.strictObject({
+      subject: cell,
+      anchor: cell,
+      relation: z.tuple([z.enum(["在...的左侧", "在...的右侧"])]),
+      quantity: z.tuple([z.literal("1")]),
+      changed: z.literal("none"),
+    });
+    const parsed = z.tuple([row]).safeParse(annotation);
+    if (!parsed.success) return;
+    // Preserve questions, additional clauses and qualifiers for validation.
+    const statement = (text: string) => text.trimEnd().replace(/[.!]$/u, "");
+    const source = statement(previous);
+    const prior = /\b([a-z]+ block) is on the (?:left|right) side of the ([a-z]+ base)$/iu.exec(
+      source,
+    );
+    const side = /\b(left|right)\b/iu.exec(latest)?.[1]?.toLowerCase();
+    if (!prior || !side || [previous, latest, reply].some((s) => layoutCounts(s).length)) return;
+    const [{ subject, anchor, relation }] = parsed.data;
+    const translated = side === "left" ? "左侧" : "右侧";
+    if (subject[0] !== label || relation[0] !== "在...的" + translated) return;
+    return layoutCitation(
+      {
+        subject: [prior[1]!, label],
+        anchor: [prior[2]!, anchor[0]],
+        relation: [side, translated],
+        quantity: null,
+        changed: "relation",
+      },
+      reply,
+      source,
+      statement(latest),
+    )?.links;
+  }
   const pair = z.tuple([cell, cell]).transform(([[a], [b]]): [string, string] => [a, b]);
   const result = z
     .strictObject({
@@ -1699,6 +1735,11 @@ function groundCitation(raw: z.infer<typeof layoutLinks>, reply: string, latest:
 }
 
 /** @internal Checks evidence for speech only. */
+// A first-person verb or self-description can contain a direction word.
+// Apply the same test when requesting evidence and when checking a reply.
+const firstPersonSide = /\bi(?:['’]m| am)?\s+(?:left|right)\b/iu;
+const personalSideIssue = "这里的第一人称陈述不能用作左右位置的更正。请保留原来的设计。";
+
 export function supportedLayout(
   annotation: unknown,
   reply: string,
@@ -1756,12 +1797,8 @@ export function supportedLayout(
     quantity: typeof amount === "string" ? ([amount, reply] as const) : amount,
   };
   const { subject, relation, anchor, quantity, changed } = links;
-  if (
-    changed === "relation" &&
-    /\b(?:left|right)\b/iu.test(relation[0]) &&
-    /\bi(?:['’]m| am)?\s+(?:left|right)\b/iu.test(latest)
-  )
-    return reject("这里的第一人称陈述不能用作左右位置的更正。请保留原来的设计。");
+  if (firstPersonSide.test(latest) && /\b(?:left|right)\b/iu.test(relation[0]))
+    return reject(personalSideIssue);
   const words = new Intl.Segmenter("en", { granularity: "word" });
   const cited = (text: string, fragment: string) => {
     const source = text.toLowerCase();
@@ -6809,7 +6846,7 @@ function englishFollowUp(
     ownerEvidence.every((s) => canQuote(s)) &&
     multipleDesignColours(ownerEvidence.join(" ")) &&
     (multipleDesignColours(utterance) ||
-      /\bi(?:['’]m| am)?\s+(?:left|right)[.! ]*$/iu.test(utterance) ||
+      firstPersonSide.test(utterance) ||
       /\b(?:it|that|those|them|another|other|instead|oops|previous|same|correction|i meant)\b/iu.test(
         utterance,
       ) ||
@@ -7736,9 +7773,11 @@ function englishFollowUp(
     let rejectedLayout = false;
     let newPart: string | undefined;
     let linkIssue: string | undefined;
+    let personalSideConflict = false;
     const checkLinks = (links: unknown, line: string) =>
       supportedLayout(links, line, ownerEvidence, utterance, (message) => {
         linkIssue = message;
+        if (message === personalSideIssue) personalSideConflict = true;
       });
     let checkedSupplies = false;
     const linked =
@@ -8985,6 +9024,15 @@ function englishFollowUp(
         // Rewording is optional. Don't queue a third generation if two
         // attempts have already spent most of the normal local turn.
         if (linked) {
+          if (personalSideConflict && freeConversation && !frame && !checkedSupplies) {
+            return JSON.stringify({
+              kind: "clarify",
+              question:
+                input.profile.language === "en"
+                  ? "Are you talking about yourself, or changing a position in the design?"
+                  : "你是在说自己的情况，还是想改方案里某个部件的位置？",
+            });
+          }
           // A statement-only correction cannot pass the ordinary final
           // question gate. Reuse the ONE remaining speech request instead,
           // requiring a plan with fresh citations and all prior checks.
