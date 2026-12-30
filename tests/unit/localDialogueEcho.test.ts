@@ -61,6 +61,35 @@ const input: OwnerIntentContext = {
     ],
   },
 };
+it.each(["花园的配色真舒服。", "今天钓鱼真放松。"])(
+  "retains both speakers when rewriting an echo about %s",
+  async (ownerMessage) => {
+    const recent = Array.from({ length: 7 }, (_, i) => [
+      { role: "owner" as const, text: "细节 " + i },
+      { role: "companion" as const, text: "回应 " + i },
+    ]).flat();
+    const route = buildLocalFollowUp(
+      { ...input, ownerMessage, dialogue: { ...input.dialogue!, recent } },
+      "initial prompt",
+    )!;
+    const prompts: string[] = [];
+    const result = JSON.parse(
+      await route(async (prompt) => {
+        prompts.push(prompt);
+        return JSON.stringify(
+          prompts.length === 1
+            ? { kind: "chat", reply: ownerMessage }
+            : { reply: "听着就很惬意。" },
+        );
+      }),
+    );
+    expect(prompts).toHaveLength(2);
+    expect(prompts[1]).toContain(JSON.stringify(recent.slice(-12)));
+    expect(prompts[1]).not.toContain("细节 0");
+    expect(prompts[1]).toContain(JSON.stringify(ownerMessage));
+    expect(result).toEqual({ kind: "chat", reply: "听着就很惬意。", memoryCandidates: [] });
+  },
+);
 it.each([false, true])(
   "repairs echoed questions once, without tools or a new intent pass (%s)",
   async (repeated) => {

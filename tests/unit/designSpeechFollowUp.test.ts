@@ -612,6 +612,39 @@ const sideDraft = {
   links: [sideLink],
 };
 
+it.each([3, 6, 7])(
+  "keeps both speakers when restating a design after a brief confirmation (%i turns)",
+  async (count) => {
+    const turns = [
+      ["Let's plan a small arch.", "我们来设计拱门。"],
+      ["Use a green base.", "底座用绿色方块。"],
+      ["Start near the door.", "从门口附近开始。"],
+      ["The arch has two posts.", "拱门有两根柱子。"],
+      ["The posts are blue.", "柱子用蓝色方块。"],
+      ["The first post is three blocks tall.", "第一根柱子高三格。"],
+      ["From the ground at the side.", "方案里，从侧边地面叠三块蓝色方块，对吗？"],
+    ].slice(-count);
+    const input = positionContext("Yes", turns, "zh-CN");
+    const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input));
+    if (!follow) throw new Error("Expected a design follow-up");
+    const prompts: string[] = [];
+    const complete = async (prompt: string) => {
+      prompts.push(prompt);
+      if (prompts.length === 1) return JSON.stringify({ kind: "review", reply: "草稿" });
+      return JSON.stringify({ reply: "我马上动手搭好柱子。" });
+    };
+    const result = JSON.parse(await follow(complete, complete));
+    expect(prompts).toHaveLength(2);
+    const restatement = prompts[1]!.split("\n").find((line) => line.startsWith('{"recent":'));
+    expect(JSON.parse(restatement!)).toEqual({
+      recent: input.dialogue!.recent!.slice(-12),
+      ownerMessage: input.ownerMessage,
+    });
+    expect(result).not.toHaveProperty("task");
+    expect(result.reply).not.toBe("我马上动手搭好柱子。");
+  },
+);
+
 it.each([4, 6])("preserves both speakers across design repairs for %i turns", async (count) => {
   const turns = [
     ["Let's discuss a sketch.", "只讨论图纸。"],
