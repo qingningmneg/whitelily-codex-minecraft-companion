@@ -4628,6 +4628,8 @@ function frameRelation(input: string, revision: string | undefined, en: boolean,
     const axis = behind ? "后面" : "前面";
     return {
       placement: true,
+      proposed: subject,
+      reference: anchor?.en,
       behind,
       note:
         "只用问句确认方案里的相对位置，不能假定已经放置。" +
@@ -4699,6 +4701,10 @@ function frameRelation(input: string, revision: string | undefined, en: boolean,
   return {
     behind,
     originalBehind: m[2] === "behind",
+    existing:
+      !revision && !ordinal && text.startsWith("there is already ")
+        ? { subject, anchor, object, landmark, relational, axis }
+        : undefined,
     note:
       "按角色分别核对两块之间的前后关系。视角只决定如何描述，不能取代参照块。" +
       JSON.stringify({
@@ -4740,7 +4746,12 @@ function frameRelation(input: string, revision: string | undefined, en: boolean,
 
 // Only an owner's explicit request for how to describe a design sets a frame.
 // Never infer a pose, a permission, or a preference from companion speech.
-function ownerDesignFrame(message: string, history: readonly string[], english: boolean) {
+function ownerDesignFrame(
+  message: string,
+  history: readonly string[],
+  english: boolean,
+  adjacentProposal = false,
+) {
   const view = /\b(?:my|your) (?:own )?(?:perspective|point of view|viewpoint|pov|view)\b/iu;
   const direction = /\b(?:behind|in front|left|right)\b/iu;
   const source = [...history, message].findLast(
@@ -4775,9 +4786,43 @@ function ownerDesignFrame(message: string, history: readonly string[], english: 
     english,
     prior,
   );
-  // A report about the same side can interrupt a proposal. A bare
-  // reversal identifies a direction, but does not select either subject.
   const earlier = history.at(-2);
+  // A shared direction need not mean a shared cell. Ask only when the
+  // two adjacent owner turns also identify the same reference colour.
+  const existing = relation?.existing;
+  if (
+    adjacentProposal &&
+    relation &&
+    existing &&
+    earlier &&
+    message !== source &&
+    canQuote(earlier) &&
+    canQuote(prior) &&
+    canQuote(message)
+  ) {
+    const proposal = frameRelation(prior, undefined, english, earlier);
+    if (
+      proposal?.placement &&
+      proposal.behind === relation.behind &&
+      proposal.reference === existing.anchor.en &&
+      proposal.proposed.en !== existing.subject.en
+    ) {
+      const scopeQuestion = english
+        ? `From your perspective, is the ${existing.object} ${existing.relational} the ${existing.landmark} in the same spot you had in mind for the ${proposal.proposed.en} block?`
+        : `按你的视角，${existing.landmark}${existing.axis}的${existing.object}，正好在打算放${proposal.proposed.zh}方块的那一格吗？`;
+      return {
+        instructions: [
+          "只追问提到的已有方块是否在刚才提议的那一格，不假定重叠、已核实位置或获得了施工许可。",
+        ],
+        correction: false,
+        placement: false,
+        scopeQuestion,
+        summary: scopeQuestion,
+        keeps: (line: string) => line === scopeQuestion,
+      };
+    }
+  }
+  // A bare reversal after a proposal and a report does not select either subject.
   if (
     correction &&
     relation &&
@@ -6978,7 +7023,16 @@ function englishFollowUp(
   const designContext = hasBuildingContext || /\bblocks?\b/iu.test(ownerEvidence.join(" "));
   const frame =
     freeConversation && !asksForView && !checkStep && designContext
-      ? ownerDesignFrame(utterance, designHistory, input.profile.language === "en")
+      ? ownerDesignFrame(
+          utterance,
+          designHistory,
+          input.profile.language === "en",
+          context.speaker === "owner" &&
+            recent.at(-1)?.role === "companion" &&
+            recent.at(-2)?.role === "owner" &&
+            recent.at(-3)?.role === "companion" &&
+            recent.at(-4)?.role === "owner",
+        )
       : undefined;
   const figure =
     freeConversation &&

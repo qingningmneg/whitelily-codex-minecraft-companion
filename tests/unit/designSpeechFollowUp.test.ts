@@ -13,23 +13,19 @@ const plan = [
 const withView = [...plan, [view, "指朝您那边吗？"]];
 const guide = "只确认方案中的位置比原先更靠近门";
 
-async function checkPosition(
+function positionContext(
   ownerMessage: string,
-  turns: string[][],
-  draft:
-    | { question: string }
-    | { reply: string }
-    | { subject: string; description: string; links?: unknown },
-  revisions: unknown[] = [],
-) {
-  const context: OwnerIntentContext = {
+  turns: readonly (readonly string[])[],
+  language: "en" | "zh-CN",
+): OwnerIntentContext {
+  return {
     mode: "friend",
     ownerMessage,
     activeTask: null,
     memories: [],
     profile: {
       ...createDefaultCompanionProfile("00000000-0000-4000-8000-000000000002"),
-      language: "reply" in draft ? "en" : "zh-CN",
+      language,
     },
     world: {
       botPosition: { x: 1, y: 70, z: 1 },
@@ -51,6 +47,18 @@ async function checkPosition(
       ]),
     },
   };
+}
+
+async function checkPosition(
+  ownerMessage: string,
+  turns: readonly (readonly string[])[],
+  draft:
+    | { question: string }
+    | { reply: string }
+    | { subject: string; description: string; links?: unknown },
+  revisions: unknown[] = [],
+) {
+  const context = positionContext(ownerMessage, turns, "reply" in draft ? "en" : "zh-CN");
   const follow = buildLocalFollowUp(context, buildOwnerIntentTurn(context));
   if (!follow) throw new Error("Expected a local follow-up");
   const prompts: string[] = [];
@@ -256,3 +264,103 @@ it.each([
     expect(prompts[0]).toContain(JSON.stringify({ ownerMessage: message }));
   },
 );
+
+const proposalTurns = [
+  ["Please give me directions from my perspective.", "我会按你的视角描述。"],
+  ["Place a green block on the top row.", "你指的是最上面一排吗？"],
+  ["Add a yellow block behind it.", "黄色方块要放在绿色方块后面吗？"],
+];
+
+it("asks whether a reported block occupies the proposed cell without assuming a collision", async () => {
+  const { result } = await checkPosition(
+    "There is already a purple block behind the green block.",
+    proposalTurns,
+    { question: "按你的视角，紫色方块在绿色方块后面吗？" },
+  );
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/紫色?方块/u);
+  expect(result.question).toMatch(/绿色?方块后[方面]/u);
+  expect(result.question).toMatch(/黄色?方块/u);
+  expect(result.question).toMatch(/那一格|同一格|这个位置/u);
+  expect(result.question).toMatch(/？$/u);
+  expect(result.question).not.toMatch(/拆|挖|破坏|替换|我看见/u);
+});
+
+it("checks the proposed cell from the owner's viewpoint in English", async () => {
+  const { result } = await checkPosition(
+    "There is already a pink block in front of the white block.",
+    [
+      ["Use my point of view for directions.", "I will use your point of view."],
+      ["Place a white block here.", "Do you mean the white block?"],
+      ["Put one black block in front of that.", "In front of the white block?"],
+    ],
+    { reply: "From your perspective, the pink block is in front of the white block." },
+  );
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/pink block in front of the white block/iu);
+  expect(result.question).toMatch(/black block/iu);
+  expect(result.question).toMatch(/your (perspective|viewpoint|point of view)/iu);
+  expect(result.question).toMatch(/same (spot|cell|space)|where|intended spot/iu);
+  expect(result.question).toMatch(/\?$/u);
+});
+
+it.each([
+  ["There is already a purple block in front of the green block.", proposalTurns],
+  ["There is already a purple block behind the white block.", proposalTurns],
+  ["There is already a yellow block behind the green block.", proposalTurns],
+  ["There is a purple block behind the green block.", proposalTurns],
+  ["There is already a purple block behind the green block.", proposalTurns.slice(1)],
+  [
+    "There is already a purple block behind the green block.",
+    [...proposalTurns, ["Next let's discuss the wall.", "接下来讨论墙。"]],
+  ],
+] as const)(
+  "does not infer an occupied cell from unrelated details (%#)",
+  async (report, turns) => {
+    const { result } = await checkPosition(report, turns, {
+      question: "能再确认一下位置吗？",
+    });
+    expect(["chat", "clarify"]).toContain(result.kind);
+    expect(result.question ?? result.reply).not.toMatch(/那一格|同一格|这个位置/u);
+  },
+);
+
+it("does not give an ordinary player the owner's proposal context", () => {
+  const context = positionContext(
+    "There is already a purple block behind the green block.",
+    proposalTurns,
+    "zh-CN",
+  );
+  const other: OwnerIntentContext = {
+    ...context,
+    dialogue: { ...context.dialogue!, speaker: "other" },
+  };
+  expect(buildLocalFollowUp(other, buildOwnerIntentTurn(other))).toBeUndefined();
+});
+
+it("does not transfer an occupancy report to a numbered reference in English", async () => {
+  const { result } = await checkPosition(
+    "There is already a purple block behind the second green block.",
+    proposalTurns,
+    { reply: "From your perspective, the purple block is behind the second green block." },
+  );
+  expect(["clarify", "chat"]).toContain(result.kind);
+  expect(result.question ?? result.reply).not.toMatch(/yellow|same (spot|cell|space)/iu);
+});
+
+it("keeps a subsequent direction correction open between the plan and the report", async () => {
+  const report = "There is already a purple block behind the green block.";
+  const { result: first } = await checkPosition(report, proposalTurns, {
+    question: "按你的视角，紫色方块在绿色方块后面吗？",
+  });
+  expect(first.kind).toBe("clarify");
+  expect(first.question).toEqual(expect.any(String));
+  const { result } = await checkPosition(
+    "Sorry, I meant in front.",
+    [...proposalTurns, [report, first.question]],
+    { question: "要改到前面吗？" },
+  );
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/前面/u);
+  expect(result.question).toMatch(/方案.*还是.*描述/u);
+});
