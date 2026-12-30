@@ -436,6 +436,90 @@ const sideDraft = {
   links: [sideLink],
 };
 
+it.each([4, 6])("preserves both speakers across design repairs for %i turns", async (count) => {
+  const turns = [
+    ["Let's discuss a sketch.", "只讨论图纸。"],
+    ["Start by the gate.", "从门口开始。"],
+    ["A post by the corner.", "拐角有根柱子。"],
+    ["A mark on the post.", "柱子上有标记。"],
+    ...sideHistory,
+    sideTurn,
+  ].slice(-count);
+  const history = positionContext(sideEdit, turns, "zh-CN").dialogue!.recent;
+  const { prompts, result } = await checkPosition(sideEdit, turns, {
+    ...sideDraft,
+    links: [{ ...sideLink, quantity: ["2"] }],
+  });
+  expect(prompts).toHaveLength(3);
+  for (const prompt of prompts.slice(1)) {
+    const rows = prompt.split("\n").filter((line) => line.startsWith("最近的对话 "));
+    expect(rows).toHaveLength(1);
+    expect(JSON.parse(rows[0]!.slice("最近的对话 ".length))).toEqual(history);
+    expect(prompt).toContain(JSON.stringify({ ownerMessage: sideEdit }));
+  }
+  expect(result.reply).not.toBe(sideDraft.description);
+});
+
+it("checks single-language layout hints against an independent edit by the owner", async () => {
+  const source = {
+    subject: ["yellow block"],
+    relation: ["on the left side of the red base"],
+    anchor: ["red base"],
+    quantity: ["one"],
+    changed: "none",
+  };
+  const verify = (row = source, previous = sideTurn, edit = sideEdit, draft = sideDraft) =>
+    checkPosition(edit, [...sideHistory, previous], { ...draft, links: [row] });
+  const { prompts, result } = await verify();
+  expect(result).toEqual({ kind: "chat", reply: sideDraft.description, memoryCandidates: [] });
+  expect(prompts).toHaveLength(1);
+  const reverse = await checkPosition(
+    "I meant the right side.",
+    [
+      ...sideHistory,
+      ["The blue block is on the left side of the yellow base.", "蓝色方块在黄色底座左侧吗？"],
+    ],
+    {
+      subject: "蓝色方块",
+      description: "方案里，蓝色方块在黄色底座的右侧。",
+      links: [
+        {
+          ...source,
+          subject: ["blue block"],
+          anchor: ["yellow base"],
+          relation: ["on the right side of the yellow base"],
+        },
+      ],
+    },
+  );
+  expect(reverse.prompts).toHaveLength(1);
+  expect(reverse.result.reply).toBe("方案里，蓝色方块在黄色底座的右侧。");
+  for (const row of [
+    { ...source, subject: ["red base"] },
+    { ...source, anchor: ["blue base"] },
+    { ...source, relation: ["on the right side of the red base"] },
+    { ...source, relation: ["on the left side of the blue base"] },
+    { ...source, quantity: ["two"] },
+    { ...source, changed: "subject" },
+  ]) {
+    expect((await verify(row)).result.reply).not.toBe(sideDraft.description);
+  }
+  for (const previous of [
+    ["Okay", sideTurn[0]!],
+    ["Two yellow blocks are on the right side of the red base", sideTurn[1]!],
+    ["The yellow block is one block to the right side of the red base", sideTurn[1]!],
+  ]) {
+    expect((await verify(source, previous)).result.reply).not.toBe(sideDraft.description);
+  }
+  for (const edit of ["I left the base.", "Oops, I meant left or right", "I meant left?"]) {
+    expect((await verify(source, sideTurn, edit)).result.reply).not.toBe(sideDraft.description);
+  }
+  const swapped = { ...sideDraft, description: "方案里，红色底座在黄色方块的左侧。" };
+  expect((await verify(source, sideTurn, sideEdit, swapped)).result.reply).not.toBe(
+    swapped.description,
+  );
+});
+
 it("grounds a single translated side edit in the adjacent nouns and the new direction", async () => {
   const { result, prompts } = await checkPosition(sideEdit, [...sideHistory, sideTurn], sideDraft);
   expect(result).toEqual({ kind: "chat", reply: sideDraft.description, memoryCandidates: [] });
