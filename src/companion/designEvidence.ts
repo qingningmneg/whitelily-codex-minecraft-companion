@@ -3924,6 +3924,17 @@ function pendingAdjustment(message: string, history: readonly string[]) {
     const label = turn.replace(/^(?:one|1) | block .+$/gu, "").replace("grey", "gray");
     const piece = recalledColour(label);
     if (!piece || piece.en !== label) return;
+    // Offer symmetry as an option. It does not settle which edit to mirror.
+    const question = (en: boolean) => {
+      const edit = en
+        ? "Do you mean adding one " + piece.en + " block or moving the original a block closer?"
+        : "是再加一个" + piece.zh + "方块，还是把原块挪近一格？";
+      if (!mirror) return edit;
+      return en
+        ? "If the other side is still undecided, I'd make the same change there for balance. " +
+            edit
+        : "如果另一侧还没定，我建议照着这边改，保持对称。" + edit;
+    };
     return {
       mirror,
       note:
@@ -3931,22 +3942,17 @@ function pendingAdjustment(message: string, history: readonly string[]) {
         piece.zh +
         "方块可能是新增一块，也可能是原块挪近一格。先澄清，不沿用旧距离。" +
         (mirror
-          ? "另一侧是否照做仍未定。可问如果两侧相同，前面说的是哪种改法，避免只重复对方的问题。"
+          ? "另一侧是否照做仍未定。先回答对称问题，说明想保持对称就可以照做，再问是哪种改法。不要说两侧已经改好。"
           : ""),
-      question(en: boolean) {
-        const lead = mirror ? (en ? "If the other side should match, " : "如果另一侧也照做，") : "";
-        return en
-          ? lead +
-              (mirror ? "do" : "Do") +
-              " you mean adding one " +
-              piece.en +
-              " block or moving the original a block closer?"
-          : lead + "是再加一个" + piece.zh + "方块，还是把原块挪近一格？";
-      },
+      question,
       conflicts(line: string) {
         const s = line.normalize("NFKC").trim();
+        // Only our complete suggestion and its original two choices may span two sentences.
+        const suggested =
+          mirror &&
+          (s === question(true).normalize("NFKC") || s === question(false).normalize("NFKC"));
         return (
-          !/^[^?!.。]+\?$/u.test(s) ||
+          (!suggested && !/^[^?!.。]+\?$/u.test(s)) ||
           (!sameDesignColours("", s) && !sameDesignColours(piece.en, s)) ||
           [...measurements(s), ...measurements(s, "blocks")].some((n) => n !== 1) ||
           (mirror && !/另一?侧|另一边|对面|\b(?:other|opposite) side\b/iu.test(s))

@@ -6,6 +6,34 @@ import {
 } from "../../src/companion/designEvidence.js";
 
 describe("design follow-ups", () => {
+  it("offers a matching edit without resolving an unanswered quantity or distance", () => {
+    const history = [
+      "One purple block inward.",
+      "Nearer to the arch.",
+      "1 more nearer to the arch.",
+    ];
+    const original = designDiscussion(history[2]!, history.slice(0, 2))!;
+    const follow = designDiscussion("The same on the opposite side?", history)!;
+    const english = follow.choiceSummary(true)!;
+    const chinese = follow.choiceSummary(false)!;
+    expect(original.choiceSummary(true)).not.toContain("other side");
+    expect(english).toMatch(
+      /other side.*I'd make the same change.*adding one purple block or moving the original a block closer/u,
+    );
+    expect(chinese).toMatch(/另一侧.*建议.*对称。.*紫色方块.*还是.*原块.*一格/u);
+    expect(follow.conflicts(english)).toBe(false);
+    expect(follow.conflicts(chinese)).toBe(false);
+    expect(follow.conflicts(english.replace("purple", "green"))).toBe(true);
+    expect(follow.conflicts(chinese.replace("一格", "三格"))).toBe(true);
+    expect(follow.conflicts(english.replace(/Do you mean.*/u, "Should I start?"))).toBe(true);
+    expect(follow.conflicts(chinese.replace(/是再加.*/u, "我现在动手吗？"))).toBe(true);
+    expect(follow.conflicts("I changed the other side.")).toBe(true);
+    expect(
+      designDiscussion("The same on the opposite side?", [...history, "Try the roof."])
+        ?.mirroredAdjustment,
+    ).not.toBe(true);
+  });
+
   it("keeps the foreground block as the reference when the landmark has a different colour", () => {
     const history = ["The mural has a narrow border.", "A pink block above a cyan block."];
     const anchor = ownerNounReference("Put a dot beside it.", history);
