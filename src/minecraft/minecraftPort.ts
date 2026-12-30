@@ -19,6 +19,16 @@ export interface CampPickupStop {
   applied(): void;
 }
 
+// The SDK ends a flat leg within 0.35 of centre and snaps offsets over
+// 0.20 to zero. From rest on regular ground four normal ticks cover
+// ~0.627 blocks. One crouched tick then four normal ticks cover ~0.689.
+// Only prefer that cadence when it leaves 0.16–0.175 on the south side,
+// inside the existing 0.19 placement margin. Arrival is still measured.
+export function easeSouthReturn(c: Vec3, feet: Vec3) {
+  const south = feet.z - (c.z + 0.5);
+  return Math.abs(feet.x - c.x - 0.5) <= 0.02 && feet.y === c.y && south >= 0.849 && south <= 0.862;
+}
+
 export interface InspectedBlock {
   readonly name: string;
   readonly position: Vec3;
@@ -163,7 +173,7 @@ export interface MinecraftPort {
     position: Vec3,
     signal: AbortSignal,
     corridor?: readonly Vec3[],
-    purpose?: "retreat",
+    purpose?: "retreat" | "camp_entry",
     timberApproachSafe?: () => boolean,
     campPickupStop?: CampPickupStop,
   ): Promise<void>;

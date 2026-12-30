@@ -1,7 +1,11 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Vec3, WorldSnapshot, GameAction } from "../domain/types.js";
 import { loadedHostileWithin } from "../minecraft/mineflayerObservation.js";
-import type { CampPickupStop, MinecraftPort } from "../minecraft/minecraftPort.js";
+import {
+  easeSouthReturn,
+  type CampPickupStop,
+  type MinecraftPort,
+} from "../minecraft/minecraftPort.js";
 import { validateBlockPlan } from "../actions/blockPlanValidator.js";
 import { horizontal, walkingCell, sameCell, pathCharge } from "../resources/explorationRoute.js";
 import { up, dryStand, type Terrain } from "./journeyRoute.js";
@@ -1089,6 +1093,7 @@ export class TimberCamp {
       pre: (current: WorldSnapshot) => boolean,
       corridor?: Vec3[],
       campPickupStop?: CampPickupStop,
+      campEntrySafe?: () => boolean,
     ) => {
       const travel = corridor ? pathCharge(corridor) : 0;
       const estimatedTravelDistance = budget.unconfirmedTravel() + travel;
@@ -1172,6 +1177,7 @@ export class TimberCamp {
           },
           ...(corridor ? { corridor } : {}),
           ...(campPickupStop ? { campPickupStop } : {}),
+          ...(campEntrySafe ? { campEntrySafe } : {}),
         },
       );
       if (refusal) {
@@ -1233,6 +1239,7 @@ export class TimberCamp {
         path: Vec3[],
         permitted: (snapshot: WorldSnapshot) => boolean = () => true,
         atPost?: (snapshot: WorldSnapshot) => Vec3 | undefined,
+        southReturn = false,
       ) => {
         const from = path[0]!,
           to = path.at(-1)!;
@@ -1296,8 +1303,29 @@ export class TimberCamp {
               },
             }
           : undefined;
+        // Only the already approved return from the south. No extra
+        // movement, no change to the pickup path or the placement checks.
+        const entry =
+          southReturn &&
+          raising &&
+          !stop &&
+          mc.campSafetySnapshot &&
+          easeSouthReturn(c, w.botPosition)
+            ? () => {
+                if (!active || !ok() || !intact() || this.installed.size !== 0) return false;
+                const current = checkScene(mc.campSafetySnapshot!(ownerUsername));
+                const feet = walkingCell(mc, current.botPosition);
+                return (
+                  (sameCell(feet, from) || sameCell(feet, to)) &&
+                  safeAt(current, feet) &&
+                  sameCell(current.worldSpawn!, spawn) &&
+                  permitted(current) &&
+                  stock(current) >= 10
+                );
+              }
+            : undefined;
         try {
-          await execute(w, { kind: "move_to", position: to }, pre, path, stop);
+          await execute(w, { kind: "move_to", position: to }, pre, path, stop, entry);
         } finally {
           active = false;
         }
@@ -1383,7 +1411,7 @@ export class TimberCamp {
             if (!clear || !preferEntry()) break;
             const before = { ...w.botPosition };
             await move([c, south], approachClear);
-            await move([south, c], approachClear);
+            await move([south, c], approachClear, undefined, true);
             this.note({
               event: "recenter",
               reason: "south-entry",

@@ -37,6 +37,7 @@ import {
   selectSnapshotEntities,
 } from "./mineflayerObservation.js";
 import {
+  easeSouthReturn,
   FOOD_FISH_ATTACK_REACH,
   HOUSE_FREE_SLOT_REQUIRED,
   HOUSE_INVENTORY_CHANGED,
@@ -973,9 +974,46 @@ function corridorTrace(bot: Bot, route: readonly Vec3[]) {
   };
 }
 
+// Protocol 770 registers mining efficiency at 19, movement speed at 21.
+// The bundled decoder labels them generic.movement_speed and generic.scale.
+// Inspect its actual mapper before interpreting either name. Never change the
+// attributes Mineflayer exposes or the values prismarine-physics uses.
+function campSpeedMapping(bot: Bot) {
+  const registry = bot.registry;
+  if (
+    bot.version !== "1.21.5" ||
+    registry.version?.version !== 770 ||
+    registry.attributesArray?.[19]?.resource !== "minecraft:mining_efficiency" ||
+    registry.attributesArray?.[21]?.resource !== "minecraft:movement_speed"
+  )
+    return false;
+  let value: unknown = registry.protocol;
+  for (const part of [
+    "play",
+    "toClient",
+    "types",
+    "packet_entity_update_attributes",
+    1,
+    1,
+    "type",
+    1,
+    "type",
+    1,
+    0,
+    "type",
+    1,
+    "mappings",
+  ]) {
+    if (!value || typeof value !== "object") return false;
+    value = Reflect.get(value, part);
+  }
+  const names = objectRecord(value);
+  return names?.[19] === "generic.movement_speed" && names[21] === "generic.scale";
+}
+
 // prismarine-physics 1.11.0 advances 0.0294 on the first crouched tick.
 // With friction 0.546 the entire glide is <0.065, including that tick.
-function pickupFooting(bot: Bot, target: Vec3) {
+function campFooting(bot: Bot, target: Vec3, entering = false) {
   const entity = bot.entity as Bot["entity"] & {
     isInWater?: boolean;
     isInLava?: boolean;
@@ -992,20 +1030,19 @@ function pickupFooting(bot: Bot, target: Vec3) {
   };
   const key = physics?.movementSpeedAttribute;
   const direct = key && entity.attributes?.[key];
-  // In 1.21.5 the protocol decoder uses the old attribute name. The
-  // physics library then uses its own default. Verify BOTH values and
-  // reject conflicting evidence rather than rewriting entity attributes.
-  const packet = entity.attributes?.["generic.movement_speed"];
   const speed =
-    key === "minecraft:movement_speed" && packet
-      ? bot.version === "1.21.5" && !direct && physics.playerSpeed === 0.1 && packet
-      : direct;
+    key === "minecraft:movement_speed" && bot.version === "1.21.5"
+      ? campSpeedMapping(bot) &&
+        !direct &&
+        physics.playerSpeed === 0.1 &&
+        entity.attributes?.["generic.scale"]
+      : !(key === "minecraft:movement_speed" && entity.attributes?.["generic.movement_speed"]) &&
+        direct;
   const feet = minecraftVec3(target);
   const support = bot.blockAt(feet.offset(0, -1, 0), false);
   const finder = bot.pathfinder;
   return (
-    finder.goal === null &&
-    finder.isMoving?.() === false &&
+    (entering || (finder.goal === null && finder.isMoving?.() === false)) &&
     finder.isMining?.() === false &&
     finder.isBuilding?.() === false &&
     bot.physicsEnabled === true &&
@@ -1050,7 +1087,7 @@ function canStartPickup(bot: Bot, from: Vec3, to: Vec3, item: Vec3) {
   const across = (item.x - position.x) * dz - (item.z - position.z) * dx;
   const center = (to.x + 0.5 - position.x) * dx + (to.z + 0.5 - position.z) * dz;
   return (
-    pickupFooting(bot, to) &&
+    campFooting(bot, to) &&
     velocity.x === 0 &&
     velocity.z === 0 &&
     // At cos >= 0.98 the first tick gains >0.028 along the corridor.
@@ -2050,7 +2087,7 @@ export class MineflayerAdapter implements MinecraftPort {
     position: Vec3,
     signal: AbortSignal,
     corridor?: readonly Vec3[],
-    purpose?: "retreat",
+    purpose?: "retreat" | "camp_entry",
     timberApproachSafe?: () => boolean,
     campPickupStop?: CampPickupStop,
   ): Promise<void> {
@@ -2058,6 +2095,17 @@ export class MineflayerAdapter implements MinecraftPort {
     const session = this.requireSession();
     const { bot } = session;
     if (purpose === "retreat" && !corridor) throw new Error("Missing retreat corridor");
+    if (
+      purpose === "camp_entry" &&
+      (!timberApproachSafe ||
+        campPickupStop ||
+        corridor?.length !== 2 ||
+        corridor[0]!.x !== position.x ||
+        corridor[0]!.y !== position.y ||
+        corridor[0]!.z !== position.z + 1 ||
+        !sameCell(corridor[1]!, position))
+    )
+      throw new Error("Missing approved south camp return");
     if (corridor) {
       const goal = corridorGoal(bot, position, corridor, longWalkMovements(bot));
       if (purpose === "retreat") {
@@ -2106,6 +2154,7 @@ export class MineflayerAdapter implements MinecraftPort {
         dry: true,
         corridor,
         ...(allowPickup ? { campPickupStop } : {}),
+        ...(purpose === "camp_entry" ? { campEntryFrom: from! } : {}),
         hasArrived: () =>
           goal.isValid() && sameCell(dryFeetCell(bot, bot.entity.position), position),
       });
@@ -2191,6 +2240,7 @@ export class MineflayerAdapter implements MinecraftPort {
       hasArrived?: () => boolean;
       corridor?: readonly Vec3[];
       campPickupStop?: CampPickupStop;
+      campEntryFrom?: Vec3;
     } = {},
   ): Promise<void> {
     const { bot } = session;
@@ -2221,6 +2271,7 @@ export class MineflayerAdapter implements MinecraftPort {
         },
         options.corridor,
         options.campPickupStop,
+        options.campEntryFrom,
       );
     } catch (error) {
       if (!signal.aborted && this.connection.isCurrentSession(session)) {
@@ -4902,6 +4953,7 @@ export class MineflayerAdapter implements MinecraftPort {
     hasArrived: () => boolean,
     corridor?: readonly Vec3[],
     pickup?: CampPickupStop,
+    campEntryFrom?: Vec3,
   ): Promise<void> {
     const trace = corridor ? corridorTrace(session.bot, corridor) : undefined;
     let pathStatus = "unobserved";
@@ -4919,7 +4971,73 @@ export class MineflayerAdapter implements MinecraftPort {
     let reached = false;
     let onPickupMove: (() => void) | undefined;
     let onPickupTick: (() => void) | undefined;
+    // Pathfinder sets its own heading and forward key on physicsTick. On
+    // a level south return only, slow the first forward tick it requests.
+    // Never start movement or write position, yaw, velocity or the goal.
+    let entryPending = campEntryFrom;
+    let easing = false;
+    const releaseEntry = () => {
+      if (!easing) return;
+      easing = false;
+      if (this.connection.isCurrentSession(session)) session.bot.setControlState("sneak", false);
+    };
+    const cancelEntry = () => {
+      entryPending = undefined;
+      try {
+        releaseEntry();
+      } catch (error) {
+        continuationFailure ??= asError(error);
+      }
+    };
+    const easeEntry = () => {
+      const { bot } = session;
+      if (easing) return releaseEntry();
+      if (
+        !entryPending ||
+        !observing ||
+        signal.aborted ||
+        !this.connection.isCurrentSession(session)
+      )
+        return;
+      if (bot.pathfinder.goal !== goal || bot.getControlState?.("forward") !== true) return;
+      const from = entryPending;
+      entryPending = undefined;
+      // The SDK may have pressed forward immediately before this listener.
+      // A late safety veto must also stop that input before the next step.
+      if (!goal.isValid()) {
+        continuationFailure ??= arrivalError();
+        if (observing && this.connection.isCurrentSession(session) && bot.pathfinder.goal === goal)
+          this.safelyStopBot(bot);
+        return;
+      }
+      const { position: p, velocity: v, yaw } = bot.entity;
+      if (
+        !campFooting(bot, from, true) ||
+        v.x !== 0 ||
+        v.z !== 0 ||
+        !(Math.cos(yaw) >= 0.999) ||
+        !easeSouthReturn({ ...from, z: from.z - 1 }, p) ||
+        !(["back", "left", "right", "jump", "sprint", "sneak"] as const).every(
+          (k) => bot.getControlState(k) === false,
+        ) ||
+        bot.pathfinder.goal !== goal ||
+        signal.aborted ||
+        !observing ||
+        !this.connection.isCurrentSession(session)
+      )
+        return;
+      easing = true;
+      bot.setControlState("sneak", true);
+    };
     const onContinuationTick = () => {
+      if (entryPending || easing) {
+        try {
+          easeEntry();
+        } catch (error) {
+          cancelEntry();
+          continuationFailure ??= asError(error);
+        }
+      }
       checkContinuation?.();
       onPickupTick?.();
     };
@@ -4949,12 +5067,16 @@ export class MineflayerAdapter implements MinecraftPort {
     };
     // SDK setGoal resets AStar even when the caller reuses the exact goal object.
     // The initial goto event precedes partial0 and cannot invalidate continuation.
-    const onGoalUpdated = () => {
+    let entryGoalSeen = false;
+    const onGoalUpdated = (value?: unknown) => {
+      if (entryGoalSeen || value !== goal || easing) cancelEntry();
+      entryGoalSeen = true;
       if (corridor) noteCorridorReset(goal, "goal_updated");
       ownsPartial = false;
       invalidateContinuation();
     };
     const onPathStopped = () => {
+      cancelEntry();
       if (corridor) noteCorridorReset(goal, "path_stop");
       invalidateContinuation();
       if (!observing || !ownsPartial) return;
@@ -5121,6 +5243,7 @@ export class MineflayerAdapter implements MinecraftPort {
       {
         event: "path_reset",
         listener: (reason) => {
+          cancelEntry();
           if (observing && corridor) {
             noteCorridorReset(goal, reason);
             trace?.reset(reason);
@@ -5162,6 +5285,7 @@ export class MineflayerAdapter implements MinecraftPort {
       detaching = true;
       try {
         cancelContinuation?.();
+        cancelEntry();
         let removalFailed = false;
         let removalError: unknown;
         for (const observer of observers) {
@@ -5335,7 +5459,7 @@ export class MineflayerAdapter implements MinecraftPort {
               const p = bot.entity.position;
               if (
                 !hasArrived() ||
-                !pickupFooting(bot, to) ||
+                !campFooting(bot, to) ||
                 Math.hypot(p.x - start.x, p.z - start.z) > 0.066
               )
                 throw arrivalError();

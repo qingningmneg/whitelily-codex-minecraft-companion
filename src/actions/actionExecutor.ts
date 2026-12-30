@@ -51,6 +51,8 @@ export interface ActionDispatchFence {
   readonly timberApproachSafe?: () => boolean;
   /** One cleared post, with a live local drop witness. Never taken from an action. */
   readonly campPickupStop?: CampPickupStop;
+  /** A live veto for the approved south-to-centre camp return, never a new move. */
+  readonly campEntrySafe?: () => boolean;
   /** Never serialized. A queued, confirmed or model-supplied action alone cannot transfer items. */
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
   /** Local, single-use capability bound to one target of the owner's approved preview. */
@@ -688,6 +690,27 @@ export class ActionExecutor {
                   applied: () => stop.applied(),
                 },
               );
+            } else if (
+              job.action.kind === "move_to" &&
+              job.corridor?.length === 2 &&
+              job.dispatchFence?.timberInventory &&
+              job.dispatchFence.roadStillSafe &&
+              job.dispatchFence.campEntrySafe &&
+              job.corridor[0]!.x === job.action.position.x &&
+              job.corridor[0]!.y === job.action.position.y &&
+              job.corridor[0]!.z === job.action.position.z + 1
+            ) {
+              const check = job.dispatchFence.campEntrySafe;
+              const active = () =>
+                !signal.aborted && isLive() && applicable() && Date.now() < actionDeadlineAt;
+              await this.minecraft.moveTo(
+                job.action.position,
+                signal,
+                job.corridor,
+                "camp_entry",
+                () => active() && check(),
+              );
+              if (!active()) throw this.abortError();
             } else if (job.action.kind === "attack_hostile" && job.dispatchFence?.guardInPlace) {
               await this.minecraft.attackHostile(job.action.entityId, signal, isLive);
             } else if (job.action.kind === "follow_owner" && job.dispatchFence?.ownerStep) {

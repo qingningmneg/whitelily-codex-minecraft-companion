@@ -1,4 +1,5 @@
 import { expect, it } from "vitest";
+import { easeSouthReturn } from "../../src/minecraft/minecraftPort.js";
 import {
   chooseTimberCamp,
   treeNearClearing,
@@ -12,6 +13,15 @@ const site = { x: 64, y: 65, z: 100, width: 15, depth: 16 };
 const camp = { x: -25, y: 63, z: 3 };
 const landing = { x: -24.53, y: 63, z: 3.32 };
 const spare = { travel: 8, calls: 80, ms: 60000 };
+
+it("eases the return only when the normal stop would discard the south offset", () => {
+  const feet = { x: -24.51, y: 63, z: 4.355 };
+  expect(easeSouthReturn(camp, feet)).toBe(true);
+  for (const z of [3.5, 3.9, 4.3, 4.38, 4.5, 4.62, NaN])
+    expect(easeSouthReturn(camp, { ...feet, z })).toBe(false);
+  expect(easeSouthReturn(camp, { ...feet, x: -24.42 })).toBe(false);
+  expect(easeSouthReturn(camp, { ...feet, y: 63.5 })).toBe(false);
+});
 
 it("identifies the overhanging drop on the south post instead of calling it a ground drop", () => {
   const base = { x: -25, y: 63, z: 4 };

@@ -7862,6 +7862,79 @@ describe("MineflayerAdapter", () => {
       }
 
       it.each([
+        "entry",
+        "plain",
+        "turned",
+        "speed",
+        "moving",
+        "changed",
+        "reset_before",
+        "reset_during",
+        "busy",
+        "aborted",
+      ] as const)(
+        "eases one SDK forward tick, without steering or repeating the move (%s)",
+        async (mode) => {
+          const { adapter, bot, signal, controller, controls, entity, speed } = await pickupFixture(
+            0,
+            -1,
+          );
+          const start = cell(0),
+            to = cell(0, -1);
+          entity.position = { x: 0.49, y: 64, z: 0.355 };
+          if (mode === "turned") entity.yaw = Math.PI / 2;
+          if (mode === "speed") speed.value = 0.14;
+          if (mode === "moving") entity.velocity.z = -0.04;
+          const live = vi.fn(() => true);
+          const initial = bot.listenerCount("physicsTick");
+          let first = false,
+            second = false;
+          bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+            Object.assign(bot.pathfinder, { goal });
+            bot.emit("goal_updated", goal, false);
+            bot.emit("physicsTick");
+            expect(controls.size).toBe(0);
+            controls.add("forward");
+            if (mode === "reset_before") bot.emit("path_reset", "block_updated");
+            if (mode === "changed") Object.assign(bot.pathfinder, { goal: {} });
+            if (mode === "busy") controls.add("jump");
+            bot.emit("physicsTick");
+            first = controls.has("sneak");
+            if (mode === "reset_during") {
+              bot.emit("path_reset", "block_updated");
+              expect(controls.has("sneak")).toBe(false);
+            }
+            if (mode === "aborted") {
+              controller.abort();
+              return;
+            }
+            bot.emit("physicsTick");
+            second = controls.has("sneak");
+            expect(controls.has("forward")).toBe(true);
+            entity.position = { x: 0.49, y: 64, z: -0.335 };
+            Object.assign(bot.pathfinder, { goal: null });
+          });
+          const result = adapter.moveTo(
+            to,
+            signal,
+            [start, to],
+            mode === "plain" ? undefined : "camp_entry",
+            live,
+          );
+          if (mode === "aborted") await expect(result).rejects.toThrow();
+          else await result;
+          expect(first).toBe(mode === "entry" || mode === "aborted" || mode === "reset_during");
+          expect(second).toBe(false);
+          expect(
+            bot.setControlState.mock.calls.filter(([k, v]) => v === true && k !== "sneak"),
+          ).toHaveLength(0);
+          expect(bot.pathfinder.goto).toHaveBeenCalledOnce();
+          expect(bot.listenerCount("physicsTick")).toBe(initial);
+          expect(controls.has("sneak")).toBe(false);
+        },
+      );
+
+      it.each([
         [1, 0],
         [-1, 0],
         [0, 1],
@@ -7923,37 +7996,103 @@ describe("MineflayerAdapter", () => {
         expect(stop.applied).not.toHaveBeenCalled();
       });
 
-      it.each(["plain", "missing", "modified", "ambiguous", "fallback", "version"])(
-        "checks the protocol and physics speed keys for 1.21.5 (%s)",
-        async (mode) => {
-          const { bot, entity, speed, controls, stop, walk } = await pickupFixture();
-          const require = createRequire(import.meta.url);
-          const data = require("minecraft-data")("1.21.5");
-          const physics = require("prismarine-physics").Physics(data, {});
-          const packet = data.protocol.play.toClient.types.packet_entity_update_attributes;
-          const names = packet[1][1].type[1].type[1][0].type[1].mappings;
-          const key = Object.values(names).find((k) => k === "generic.movement_speed");
-          expect(key).toBe("generic.movement_speed");
-          expect(physics.movementSpeedAttribute).toBe("minecraft:movement_speed");
-          if (mode === "fallback") physics.playerSpeed = 0.12;
-          Object.assign(bot, { version: mode === "version" ? "1.20" : "1.21.5", physics });
-          Object.assign(entity, {
-            attributes: {
-              ...(mode === "missing"
-                ? {}
-                : { [String(key)]: mode === "modified" ? { ...speed, modifiers: [{}] } : speed }),
-              ...(mode === "ambiguous" ? { [physics.movementSpeedAttribute]: speed } : {}),
-            },
-          });
-          const walking = walk();
-          await settleMicrotasks();
-          const active = [...controls];
-          stop.sample.mockReturnValue(undefined);
+      it("stops before the next physics step when the entry veto arrives after forward is set", async () => {
+        const { bot, adapter, controls, entity, signal } = await pickupFixture(0, -1);
+        const to = cell(0, -1);
+        entity.position = { x: 0.49, y: 64, z: 0.355 };
+        let safe = true;
+        let held: boolean | undefined;
+        bot.pathfinder.goto.mockImplementationOnce(async (goal) => {
+          Object.assign(bot.pathfinder, { goal });
+          bot.emit("goal_updated", goal, false);
+          controls.add("forward");
+          safe = false;
           bot.emit("physicsTick");
-          await walking;
-          expect(active).toEqual(mode === "plain" ? ["sneak", "forward"] : []);
-        },
-      );
+          held = controls.has("forward") || controls.has("sneak");
+          safe = true;
+        });
+        await expect(
+          adapter.moveTo(to, signal, [cell(0), to], "camp_entry", () => safe),
+        ).rejects.toThrow();
+        expect(held).toBe(false);
+        expect(bot.pathfinder.setGoal).toHaveBeenCalledWith(null);
+      });
+
+      it.each([
+        "plain",
+        "missing",
+        "modified",
+        "ambiguous",
+        "fallback",
+        "version",
+        "mining_only",
+        "wrong_speed",
+        "wrong_protocol",
+      ])("checks the protocol and physics speed keys for 1.21.5 (%s)", async (mode) => {
+        const { bot, entity, speed, controls, stop, walk } = await pickupFixture();
+        const require = createRequire(import.meta.url);
+        const data = require("minecraft-data")("1.21.5");
+        const physics = require("prismarine-physics").Physics(data, {});
+        const packet = data.protocol.play.toClient.types.packet_entity_update_attributes;
+        const names = packet[1][1].type[1].type[1][0].type[1].mappings;
+        // Verify a decoded wire ID, not the label that happens to say speed.
+        const index = data.attributesArray.findIndex(
+          (a: { resource: string }) => a.resource === "minecraft:movement_speed",
+        );
+        expect(index).toBe(21);
+        expect(names[19]).toBe("generic.movement_speed");
+        const key = names[index];
+        expect(key).toBe("generic.scale");
+        const decoder = require("minecraft-protocol").createDeserializer({
+          state: "play",
+          version: "1.21.5",
+        });
+        const update = decoder.parsePacketBuffer(
+          Buffer.from("7c0101153fb99999a000000000", "hex"),
+        ).data;
+        expect(update.name).toBe("entity_update_attributes");
+        expect(update.params.properties[0]).toMatchObject({
+          key,
+          value: Math.fround(0.1),
+          modifiers: [],
+        });
+        expect(physics.movementSpeedAttribute).toBe("minecraft:movement_speed");
+        if (mode === "fallback") physics.playerSpeed = 0.12;
+        const registry = require("prismarine-registry")("1.21.5");
+        Object.assign(bot, {
+          version: mode === "version" ? "1.20" : "1.21.5",
+          physics,
+          registry:
+            mode === "wrong_protocol" ? { ...registry, version: { version: 769 } } : registry,
+        });
+        Object.assign(entity, {
+          attributes: {
+            ...(mode === "mining_only" || mode === "wrong_speed"
+              ? { [names[19]]: speed }
+              : mode === "plain"
+                ? { [names[19]]: { value: 0, modifiers: [] } }
+                : {}),
+            ...(mode === "missing" || mode === "mining_only"
+              ? {}
+              : {
+                  [String(key)]:
+                    mode === "modified"
+                      ? { ...speed, modifiers: [{}] }
+                      : mode === "wrong_speed"
+                        ? { ...speed, value: 0.13 }
+                        : speed,
+                }),
+            ...(mode === "ambiguous" ? { [physics.movementSpeedAttribute]: speed } : {}),
+          },
+        });
+        const walking = walk();
+        await settleMicrotasks();
+        const active = [...controls];
+        stop.sample.mockReturnValue(undefined);
+        bot.emit("physicsTick");
+        await walking;
+        expect(active).toEqual(mode === "plain" ? ["sneak", "forward"] : []);
+      });
 
       it("allows a small heading offset with room for all lateral glide", async () => {
         const { bot, entity, feet, stop, controls, walk } = await pickupFixture();

@@ -1017,6 +1017,35 @@ describe("ActionExecutor", () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
+  it.each(["live", "no inventory", "no guard", "ordinary", "other direction", "stale"] as const)(
+    "keeps camp entry speed local to a live, approved south return (%s)",
+    async (mode) => {
+      const mc = new FakeMinecraftPort();
+      const executor = createActionExecutorHarness(mc, { kind: "allow" });
+      const target = { x: 5, y: 64, z: 3 };
+      const corridor = [{ ...target, z: mode === "other direction" ? 2 : 4 }, target];
+      let active = true;
+      const check = vi.fn(() => true);
+      const move = vi.spyOn(mc as MinecraftPort, "moveTo").mockImplementation(async (...args) => {
+        if (mode === "stale") active = false;
+        if (args[3] === "camp_entry") expect(args[4]?.()).toBe(active);
+      });
+      const result = await executor.execute({ kind: "move_to", position: target }, context, {
+        isLive: () => active,
+        corridor,
+        ...(mode === "no inventory" ? {} : { timberInventory: true }),
+        ...(mode === "no guard" ? {} : { roadStillSafe: () => true }),
+        ...(mode === "ordinary" ? {} : { campEntrySafe: check }),
+      });
+      expect(move).toHaveBeenCalledOnce();
+      expect(move.mock.calls[0]![3]).toBe(
+        mode === "live" || mode === "stale" ? "camp_entry" : undefined,
+      );
+      expect(check).toHaveBeenCalledTimes(mode === "live" ? 1 : 0);
+      if (mode === "stale") expect(result.status).not.toBe("completed");
+    },
+  );
+
   it.each(["live", "no inventory", "no guard", "no corridor", "stale"] as const)(
     "limits the pickup stop to a live local camp move (%s)",
     async (mode) => {
