@@ -130,16 +130,119 @@ export async function prepareHouseTimber(
   };
   let pendingExtra: number | undefined;
   let phase = "读取施工现场和背包";
+  const workshopReady = () =>
+    !!(
+      approval.night &&
+      approval.woodTools?.ready &&
+      approval.woodTools.active &&
+      approval.woodTools.isCurrent() &&
+      approval.shelter?.ready &&
+      approval.shelter.active
+    );
+  const canAdvance = ({ world, plan, logs, planks }: Reading) =>
+    workshopReady() &&
+    !plan.blocked &&
+    plan.built === 0 &&
+    plan.gatherOakLogs > 0 &&
+    plan.gatherOakLogs <= 6 &&
+    plan.craftOakPlanks === 64 &&
+    logs - 16 >= plan.reserveOakLogs + 10 &&
+    world.timeOfDay >= 0 &&
+    world.timeOfDay < 9200 &&
+    world.weather === "clear" &&
+    // Mineflayer reports one item per occupied slot. Leave a second slot for pickup.
+    world.inventorySummary.length <= 34 &&
+    world.inventorySummary.every(
+      ({ name, count }) => name && Number.isSafeInteger(count) && count > 0 && count <= 64,
+    ) &&
+    !harvestPause({ world, plan, logs, planks }, 0);
+  async function craftBatch({ world, plan, logs, planks }: Reading, advance = false) {
+    const count = plan.craftOakPlanks;
+    await progress(
+      "预留 " + plan.reserveOakLogs + " 根梁柱原木，正在合成 " + count + " 块橡木板。",
+    );
+    phase = "合成橡木板";
+    if (
+      advance &&
+      (!(await approval.stillApproved()) ||
+        !live() ||
+        !(await approval.shelter?.protects(mc, world.ownerPosition)) ||
+        !live())
+    )
+      return stopped;
+    const safety = await ctx.safetyContextProvider();
+    if (advance) {
+      const fresh = await observe();
+      if (
+        !live() ||
+        !canAdvance(fresh) ||
+        fresh.logs !== logs ||
+        fresh.planks !== planks ||
+        fresh.plan.gatherOakLogs !== plan.gatherOakLogs ||
+        fresh.world.ownerPosition?.x !== world.ownerPosition?.x ||
+        fresh.world.ownerPosition?.y !== world.ownerPosition?.y ||
+        fresh.world.ownerPosition?.z !== world.ownerPosition?.z
+      )
+        return stopped;
+    }
+    if (!live() || budget.snapshot().active || executor.isBusy()) return stopped;
+    const lease = budget.begin(taskLease, { allowedActions: ["craft_item"] });
+    try {
+      if (!budget.consume("craft_item", lease).ok) return limit;
+      const valid = () => live() && budget.checkLease(lease).ok && (!advance || workshopReady());
+      const result = await executor.execute(
+        { kind: "craft_item", itemName: "oak_planks", count },
+        {
+          ...safety,
+          taskLease,
+          worldGeneration: ctx.worldGeneration,
+          prepaidActionCosts: { toolCalls: 1, blockChanges: 0 },
+        },
+        { isLive: valid, timberInventory: true },
+      );
+      if (!valid()) return stopped;
+      if (result.status !== "completed") {
+        const after = await observe();
+        approval.woodTools?.freeze();
+        return (
+          "合成 " +
+          count +
+          " 块木板未通过核验。原木 " +
+          logs +
+          " → " +
+          after.logs +
+          "，木板 " +
+          planks +
+          " → " +
+          after.planks +
+          "。已停止补采，请先核对背包和合成栏。"
+        );
+      }
+      for (let i = 0; ; i++) {
+        const after = await observe();
+        if (!valid()) return stopped;
+        if (after.logs === logs - count / 4 && after.planks === planks + count) break;
+        if (i === 15) {
+          approval.woodTools?.freeze();
+          return "合成后木板和原木的数量不符，暂停以免重复消耗材料。";
+        }
+        await delay(80, undefined, { signal: ctx.signal });
+      }
+    } finally {
+      if (budget.checkLease(lease).ok) budget.end();
+    }
+  }
   try {
     while (live()) {
       const reading = await observe();
       if (!live()) return stopped;
+      const afterHarvest = pendingExtra === 0;
       if (pendingExtra !== undefined) {
         const pause = harvestPause(reading, pendingExtra);
         if (pause) return pause;
         pendingExtra = undefined;
       }
-      const { world, plan, logs, planks } = reading;
+      const { world, plan, logs } = reading;
       if (!world.ownerPosition || !world.worldSpawn)
         return "看不到主人或出生点，暂时不能安全备料。";
       if (!(world.health > 8)) return "生命值不足，先暂停备料。等生命值恢复到 8 以上再继续建造。";
@@ -270,7 +373,21 @@ export async function prepareHouseTimber(
           return message + "请在设置中允许每段至少改动 6 块，再说“继续建造”。";
         // Keep room for a second pickup check and a possible single dry
         // step at the trunk without increasing the user's segment limit.
-        if (shortSegment(audit)) return workshopUpdate + shelterNotice + message + limit;
+        if (shortSegment(audit)) {
+          // Only spend unused calls after a verified harvest in this task.
+          // The next tree still needs a separate task and its own consent.
+          if (
+            !afterHarvest ||
+            left < 1 ||
+            !canAdvance(reading) ||
+            !(await shelter?.protects(mc, world.ownerPosition))
+          )
+            return workshopUpdate + shelterNotice + message + limit;
+          const failure = await craftBatch(reading, true);
+          if (failure) return failure;
+          pendingExtra = 0;
+          continue;
+        }
         await progress(shelterNotice + message + "正在找附近的天然橡树。");
         if (!live()) return stopped;
         phase = "寻找并采集天然橡树";
@@ -340,57 +457,8 @@ export async function prepareHouseTimber(
           "。"
         );
       if (left < 1) return limit;
-      await progress(
-        "预留 " + plan.reserveOakLogs + " 根梁柱原木，正在合成 " + count + " 块橡木板。",
-      );
-      phase = "合成橡木板";
-      const safety = await ctx.safetyContextProvider();
-      if (!live() || budget.snapshot().active || executor.isBusy()) return stopped;
-      const lease = budget.begin(taskLease, { allowedActions: ["craft_item"] });
-      try {
-        if (!budget.consume("craft_item", lease).ok) return limit;
-        const valid = () => live() && budget.checkLease(lease).ok;
-        const result = await executor.execute(
-          { kind: "craft_item", itemName: "oak_planks", count },
-          {
-            ...safety,
-            taskLease,
-            worldGeneration: ctx.worldGeneration,
-            prepaidActionCosts: { toolCalls: 1, blockChanges: 0 },
-          },
-          { isLive: valid, timberInventory: true },
-        );
-        if (!valid()) return stopped;
-        if (result.status !== "completed") {
-          const after = await observe();
-          approval.woodTools?.freeze();
-          return (
-            "合成 " +
-            count +
-            " 块木板未通过核验。原木 " +
-            logs +
-            " → " +
-            after.logs +
-            "，木板 " +
-            planks +
-            " → " +
-            after.planks +
-            "。已停止补采，请先核对背包和合成栏。"
-          );
-        }
-        for (let i = 0; ; i++) {
-          const after = await observe();
-          if (!valid()) return stopped;
-          if (after.logs === logs - count / 4 && after.planks === planks + count) break;
-          if (i === 15) {
-            approval.woodTools?.freeze();
-            return "合成后木板和原木的数量不符，暂停以免重复消耗材料。";
-          }
-          await delay(80, undefined, { signal: ctx.signal });
-        }
-      } finally {
-        if (budget.checkLease(lease).ok) budget.end();
-      }
+      const failure = await craftBatch(reading);
+      if (failure) return failure;
     }
     return stopped;
   } catch {

@@ -486,6 +486,101 @@ function floorWork(read: Terrain, body: Vec3, work: Work[], floor: number, last?
   return best;
 }
 
+// If placing the first board hides a more distant top face, try that board
+// now. It must leave every other current click and support available.
+export function keepRoofFace(read: Terrain, body: Vec3, work: Work[], first: Work): Work {
+  const plain = (w: Work) =>
+    !w.target.closeFrom &&
+    w.target.block === "oak_planks" &&
+    sameCell(w.support, up(w.target.position, -1));
+  if (!plain(first) || body.y !== first.target.position.y + 1) return first;
+  const covered =
+    (p: Vec3): Terrain =>
+    (q) =>
+      sameCell(p, q) ? undefined : read(q);
+  const afterFirst = covered(first.target.position);
+  const visible = work.filter((w) => reachable(read, body, w));
+  for (const w of visible) {
+    const p = w.target.position;
+    if (
+      w === first ||
+      !plain(w) ||
+      p.y !== first.target.position.y ||
+      reachable(afterFirst, body, w)
+    )
+      continue;
+    const after = covered(p);
+    if (visible.some((v) => v !== w && !reachable(after, body, v))) continue;
+    // A side-supported board might pick a different reference next time.
+    if (work.some((v) => !plain(v) && horizontal(p, v.target.position) === 1)) continue;
+    return w;
+  }
+  return first;
+}
+
+type RidgeClick = { from: Vec3; job: Work };
+
+// Cross a still open gable before its ridge divides the deck. Finish on
+// the stair side. The route is a preference and never a movement permit.
+export function roofRidge(
+  read: Terrain,
+  start: Vec3,
+  work: Work[],
+  exit: Vec3,
+): RidgeClick[] | undefined {
+  if (work.length < 8 || work.length > 14 || exit.y >= start.y) return;
+  const row = [...work].sort((a, b) => a.target.position.z - b.target.position.z);
+  const { x, y, z } = row[0]!.target.position;
+  const side = Math.sign(exit.x - x);
+  if (!side || y !== start.y || (start.x - x) * side >= 0 || Math.abs(exit.x - x) < 2) return;
+  if (
+    row.some(
+      ({ target, support }, i) =>
+        target.closeFrom ||
+        target.block !== "oak_planks" ||
+        !sameCell(target.position, { x, y, z: z + i }) ||
+        !sameCell(support, up(target.position, -1)) ||
+        read(support)?.name !== "oak_planks" ||
+        !read(target.position)?.clear,
+    )
+  )
+    return;
+
+  // At a two-cell offset, three boards either way fit both reach tests
+  // with 0.2 cells of landing error. Recheck each ray below.
+  const end = z + row.length - 1;
+  if (start.z < z || start.z > end) return;
+  const sign = start.z - z < end - start.z ? 1 : -1;
+  const far = sign === 1 ? end : z;
+  const first = { x: x + side * 2, y, z: start.z };
+  const last = { ...first, z: far - sign * 3 };
+  if (Math.abs(last.z - exit.z) >= Math.abs(start.z - exit.z)) return;
+  const traverse = Math.abs(first.x - start.x);
+  const along = sign * (last.z - first.z);
+  if (traverse > 8 || along < 1 || along > 7) return;
+  const deck = (p: Vec3) => dryStand(read, p) && read(up(p, -1))?.name === "oak_planks";
+  for (let i = 0; i <= traverse; i++) if (!deck({ ...start, x: start.x + side * i })) return;
+  for (let i = 1; i <= along; i++) if (!deck({ ...first, z: first.z + sign * i })) return;
+
+  const result: RidgeClick[] = [];
+  const placed = new Set<string>();
+  const view: Terrain = (p) => (placed.has(key(p)) ? undefined : read(p));
+  for (const from of [first, last]) {
+    const distance = (w: Work) => Math.abs(w.target.position.z - from.z);
+    const batch = row
+      .filter((w) => !placed.has(key(w.target.position)) && distance(w) <= 3)
+      .sort((a, b) => distance(b) - distance(a));
+    for (const job of batch) {
+      for (const dx of [0.3, 0.5, 0.7])
+        for (const dz of [0.3, 0.5, 0.7])
+          if (!reachable(view, { x: from.x + dx, y, z: from.z + dz }, job)) return;
+      result.push({ from, job });
+      placed.add(key(job.target.position));
+    }
+  }
+  return result.length === row.length ? result : undefined;
+}
+
 // Search dry, reversible steps. A player-provided stair is usable, but no temporary
 // scaffold outside the approved drawing may be added or removed by this task.
 export function approach(
@@ -709,6 +804,10 @@ export async function runHouseConstruction(
     const top = drawing.at(-1)!.position.y;
     const { plan, walk, postLayer } = reserveStaircase(drawing, origin, width, depth);
     let useWalk = !!walk;
+    const descent = plan.find((t) => t.closeFrom)?.closeFrom;
+    const ridgeLength = plan.filter((t) => t.position.y === top).length;
+    let ridge: RidgeClick[] | undefined;
+    let checkedRidge = false;
     const inside = (q: Vec3) =>
       q.x > origin.x - 0.31 &&
       q.x < origin.x + width + 0.31 &&
@@ -1031,7 +1130,22 @@ export async function runHouseConstruction(
       // Try a preference only while the original unrestricted work list
       // remains available. A failed route or an offset landing falls back
       // immediately, with the original visited cells and movement budget.
-      const hint = useWalk && !stand && layer === postLayer ? walk?.(todo, work) : undefined;
+      if (!checkedRidge && descent && !stand && layer === top) {
+        checkedRidge = true;
+        if (work.length === ridgeLength && count(world, "oak_planks") >= ridgeLength)
+          ridge = roofRidge(read, start, work, descent);
+      }
+      // Only reuse the target identity and the intended stand. The current
+      // layer scan supplies the actual job, inventory and reference block.
+      const click = ridge?.find((entry) => todo.has(entry.job.target));
+      const currentJob = click && work.find((w) => w.target === click.job.target);
+      const ridgeHint =
+        click && currentJob && sameCell(currentJob.support, click.job.support)
+          ? { from: click.from, jobs: [currentJob] }
+          : undefined;
+      if (!ridgeHint) ridge = undefined;
+      const hint =
+        ridgeHint ?? (useWalk && !stand && layer === postLayer ? walk?.(todo, work) : undefined);
       const preferred =
         hint && (!hint.from || sameCell(start, hint.from))
           ? floorWork(read, current.bot, hint.jobs, origin.y, lastFloor)
@@ -1040,14 +1154,23 @@ export async function runHouseConstruction(
         hint && !preferred && !(hint.from && sameCell(start, hint.from))
           ? approach(read, start, hint.jobs, current.owner, visited, fitsWalk, hint.from, false)
           : undefined;
+      if (path && ridgeHint && (constructionLeg(path).length !== path.length || !fitsWalk(path)))
+        path = undefined;
       if (path && !fitsWalk(path) && floorWork(read, current.bot, work, origin.y, lastFloor))
         path = undefined;
-      if (hint && !preferred && !path) useWalk = false;
-      const job =
+      if (hint && !preferred && !path) {
+        if (ridgeHint) ridge = undefined;
+        else useWalk = false;
+      }
+      const selected =
         preferred ??
         (!path &&
           (!stand || sameCell(start, stand)) &&
           floorWork(read, current.bot, work, origin.y, lastFloor));
+      const job =
+        selected && !preferred && !stand && descent && layer === top - 1
+          ? keepRoofFace(read, current.bot, work, selected)
+          : selected;
       if (!job) {
         // A checked cell centre can have a clear ray while the bot settles a few
         // centimetres to one side. Try another vantage point instead of oscillating.
