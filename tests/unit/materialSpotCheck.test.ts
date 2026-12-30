@@ -74,3 +74,247 @@ it("does not treat a design statement as a material question", async () => {
   });
   expect(result).toBe(reply);
 });
+
+async function placementReply(
+  ownerMessage: string,
+  draft: object,
+  purpose: string,
+  topic = "The courtyard has room for a new pattern.",
+  stocked = false,
+  priorFigure?: string,
+  reply = "明白了。",
+) {
+  const context: OwnerIntentContext = {
+    mode: "friend",
+    ownerMessage,
+    activeTask: null,
+    memories: [],
+    profile: {
+      ...createDefaultCompanionProfile("00000000-0000-4000-8000-000000000002"),
+      language: "zh-CN",
+    },
+    world: {
+      botPosition: { x: 1, y: 70, z: 1 },
+      health: 20,
+      food: 20,
+      timeOfDay: 1200,
+      weather: "clear",
+      nearbyHostiles: [],
+      inventorySummary: stocked ? [{ name: "blue_wool", count: 20 }] : [],
+    },
+    dialogue: {
+      speaker: "owner",
+      preferences: {},
+      hasNewEvidence: true,
+      recent: [
+        ...(priorFigure
+          ? [
+              { role: "owner" as const, text: priorFigure },
+              { role: "companion" as const, text: "好。" },
+            ]
+          : []),
+        { role: "owner", text: topic },
+        { role: "companion", text: reply },
+      ],
+    },
+  };
+  const follow = buildLocalFollowUp(context, buildOwnerIntentTurn(context));
+  if (!follow) throw new Error("Expected a local follow-up");
+  let checks = 0;
+  const complete = async (prompt: string) => {
+    if (prompt.includes("唯一字段 purpose")) {
+      checks++;
+      expect(prompt).toContain(ownerMessage);
+      expect(prompt).toContain(topic);
+      return JSON.stringify({ purpose });
+    }
+    if ("reply" in draft && "kind" in draft && draft.kind === "review")
+      expect(prompt).not.toContain("allowedActions");
+    return JSON.stringify(draft);
+  };
+  const result = JSON.parse(await follow(complete, complete));
+  expect(["chat", "clarify"]).toContain(result.kind);
+  expect(result).not.toHaveProperty("task");
+  expect(result.memoryCandidates ?? []).toEqual([]);
+  return { result, checks };
+}
+
+it.each([
+  {
+    message: "Please make a 5x3 hollow blue rectangle above the courtyard.",
+    draft: { kind: "layout", subject: "蓝色长方形", description: "方案里有蓝色长方形。" },
+    detail: /5[x×]3.*蓝/,
+    topic: undefined,
+  },
+  {
+    message: "Make a diagonal green line.",
+    draft: { kind: "chat", reply: "图案中有一条绿色斜线。" },
+    detail: /面对.*绿.*右上.*左下/,
+    topic: "From the upper right to the bottom left, as you face it.",
+  },
+  {
+    message: "Start by building four blocks upward.",
+    draft: { kind: "clarify", question: "是要向上搭四格吗？" },
+    detail: /向上.*4/,
+    topic: undefined,
+  },
+  {
+    message: "So start by stacking 9 blocks up.",
+    draft: { kind: "chat", reply: "我先向上搭九块。" },
+    detail: /向上.*9.*橙/,
+    topic: "It will be orange.",
+    figure: "This shape is a star.",
+    previousReply: "方案里，星形是橙色。",
+  },
+  {
+    message: "Stack 5 blocks down.",
+    draft: { kind: "review", reply: "已经动工了。" },
+    detail: /向下.*5/,
+    topic: undefined,
+  },
+  {
+    message: "Build 2 blocks up.",
+    draft: { kind: "review" },
+    detail: /向上.*2/,
+    topic: "The old roof is pink.",
+  },
+])(
+  "checks empty inventory before answering $message",
+  async ({ message, draft, detail, topic, figure, previousReply }) => {
+    const { result, checks } = await placementReply(
+      message,
+      draft,
+      "place",
+      topic,
+      false,
+      figure,
+      previousReply,
+    );
+    expect(checks).toBe(1);
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toMatch(/背包.*空/);
+    expect(result.question).toMatch(detail);
+    expect(result.question).not.toMatch(/粉|羊毛|混凝土|动工/);
+  },
+);
+
+it("lets the speaker discuss a shape without requesting supplies", async () => {
+  const reply = "方案里有一条蓝色条纹。";
+  const { checks, result } = await placementReply(
+    "Make a blue stripe.",
+    { kind: "chat", reply },
+    "discuss",
+  );
+  expect(checks).toBe(1);
+  expect(result.kind).toBe("chat");
+  expect(result.reply).not.toMatch(/背包|材料/);
+});
+
+it.each([
+  "Do not make a blue stripe.",
+  'The note says "Make a blue stripe."',
+  "Make a blue stripe in the sketch only.",
+  "Should I build four blocks up?",
+  "Make a blue stripe and get wool.",
+  "Make a blue stripe and take down the green wall.",
+  "Make a blue stripe and a red tower.",
+  "Make a blue stripe beside the floating red tower.",
+  "Make a blue stripe except at the exit.",
+  "Make a blue stripe with a note saying `open`.",
+  "Make a blue stripe as an example.",
+  "Make a blue stripe inside a drawing.",
+  "Make a blue stripe then bring wood.",
+  "How would a blue stripe look?",
+])("does not infer a supply request from %s", async (message) => {
+  const { checks, result } = await placementReply(
+    message,
+    { kind: "chat", reply: "可以先讨论蓝色条纹的设计。" },
+    "place",
+  );
+  expect(checks).toBe(0);
+  expect(result.question ?? result.reply).not.toMatch(/背包|收集材料/);
+});
+
+it("does not claim an empty bag when blocks are available", async () => {
+  const { checks, result } = await placementReply(
+    "Make a blue stripe.",
+    { kind: "chat", reply: "方案里有一条蓝色条纹。" },
+    "place",
+    undefined,
+    true,
+  );
+  expect(checks).toBe(0);
+  expect(result.question ?? result.reply).not.toMatch(/背包.*空/);
+});
+
+it.each([
+  ["Build four stone blocks up.", /向上.*4.*石头/],
+  ["Build a red wool wall.", /红色羊毛墙/],
+  ["Make a hollow square.", /空心正方形/],
+  ["Make a 4x3 empty yellow rectangle suspended in the air.", /悬空.*4[x×]3.*空心.*黄.*长方形/],
+])("keeps supported material or shape details in %s", async (message, detail) => {
+  const { checks, result } = await placementReply(message, { kind: "review" }, "place");
+  expect(checks).toBe(1);
+  expect(result.question).toMatch(/背包.*空/);
+  expect(result.question).toMatch(detail);
+});
+
+it.each([
+  [undefined, "好。"],
+  ["This one is a star.", "旧屋顶是橙色，新柱颜色未定。"],
+  ["This one is a circle.", "方案里，星形是橙色。"],
+  ["This one is a star.", "方案里，星形是粉色。"],
+])("does not carry an ambiguous colour through %s and %s", async (figure, reply) => {
+  const { result } = await placementReply(
+    "Build 3 blocks up.",
+    { kind: "review" },
+    "place",
+    "It will be orange.",
+    false,
+    figure,
+    reply,
+  );
+  expect(result.question).toMatch(/向上.*3.*背包.*空/);
+  expect(result.question).not.toMatch(/橙|粉/);
+});
+
+it("lets an explicit colour override a previous choice", async () => {
+  const { result } = await placementReply(
+    "Build 3 cyan blocks up.",
+    { kind: "review" },
+    "place",
+    "It will be orange.",
+    false,
+    "This one is a star.",
+    "方案里，星形是橙色。",
+  );
+  expect(result.question).toMatch(/向上.*3.*青.*背包.*空/);
+  expect(result.question).not.toMatch(/橙/);
+});
+
+it("rejects a nested layout using only a fully specified relation from the owner", async () => {
+  const text = await respond(
+    "They are 3x6 rings which interlock.",
+    [["The new design has two pieces.", "嗯，我听着。"]],
+    {
+      kind: "layout",
+      subject: "环",
+      description: "这些环是3x6的，可以套在一起。",
+    },
+  );
+  expect(text).toMatch(/3×6.*环环相扣/);
+  expect(text).not.toMatch(/可以|嵌套|已放/);
+});
+
+it("keeps both endpoints and the intervening row without asking for new facts", async () => {
+  const text = await respond(
+    "Join the inner purple blocks with a row of white blocks.",
+    [["The pattern has four corners.", "好。"]],
+    {
+      kind: "chat",
+      reply: "我用白色方块连接外侧的紫色方块。",
+    },
+  );
+  expect(text).toMatch(/一排白色方块连接内侧的紫色方块/);
+  expect(text).not.toMatch(/外侧|已放|我用/);
+});

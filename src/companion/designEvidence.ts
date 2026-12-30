@@ -2049,7 +2049,7 @@ function groupingAdvice(message: string, history: readonly string[], ack: boolea
 // Do not infer an endpoint from an older sketch or from our own question.
 function diagonalCorners(fragment: string | undefined) {
   const endpoints =
-    /^(?:(?:now|then|please)[, ]+)*from (?:the )?(upper|lower|top|bottom)[ -](left|right)(?: corner)? to (?:the )?(upper|lower|top|bottom)[ -](left|right)(?: corner)?(,? as you face)?[.!]*$/iu.exec(
+    /^(?:(?:now|then|please)[, ]+)*from (?:the )?(upper|lower|top|bottom)[ -](left|right)(?: corner)? to (?:the )?(upper|lower|top|bottom)[ -](left|right)(?: corner)?(,? as you face(?: it)?)?[.!]*$/iu.exec(
       fragment?.trim() ?? "",
     );
   if (!endpoints) return;
@@ -2191,11 +2191,100 @@ function blockConnection(source: string) {
   return { source, end, endZh, shape, material };
 }
 
+// Only a complete affirmative design statement establishes this relation.
+// No quoted, optional or imperative clause can supply it from history.
+function interlockingRings(message: string) {
+  const [size] = dimensions(message);
+  if (
+    !size ||
+    !/^(?:(?:these|those|they) (?:will be|are) |(?:the|these|those) )?[1-9]\d{0,2}\s*[x×]\s*[1-9]\d{0,2} rings (?:(?:that|which) )?(?:(?:must|will) )?interlock(?: with (?:each other|one another))?[.!]?$/iu.test(
+      message.trim(),
+    )
+  )
+    return;
+  return {
+    note: "每个环的尺寸是 " + size + "。interlock 表示环环相扣，这是确定的设计要求。",
+    summary: (en: boolean) =>
+      en
+        ? "In the design, the " + size + " rings interlock."
+        : "方案里，每个环都是 " + size + "，环环相扣。",
+    conflicts(line: string) {
+      const sizes = dimensions(line);
+      if (sizes.length !== 1 || sizes[0] !== size) return true;
+      // Match the complete assertion so that negation or a second clause
+      // cannot slip through on the strength of a single positive keyword.
+      const detail = line
+        .trim()
+        .replace(/^(?:方案里|设计中|设计里|按方案)[，, ]+|^in the (?:design|plan),? +/iu, "")
+        .replace(/[。.!！]$/u, "")
+        .replace(/\b\d{1,3}\s*[x×]\s*\d{1,3}\b/iu, "#");
+      if (
+        /^(?:(?:the |these |those )?# rings|each ring is #,? and (?:the rings|they)) (?:(?:will|must) )?interlock(?: with (?:one another|each other))?$/iu.test(
+          detail,
+        )
+      )
+        return false;
+      const zh = detail.replace(/\s+/gu, "");
+      const subject =
+        /^(?:(?:这些|每个|各个)?(?:圆环|环)(?:都)?(?:是|为|尺寸为|大小为)#的?[，,]|(?:这些|每个)?#的?(?:圆环|环)[，,]?)/u.exec(
+          zh,
+        );
+      return (
+        !subject ||
+        !/^(?:环与环(?:之间)?)?(?:要|必须|应)?(?:环环相扣|(?:彼此|相互|互相)?(?:相扣|扣住|扣在一起|扣合|互扣))$/u.test(
+          zh.slice(subject[0].length),
+        )
+      );
+    },
+  };
+}
+
 // In "join X using Y", Y spans the endpoints. A colour check alone also
 // accepts a different design in which X and Y are the two endpoints.
-function platformConnection(message: string) {
+function initialConnection(message: string) {
   const relation = blockConnection(message.trim());
-  if (relation?.shape !== "platform") return;
+  if (!relation) return;
+  if (relation.shape !== "platform") {
+    const { end, endZh, shape, material } = relation;
+    const blocks = colours[material] + "色方块";
+    // Match the whole proposal. Quoted fragments or extra claims about
+    // approval and placement cannot establish the intended connection.
+    const line = new RegExp(
+      "^(?:(?:明白|好的|按设计|按方案|方案里|设计中)[，, ]*)?用(?:一排|一行|一条)" +
+        blocks +
+        "(?:来)?(?:连接|连起)" +
+        endZh +
+        "(?:起来)?[。！!.]?$",
+      "u",
+    );
+    return {
+      singleLine: true,
+      note:
+        "保留端点的相对位置和颜色，说明用什么颜色的方块排成一线连接。不要推测两侧或块数。" +
+        JSON.stringify({ endpoints: end, connector: shape, material }),
+      summary: (en: boolean) =>
+        en
+          ? "The plan is to connect the " +
+            end +
+            " with a " +
+            shape +
+            " of " +
+            material +
+            " blocks."
+          : "方案里，用一排" + blocks + "连接" + endZh + "。",
+      conflicts(reply: string) {
+        const text = reply.trim();
+        if (line.test(text)) return false;
+        const candidate = blockConnection(text.replace(/^the plan is to /iu, ""));
+        return (
+          !candidate ||
+          candidate.shape !== shape ||
+          candidate.end !== end ||
+          candidate.material !== material
+        );
+      },
+    };
+  }
   const { end, endZh, material } = relation;
   const deck = colours[material] + "色方块";
   const zh = new RegExp(
@@ -4107,7 +4196,8 @@ export function designDiscussion(
   const losesCornerSize = (s: string) => !!cornerSize && !dimensions(s).includes(cornerSize);
   const outline = outlineQuestion(message, history.at(-1) ?? "");
   const followUp = repeatedConnection(message, history);
-  const connection = followUp ?? platformConnection(message);
+  const rings = interlockingRings(message);
+  const connection = followUp ?? initialConnection(message);
   const increment = componentIncrement(message, history);
   const placement = measuredPlacement(message);
   const referenceQuestion = adjacentBlockQuestion(message, history.at(-1), placement);
@@ -4501,6 +4591,7 @@ export function designDiscussion(
     !stackTotal &&
     !stackCap &&
     !otherSideFromMe &&
+    !rings &&
     !connection &&
     !designEdit &&
     !contrast &&
@@ -4945,6 +5036,7 @@ export function designDiscussion(
     ...(report ? [report.note] : []),
     ...(chosenOrientation ? [chosenOrientation.note] : []),
     ...(placement ? [placement.note] : []),
+    ...(rings ? [rings.note] : []),
     ...(connection ? [connection.note] : []),
     ...(designEdit ? [designEdit.note] : []),
     ...(contrast ? [contrast.note] : []),
@@ -5332,6 +5424,9 @@ export function designDiscussion(
     // The owner history establishes both operations, never the previous draft.
     mirroredAdjustment: pending?.mirror === true,
     connectionFollowUp: !!followUp,
+    // A complete relation can be re-stated without trusting a bad draft.
+    explicitRelation:
+      rings?.summary ?? (connection && "singleLine" in connection ? connection.summary : undefined),
     figureFollowUp: !!figure,
     symbolExample: stroke?.example === true,
     acknowledgedSource: shortAck ? previousDetail : undefined,
@@ -5405,6 +5500,7 @@ export function designDiscussion(
               anchored.label +
               " in the design, what material do you want?"
           : "方案里" + anchored.location + "的那一个" + anchored.name + "，你想用什么材料？";
+      if (rings) return rings.summary(en);
       if (connection) return connection.summary(en);
       if (increment) return increment.summary(en);
       if (unchosenAscent)
@@ -5655,6 +5751,7 @@ export function designDiscussion(
     // quote would be another claim, not independent attribution.
     layout(subject: string, description: string, en: boolean) {
       if (
+        rings?.conflicts(description) ||
         coverage?.conflicts(description) ||
         time?.conflicts(subject) ||
         time?.conflicts(description) ||
@@ -5717,9 +5814,12 @@ export function designDiscussion(
         detail === subject.trim() ||
         /[?？]/u.test(message) ||
         bottomRemoval ||
-        /[。！!？?]|已经?|正在|刚刚|刚才|[我你您]们|白百合|主人|承诺|看[见到]|完成|确认|放好|放置了|被|了$|\b(?:already|just|placed|built|done|will)\b/iu.test(
+        /[。！!？?]|已经?|正在|刚刚|刚才|[我你您]们|白百合|主人|承诺|看[见到]|完成|确认|放好|放置了|被|了$|\b(?:already|just|placed|built|done)\b/iu.test(
           detail,
         ) ||
+        // Only the fully checked ring-to-ring relationship can use the
+        // future tense here. A promise by a player is never a layout.
+        (!rings && /\bwill\b/iu.test(detail)) ||
         /[我你您]|\b(?:i|me|you|we|my|your)\b/iu.test(subject)
       )
         return;
@@ -5852,6 +5952,7 @@ export function designDiscussion(
           !/横|水平|horizontal/iu.test(reply))
       )
         return true;
+      if (rings?.conflicts(reply)) return true;
       if (connection?.conflicts(reply)) return true;
       if (designEdit?.conflicts(reply) || contrast?.conflicts(reply)) return true;
       if (increment?.conflicts(reply)) return true;

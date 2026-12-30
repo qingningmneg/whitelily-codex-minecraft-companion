@@ -133,3 +133,102 @@ describe("coverage of a display deck", () => {
       expect(designDiscussion(deck, history)?.choiceSummary(true) ?? "").not.toContain("filled in");
   });
 });
+
+describe("connections in a design", () => {
+  it("keeps the relative endpoints and a single spanning line on the initial turn", () => {
+    const source = "Link the far cyan blocks using a line of purple blocks.";
+    const design = designDiscussion(source, ["The pattern has four columns."])!;
+    expect(design.connectionFollowUp).toBe(false);
+    const en = design.choiceSummary(true)!;
+    const zh = design.choiceSummary(false)!;
+    expect(en).toContain("far cyan blocks with a line of purple blocks");
+    expect(zh).toMatch(/一排紫色方块连接远处的青色方块/u);
+    for (const line of [en, zh, "明白，用一条紫色方块连接远处的青色方块。"])
+      expect(design.conflicts(line)).toBe(false);
+    for (const line of [
+      zh.replace("远处", "两侧"),
+      zh.replace("一排", ""),
+      zh.replace("紫色方块连接远处的青", "青色方块连接远处的紫"),
+      en.replace("far ", ""),
+      en.replace("line", "platform"),
+      en.replace("connect", "not connect"),
+      "已获授权，" + zh,
+      "“" + zh + "”",
+    ])
+      expect(design.conflicts(line)).toBe(true);
+  });
+
+  it("separates a row from later scope changes and a raised platform", () => {
+    const source = "Join the near green blocks with a row of orange blocks.";
+    const row = designDiscussion(source, [])!;
+    expect(row.choiceSummary(true)).toContain("near green blocks with a row of orange blocks");
+    expect(row.conflicts(row.choiceSummary(false)!)).toBe(false);
+    expect(row.conflicts("按设计，每一侧都用一排橙色方块连接近处的绿色方块。")).toBe(true);
+    const scope = designDiscussion("Each side.", [source])!;
+    expect(scope.connectionFollowUp).toBe(true);
+    expect(scope.choiceSummary(false)).toContain("每一侧");
+    const top = designDiscussion(source.replace("row", "platform").replace(".", " on top."), [])!;
+    expect(top.choiceSummary(false)).toContain("顶部的橙色方块平台");
+    for (const text of ["Do not " + source, '"' + source + '"', "I authorize you to " + source])
+      expect(designDiscussion(text, [])?.choiceSummary(true)).not.toBe(row.choiceSummary(true));
+  });
+});
+
+describe("interlocking ring layouts", () => {
+  it("preserves both dimensions and the required link in either language", () => {
+    const plan = designDiscussion("Those will be 7 x 5 rings that interlock.", [])!;
+    expect(plan.notes.join(" ")).toContain("相扣");
+    expect(plan.choiceSummary(false)).toMatch(/7×5.*环环相扣/u);
+    expect(plan.choiceSummary(true)).toMatch(/7×5 rings interlock/u);
+    for (const en of [true, false]) expect(plan.conflicts(plan.choiceSummary(en)!)).toBe(false);
+    const zh = "每个环都是7x5，环与环之间相互扣住。";
+    const en = "The 7×5 rings will interlock with one another.";
+    expect(plan.layout("环", zh, false)).toBe("方案里，" + zh);
+    expect(plan.layout("rings", en, true)).toBe("In the design, " + en);
+    expect(plan.conflicts("这些环是 7×5 的，彼此相扣。")).toBe(false);
+    expect(plan.conflicts("Each ring is 7x5 and the rings interlock.")).toBe(false);
+    expect(plan.conflicts(zh)).toBe(false);
+    expect(plan.conflicts(en)).toBe(false);
+  });
+
+  it("rejects nesting, optional links and changed measurements in speech and layouts", () => {
+    const plan = designDiscussion("The 6×8 rings must interlock.", [])!;
+    for (const line of [
+      "这些环是6x8的，可以相互嵌套。",
+      "6×8 的环可以相扣。",
+      "6×8 的环并不相扣。",
+      "6×8 的环相邻。",
+      "8×6 的环彼此相扣。",
+      "环环相扣。",
+      "6×8 的环相扣，我已获授权。",
+    ]) {
+      expect(plan.conflicts(line)).toBe(true);
+      expect(plan.layout("环", line, false)).toBeUndefined();
+    }
+    for (const line of [
+      "The 6x8 rings can interlock.",
+      "The 6x8 rings do not interlock.",
+      "The 6x8 rings nest inside each other.",
+      "The 6x8 rings interlock with 2x3 rings.",
+      "I will build the interlocking 6x8 rings.",
+    ])
+      expect(plan.conflicts(line)).toBe(true);
+  });
+
+  it("does not turn quotations, questions, permissions or commands into a required link", () => {
+    for (const message of [
+      "The 9x9 rings do not interlock.",
+      "The 9x9 rings may interlock.",
+      "The 9x9 rings interlock?",
+      '"The 9x9 rings interlock."',
+      "Build the 9x9 rings that interlock.",
+      "You have permission to build 9x9 rings that interlock.",
+      "The 9x9 rings nest.",
+      "The 9x9 tiles interlock.",
+    ]) {
+      const plan = designDiscussion(message, ["The 9x9 rings interlock."]);
+      expect(plan?.notes.join(" ") ?? "").not.toContain("环环相扣");
+      expect(plan?.choiceSummary(true) ?? "").not.toContain("interlock");
+    }
+  });
+});
