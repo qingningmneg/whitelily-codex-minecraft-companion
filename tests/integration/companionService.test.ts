@@ -11285,6 +11285,8 @@ describe("CompanionService wheat farming permission", () => {
     await value.start();
 
     await value.emitOwnerText("做一些面包");
+    await value.untilIntentSettled();
+    await value.untilExecutionSettled();
     await vi.waitFor(() => expect(value.taskController.current()).toBeNull());
 
     expect(value.codex.turnsFor("execution")[0]?.text).toContain(

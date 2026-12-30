@@ -140,3 +140,32 @@ it("keeps the follow-up about the ground separate from pointing", () => {
   const unrelated = designDiscussion("Here?", [base, "What time is it?"]);
   expect(unrelated?.choiceSummary(true) ?? "").not.toContain("third red block");
 });
+
+it("settles a ground qualifier stated after the stack only when the whole proposal matches", () => {
+  const question =
+    "你是指从末端数到第三块红色方块，在它侧边叠 6 个粉色方块，且这叠是从地面开始吗？";
+  const confirm = (answer: string) => designDiscussion("Yes.", history.slice(0, 3), [], answer)!;
+  const settled = confirm(question);
+  expect(settled.choiceSummary(false)).toBe(
+    "按方案，从端头数到第三块红色方块，在它侧边从地面开始往上叠 6 个粉色方块。",
+  );
+  expect(settled.conflicts(settled.choiceSummary(false)!)).toBe(false);
+  expect(settled.choiceSummary(true)).toBe(
+    "In the design, the stack of 6 pink blocks starts on the ground beside the third red block from the end.",
+  );
+  expect(settled.conflicts(settled.choiceSummary(true)!)).toBe(false);
+  expect(confirm(question.replace("叠 6 个", "叠6个")).choiceSummary(false)).toBe(
+    settled.choiceSummary(false),
+  );
+  for (const different of [
+    question.replace("第三", "第四"),
+    question.replace("红色", "蓝色"),
+    question.replace("粉色", "橙色"),
+    question.replace("6 个", "16 个"),
+    question.replace("侧边", "上面"),
+    question.replace("这叠是", "这叠不是"),
+    question.replace("地面开始", "地面开始并马上施工"),
+  ]) {
+    expect(confirm(different).choiceSummary(false), different).toMatch(/对吗？$/u);
+  }
+});

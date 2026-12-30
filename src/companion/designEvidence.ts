@@ -2666,7 +2666,11 @@ function stackFooting(line: string, history: readonly string[], answered?: strin
     ?.replace(/^从末端数到/u, "从端头数到")
     .replace(/从地面开始叠/u, "从地面开始往上叠")
     .replace(/叠[ \t]*(\d+)[ \t]*个/u, "叠 $1 个");
-  const settled = answered === askZh || answered === askEn || detail === zhDetail;
+  // A clarification can put the ground condition after the stack. Match
+  // the entire proposal so an unrelated clause cannot confirm a new design.
+  const groundLast = "从端头数到" + landmark + "，在它侧边叠 " + blocks.zh + "，且这叠是从地面开始";
+  const settled =
+    answered === askZh || answered === askEn || detail === zhDetail || detail === groundLast;
   return {
     stack,
     note:
