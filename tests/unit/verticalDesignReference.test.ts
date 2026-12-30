@@ -1,0 +1,113 @@
+import { expect, it } from "vitest";
+import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
+import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
+import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
+
+const plan = [
+  ["Put a yellow block here.", "先讨论黄色方块的位置。"],
+  ["Put a green block above it.", "方案里，绿色方块在黄色方块上方吗？"],
+  ["Add another green block right of it.", "在刚提到的绿色方块右侧再加一块绿色方块吗？"],
+] as const;
+const stack = "Put a green block on top of it.";
+
+async function ask(
+  question: string,
+  history: readonly (readonly [string, string])[] = plan,
+  ownerMessage = stack,
+  language: "zh-CN" | "en" = "zh-CN",
+) {
+  const input: OwnerIntentContext = {
+    mode: "friend",
+    ownerMessage,
+    activeTask: null,
+    memories: [],
+    profile: {
+      ...createDefaultCompanionProfile("00000000-0000-4000-8000-000000000001"),
+      language,
+    },
+    world: {
+      botPosition: { x: 0, y: 72, z: 0 },
+      health: 20,
+      food: 20,
+      timeOfDay: 1700,
+      weather: "clear",
+      nearbyHostiles: [],
+      inventorySummary: [],
+    },
+    followsClarification: /[?？]$/u.test(history.at(-1)?.[1] ?? ""),
+    dialogue: {
+      speaker: "owner",
+      preferences: {},
+      hasNewEvidence: true,
+      recent: history.flatMap(([text, reply]) => [
+        { role: "owner" as const, text },
+        { role: "companion" as const, text: reply },
+      ]),
+    },
+  };
+  const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input));
+  if (!follow) throw new Error("Expected a design follow-up");
+  let calls = 0;
+  const complete = async () => JSON.stringify(++calls === 1 ? { kind: "clarify", question } : {});
+  const result = JSON.parse(await follow(complete, complete));
+  expect(result).not.toHaveProperty("task");
+  expect(result.memoryCandidates ?? []).toEqual([]);
+  return { result, calls };
+}
+
+it.each(["您说的是哪块上面？", "您指的是哪个方块的上方？"])(
+  "offers the adjacent proposal for a generic vertical question %s",
+  async (draft) => {
+    const { result, calls } = await ask(draft);
+    expect(calls).toBe(1);
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toMatch(/方案.*新.*绿色方块.*刚.*绿色方块.*正上方.*？$/u);
+    expect(result.question).not.toMatch(/黄色|右侧|已经|我会|放好/u);
+  },
+);
+
+it("keeps a grounded design question as written", async () => {
+  const question = "方案里，新的绿色方块要放在刚提到的绿色方块正上方吗？";
+  const { result } = await ask(question);
+  expect(result.question).toBe(question);
+});
+
+it("leaves a choice between two candidates open", async () => {
+  const history = [
+    plan[0],
+    plan[1],
+    ["Put two green blocks right of it.", "两块绿色方块都放在右侧吗？"],
+  ] as const;
+  const { result } = await ask("您指的是哪个方块的上方？", history);
+  expect(result.question).toMatch(/哪/u);
+  expect(result.question).not.toContain("刚提到的绿色方块正上方");
+});
+
+it("retains the proposed roles in English without claiming a placement", async () => {
+  const { result, calls } = await ask("Which block should it go above?", plan, stack, "en");
+  expect(calls).toBe(1);
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/design.*new green block.*on top of.*green block.*mentioned/i);
+});
+
+it.each([
+  "是靠门的绿色方块，还是靠窗的绿色方块？",
+  "先谈谈屋顶吗？",
+  "刚才说的绿色方块左侧再加一块绿色方块吗？",
+  "不在绿色方块右侧再加一块绿色方块吗？",
+])("does not select a single anchor after %s", async (reply) => {
+  const history = [plan[0], plan[1], [plan[2][0], reply]] as const;
+  const { result } = await ask("您指的是哪个方块的上方？", history);
+  expect(result.question).toContain("哪");
+  expect(result.question).not.toContain("刚提到的绿色方块正上方");
+});
+
+it.each([
+  "方案里，你是指在刚才提到的绿色方块右侧再加1个绿色方块吗？",
+  "In the design, do you mean another green block right of the green block you last mentioned?",
+])("accepts an unambiguous matching addition in either language: %s", async (reply) => {
+  const history = [plan[0], plan[1], [plan[2][0], reply]] as const;
+  const { result, calls } = await ask("您说的是哪块上面？", history);
+  expect(result.question).toContain("刚提到的绿色方块正上方");
+  expect(calls).toBe(1);
+});

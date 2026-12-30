@@ -420,7 +420,12 @@ function unspecifiedCorners(message: string, history: readonly string[]) {
 
 // In an ongoing design, a bare colour can add an explicitly uncounted
 // detail. Validate only that colour, not the sizes of unrelated components.
-function centreColour(message: string, history: readonly string[], ack: boolean) {
+function centreColour(
+  message: string,
+  history: readonly string[],
+  ack: boolean,
+  lastReply?: string,
+) {
   const context = ack ? history.slice(0, -1) : history;
   if (
     !context.some((s) => /\b(?:blocks?|squares?|shapes?|patterns?|structures?|towers?)\b/iu.test(s))
@@ -434,6 +439,12 @@ function centreColour(message: string, history: readonly string[], ack: boolean)
   const en = match?.[1]?.toLowerCase().replace("grey", "gray");
   if (!en || !Object.hasOwn(colours, en)) return;
   const zh = colours[en] + "色";
+  // Only an explicit answer to a future outline question can establish
+  // a target. Neither a later acknowledgement nor a draft supplies one.
+  const goal =
+    !ack && /^(?:yes|yeah)[, ]/iu.test(message.trim())
+      ? outlineQuestion(context.at(-1) ?? "", context.at(-2) ?? "")?.confirmedGoal(lastReply)
+      : undefined;
   const exact = new RegExp(
     "(?:[零一二两三四五六七八九十百半\\d]+\\s*(?:个|块|枚)?(?:的)?" +
       zh +
@@ -445,17 +456,28 @@ function centreColour(message: string, history: readonly string[], ack: boolean)
     "iu",
   );
   return {
-    note: "最新补充是中间有一些" + zh + "，没有给这种颜色的具体块数。不要把之前的数量搬过来。",
-    summary: (english: boolean) =>
-      english
+    confirmedOutline: !!goal,
+    note:
+      (goal ? "保留对最终形状的确认，目标是" + goal.zh + "。不能声称已经完成。" : "") +
+      "最新补充是中间有一些" +
+      zh +
+      "，没有给这种颜色的具体块数。不要把之前的数量搬过来。",
+    summary(english: boolean) {
+      if (goal)
+        return english
+          ? "The goal is a " + goal.en + " with some " + en + " in the middle."
+          : "最终要围成" + goal.zh + "，中间有一些" + zh + "。";
+      return english
         ? "The design includes some " + en + " in the middle."
-        : "方案里，中间有一些" + zh + "。",
+        : "方案里，中间有一些" + zh + "。";
+    },
     conflicts(s: string) {
       if (ack && /^(?:嗯|明白了?|好的?|收到|了解|ok(?:ay)?|got it)[。.!！ ]*$/iu.test(s.trim()))
         return false;
-      const statements = s.split(/[，,。；;！!？?]/u);
+      const statements = s.split(/[，,。.；;！!？?]/u);
       return (
         exact.test(s) ||
+        (goal !== undefined && !goal.retained(s)) ||
         !statements.some(
           (line) =>
             /中间|中央|中心|\b(?:middle|cent(?:er|re))\b/iu.test(line) &&
@@ -3601,6 +3623,7 @@ function outlineQuestion(message: string, previous: string) {
   const mark = new RegExp("(?<![a-z])" + letter + "(?![a-z])", /^[AI]$/u.test(letter) ? "u" : "iu");
   const target = new RegExp(zh + "|\\b" + en + "\\b", "iu");
   const open = /^[CLTUVXYZ]$/u.test(letter);
+  const future = /^(?:will|would)\b/iu.test(message.trim());
   function unsupportedClaim(clause: string) {
     const at = clause.search(target);
     if (at < 0) return false;
@@ -3617,11 +3640,55 @@ function outlineQuestion(message: string, previous: string) {
     );
   }
   return {
+    forecast: open && future,
+    confirmedGoal(lastReply?: string) {
+      // An intervening question can change what "yes" refers to.
+      if (!open || !/^will\b/iu.test(message.trim())) return;
+      if (
+        lastReply !== undefined &&
+        (/[?？]/u.test(lastReply) || !mark.test(lastReply) || !target.test(lastReply))
+      )
+        return;
+      return {
+        en,
+        zh,
+        retained(reply: string) {
+          if (
+            /[?？]/u.test(reply) ||
+            (square ? /长方形|\brectangle\b/iu : /正方形|\bsquare\b/iu).test(reply)
+          )
+            return false;
+          const claims = reply.split(/[，,。.!！；;]/u).filter((line) => target.test(line));
+          return (
+            claims.length > 0 &&
+            claims.every(
+              (line) =>
+                /目标|最终|最后|计划|方案|要围成|将会|\b(?:goal|plan|design|eventually|will|aiming for)\b/iu.test(
+                  line,
+                ) &&
+                !/不是|并非|没有|已经|完成|未确认|未确定|也许|可能|不确定|\b(?:not|never|already|finished|built|completed|might|maybe|possibly|could)\b|n['’]t\b/iu.test(
+                  line,
+                ),
+            )
+          );
+        },
+      };
+    },
     summary(english: boolean) {
-      if (open)
-        return english
+      if (open) {
+        const now = english
           ? "The " + letter + " shape you described does not form a " + en + " yet."
           : "按你的描述，目前是 " + letter + " 形，还没围成" + zh + "。";
+        if (!future) return now;
+        return (
+          now +
+          (english
+            ? " It could if the outline closes with four right angles" +
+              (square ? " and equal sides." : ".")
+            : "最后能否围成，要看轮廓能否闭合、四个角是否都是直角" +
+              (square ? "、四条边是否等长。" : "。"))
+        );
+      }
       return english
         ? "You described the letter " + letter + ". Is a " + en + " the goal?"
         : "你描述的是 " + letter + " 形，最后想围成" + zh + "吗？";
@@ -4244,6 +4311,7 @@ export function designDiscussion(
   owners: readonly string[],
   recalled: readonly DesignColour[] = [],
   adjacentQuestion?: string,
+  lastReply?: string,
 ) {
   const history = owners.slice(-6);
   const source = [...history, message].join(" ");
@@ -4397,7 +4465,7 @@ export function designDiscussion(
   const stroke = strokeEvidence(message, history, backchannel);
   const designEdit = designEditEvidence(message, history, backchannel);
   const contrast = placementContrast(message);
-  const centre = centreColour(message, history, shortAck);
+  const centre = centreColour(message, history, shortAck, lastReply);
   const paired = pairedStack(message, history);
   const previousDetail = history.findLast((s) => !backchannel(s));
   // A short colour change after a layout can lead to a question about
@@ -5541,6 +5609,11 @@ export function designDiscussion(
     // A complete relation can be re-stated without trusting a bad draft.
     explicitRelation:
       rings?.summary ?? (connection && "singleLine" in connection ? connection.summary : undefined),
+    outlineAnswer: outline?.forecast
+      ? outline.summary
+      : centre?.confirmedOutline
+        ? centre.summary
+        : undefined,
     figureFollowUp: !!figure,
     symbolExample: stroke?.example === true,
     acknowledgedSource: shortAck ? previousDetail : undefined,

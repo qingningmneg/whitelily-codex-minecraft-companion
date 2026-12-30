@@ -112,7 +112,9 @@ function confirmedDesignLine(source: string, prior: string, en: boolean) {
   const pieces = source.trim().toLowerCase().replace(/[.!]$/u, "").split(",");
   if (pieces.length !== 2) return;
   const ref = pieces[0]!.trim();
-  const body = pieces[1]!.trim();
+  // blockMention already verified one exact count. Canonicalise only
+  // the number immediately preceding this final colour and block noun.
+  const body = pieces[1]!.trim().replace(/\b[a-z]+(?= [a-z]+ blocks?$)/u, blocks.en.split(" ")[0]!);
   const [anchor, second] = blockColours(ref);
   if (!anchor || second) return;
   const direction = ref.split(" ")[0]!;
@@ -150,6 +152,7 @@ function confirmedDesignLine(source: string, prior: string, en: boolean) {
   if (
     ![
       "一" + unit + count,
+      ...(unit === "排" ? ["一行" + count] : []),
       count + "排成一" + unit,
       count + "的" + unit,
       count + "的一" + unit,
@@ -5424,6 +5427,7 @@ function englishFollowUp(
       recent.at(-2)?.role === "owner"
       ? lastQuestion
       : undefined,
+    recent.at(-2)?.role === "owner" ? (lastReply ?? "") : "",
   );
   const keepsReference =
     designAck &&
@@ -6842,6 +6846,41 @@ function englishFollowUp(
       )
         return JSON.stringify({ kind: "clarify", question });
     }
+    const vertical = verticalPlacementQuestion();
+    if (vertical) return vertical;
+    return proposalText
+      ? JSON.stringify({
+          kind: "clarify",
+          question: "你说的是“" + proposalText + "”。我还没定位到对应的方块，旁边有什么地标？",
+        })
+      : unverifiedPlacement(input);
+  };
+  // Require a matching public clarification, without choosing between
+  // landmarks or resolving an unrelated question on the owner's behalf.
+  const proposedNeighbour = (previous: string, reply: string) => {
+    const side = /\banother [a-z]+ block (?:to the )?(left|right) of\b/iu
+      .exec(previous)?.[1]
+      ?.toLowerCase();
+    const [colour] = blockColours(previous);
+    if (!colour || !side) return false;
+    const block = colour.zh + "方块";
+    const position = side === "left" ? "左侧" : "右侧";
+    const phrase = block + position + "再加";
+    const proposed = reply.trim().replace(/^(?:方案里，)?(?:你是指)?在刚才?提到的/u, "");
+    return (
+      ["1个", "一块", "一个"].some((quantity) => proposed === phrase + quantity + block + "吗？") ||
+      reply.toLowerCase() ===
+        "in the design, do you mean another " +
+          colour.en +
+          " block " +
+          side +
+          " of the " +
+          colour.en +
+          " block you last mentioned?"
+    );
+  };
+  const verticalPlacementQuestion = () => {
+    const en = input.profile.language === "en";
     if (
       freeConversation &&
       allowLayout &&
@@ -6884,12 +6923,6 @@ function englishFollowUp(
         }
       }
     }
-    return proposalText
-      ? JSON.stringify({
-          kind: "clarify",
-          question: "你说的是“" + proposalText + "”。我还没定位到对应的方块，旁边有什么地标？",
-        })
-      : unverifiedPlacement(input);
   };
   const losesActor = (text: string) =>
     assignsWork(text) ||
@@ -8842,21 +8875,20 @@ function englishFollowUp(
               return chat(explanation);
           }
         }
-        if (
+        // A revision can turn a statement into a question. Both attempts
+        // may explain only what the last two public lines agree on.
+        const explainLatest =
           !rejectedLayout &&
           !proposalText &&
           clarifyLast &&
           clarification &&
           latest &&
           asked &&
-          !materialQuestion &&
-          (question || /[?？]/u.test(original))
-        ) {
-          const line = confirmedDesignLine(
-            latest.text,
-            asked.text,
-            input.profile.language === "en",
-          );
+          !materialQuestion
+            ? () => confirmedDesignLine(latest.text, asked.text, input.profile.language === "en")
+            : undefined;
+        if (explainLatest && (question || /[?？]/u.test(original))) {
+          const line = explainLatest();
           if (line && publicSpeech.safeParse(line).success && acceptable(line, false))
             return chat(line);
           // Failure to prove the row does not reopen an earlier connection.
@@ -8927,6 +8959,31 @@ function englishFollowUp(
             !repeatsSpeech(original, recent, true)
             ? chat(original)
             : missingTarget();
+        }
+        // A forecast and its immediate confirmation are both speech.
+        // Keep the grounded outline without asking for another draft.
+        if (
+          discussion?.outlineAnswer &&
+          freeConversation &&
+          context.speaker === "owner" &&
+          !frame &&
+          !proposalText &&
+          !linked &&
+          !checkedSupplies &&
+          !stockGuide.length &&
+          !checkStep &&
+          !travelTarget &&
+          canQuote(utterance) &&
+          raw?.success &&
+          (raw.data.kind === "chat" || raw.data.kind === "layout" || raw.data.kind === "clarify")
+        ) {
+          const line = discussion.outlineAnswer(input.profile.language === "en");
+          if (
+            publicSpeech.safeParse(line).success &&
+            canQuote(line, "companion") &&
+            acceptable(line, false)
+          )
+            return chat(line);
         }
         if (!rejectedLayout && acceptable(original)) return encode(original);
         // The owner supplied every element of this relation in one turn.
@@ -9214,6 +9271,16 @@ function englishFollowUp(
             preservesTopic(topic, revised) &&
             (asking || !/[?？]/u.test(revised))
           ) {
+            if (asking && explainLatest && !linked && !checkedSupplies && !stockGuide.length) {
+              const line = explainLatest();
+              if (
+                line &&
+                publicSpeech.safeParse(line).success &&
+                safeRevision(line, false) &&
+                preservesTopic(topic, line)
+              )
+                return chat(line);
+            }
             return asking ? JSON.stringify({ kind: "clarify", question: revised }) : chat(revised);
           }
         };
@@ -10024,6 +10091,26 @@ function englishFollowUp(
     if (!draft.success) return result;
     const line = draft.data.kind === "chat" ? draft.data.reply : draft.data.question;
     if (unsupportedAppearance(line)) return missingTarget();
+    // Offer the last proposed addition as a possible anchor. Keep specific
+    // questions and ambiguous owner turns, even if their colours match.
+    if (
+      draft.data.kind === "clarify" &&
+      !modifier &&
+      !placement &&
+      !supplyGap &&
+      previousOwner &&
+      recent.at(-2)?.role === "owner" &&
+      recent.at(-2)?.text === previousOwner &&
+      lastQuestion &&
+      proposedNeighbour(previousOwner, lastQuestion) &&
+      /^(?:(?:你|您)(?:指的是|说的是|是指))?哪(?:一)?(?:块(?:方块)?|个方块)的?(?:正)?上(?:方|面)[？?]$|^which block should it go (?:above|on top of)\?$/iu.test(
+        line.trim(),
+      ) &&
+      adjacentVertical()
+    ) {
+      const proposed = verticalPlacementQuestion();
+      if (proposed) return proposed;
+    }
     return modifier && !modifier.keeps(line) ? modifier.fallback : result;
   };
   if (modifier) return respond;
