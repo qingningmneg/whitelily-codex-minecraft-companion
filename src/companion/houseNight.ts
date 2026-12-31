@@ -313,6 +313,12 @@ export class HouseNight {
             "说“继续建造”后，我会重新选址并单独请你确认。"
           );
         }
+        const issue = camp.raiseIssue(ctx.minecraft, w);
+        if (!valid()) return "过夜任务已中止。";
+        if (issue) {
+          this.pending = undefined;
+          return issue + "。这次选址已取消，没用原木。说“继续建造”后，我会重新选址并单独请你确认。";
+        }
       }
       if (!raising && (camp.remaining !== remaining || !camp.canRecover(ctx.minecraft, w))) {
         if (this.awaitingDawn) {

@@ -1,4 +1,4 @@
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { supportFieldFilter } from "../../src/diagnostics/supportEvents.js";
 import type { CampPickupStop } from "../../src/minecraft/minecraftPort.js";
 import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
@@ -895,6 +895,70 @@ it.each(["proposal", "approval"] as const)("voids the site on obstruction at %s"
   await f.run();
   expect(f.ask).toHaveBeenCalledTimes(stage === "approval" ? 1 : 0);
   expect(f.night.stoppedReason).toBeUndefined();
+});
+
+describe.each(["proposal", "approval"] as const)("camp preflight at %s", (stage) => {
+  it.each(["support", "unloaded", "stock"] as const)(
+    "drops only the unstarted site on a change to %s and requires a fresh grant",
+    async (reason) => {
+      const f = diagonalSurvey();
+      await f.plan();
+      const read = f.minecraft.journeyCell;
+      const initial = f.data.stock;
+      let changed = false;
+      const invalidate = () => {
+        changed = true;
+        if (reason === "stock") f.data.stock = 9;
+      };
+      Object.assign(f.minecraft, {
+        journeyCell: (p: Vec3) => {
+          if (changed && p.x === 100 && p.z === 100 && p.y === 63) {
+            if (reason === "unloaded") return undefined;
+            if (reason === "support") return { name: "air", ground: false, clear: true };
+          }
+          return read(p);
+        },
+      });
+      if (stage === "proposal") invalidate();
+      f.ask.mockImplementationOnce(async () => {
+        invalidate();
+        return true;
+      });
+      const begin = vi.spyOn(f.ctx.budget, "begin");
+      const reply = await f.run();
+      expect(f.night.stoppedReason).toBeUndefined();
+      expect(reply).toContain(reason === "stock" ? "10 根原木" : "空地");
+      expect(reply).toMatch(/重新选址.*确认/);
+      expect(f.night.disclosure).toBeUndefined();
+      expect(f.data.stock).toBe(reason === "stock" ? 9 : initial);
+      expect(f.data.moves).toEqual([]);
+      expect(f.data.travel).toBe(0);
+      expect(begin).not.toHaveBeenCalled();
+      const asks = stage === "proposal" ? 0 : 1;
+      expect(f.ask).toHaveBeenCalledTimes(asks);
+      changed = false;
+      f.data.stock = 10;
+      await f.plan();
+      expect(f.night.disclosure).toBeDefined();
+      f.ask.mockReset().mockResolvedValue(false);
+      expect(await f.run()).toContain("没收到搭掩体的专用许可");
+      expect(f.ask).toHaveBeenCalledOnce();
+      expect(begin).not.toHaveBeenCalled();
+    },
+  );
+});
+
+it("does not dispatch when the task expires during camp approval", async () => {
+  const f = diagonalSurvey();
+  await f.plan();
+  const begin = vi.spyOn(f.ctx.budget, "begin");
+  f.ask.mockImplementationOnce(async () => {
+    Object.assign(f.ctx, { isCurrent: () => false });
+    return true;
+  });
+  expect(await f.run()).toContain("没收到搭掩体的专用许可");
+  expect(f.night.disclosure).toBeUndefined();
+  expect(begin).not.toHaveBeenCalled();
 });
 
 it.each([

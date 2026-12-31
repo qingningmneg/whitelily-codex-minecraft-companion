@@ -519,6 +519,7 @@ export async function prepareHouseTimber(
           pendingExtra = 0;
           continue;
         }
+        const searchedBeforeDusk = world.timeOfDay < 9200;
         await progress(shelterNotice + message + "正在找附近的天然橡树。");
         if (!live()) return stopped;
         phase = "寻找并采集天然橡树";
@@ -568,8 +569,30 @@ export async function prepareHouseTimber(
               return describeHouseObstacle(remaining.blocked, remaining.blockedName);
             const pause = harvestPause(after, 0);
             if (pause) return pause;
-            if (!remaining.gatherOakLogs)
+            // A search can outlast daylight, even if no tree was cut. Use
+            // the fresh deficit for the axe check and never reuse a grant.
+            if (!remaining.gatherOakLogs) {
+              const night = stockedNight(after);
+              if (night) return await night;
               return "重新核对后，正屋所需的原木已经够了。说“继续建造”后我会复查现场。";
+            }
+            if (
+              searchedBeforeDusk &&
+              current.timeOfDay >= 9200 &&
+              remaining.built === 0 &&
+              after.logs >= 10 &&
+              approval.night &&
+              workshopReady()
+            ) {
+              const night = await approval.night.plan(
+                ctx,
+                current,
+                timberSite,
+                remaining.gatherOakLogs,
+              );
+              if (!live()) return stopped;
+              if (night) return night;
+            }
             const reason = result.reportedShortage
               ? "没找到能整棵采伐、恰好补齐的安全组合。"
               : result.reply;

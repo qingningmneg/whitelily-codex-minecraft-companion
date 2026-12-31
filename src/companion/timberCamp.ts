@@ -952,6 +952,13 @@ export class TimberCamp {
     // Set at the grant boundary, never inferred from a clear path.
     private readonly pickupScope: "cleared-column" | "surveyed-route",
   ) {}
+  // A proposal can be discarded before dispatch. run() still verifies both
+  // conditions independently once execution begins.
+  raiseIssue(mc: MinecraftPort, w: WorldSnapshot) {
+    if (!(stock(w) >= 10)) return "背包里未能确认有 10 根原木";
+    if (!free((p) => mc.journeyCell?.(p), this.c)) return "无法确认原定空地仍适合搭掩体";
+    return undefined;
+  }
   intact(mc: MinecraftPort, feet: Vec3) {
     const read: Terrain = (p) => mc.journeyCell?.(p);
     return (

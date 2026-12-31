@@ -358,6 +358,11 @@ it.each([
   ["stocked without workshop", 9410, 9410, 32, undefined, true],
   ["stocked after logging", 9410, 9410, 32, "夜间选址", false],
   ["late pickup", 9199, 9210, 27, "夜间选址", false],
+  ["search supplied", 9199, 9210, 27, "夜间选址", false],
+  ["search short", 9199, 9210, 27, "夜间选址", false],
+  ["search daytime", 9000, 9199, 27, "原木已经够了", false],
+  ["search threat", 9199, 9210, 27, "敌对生物", false],
+  ["search revoked", 9199, 9210, 27, "备料任务已停止", false],
   ["failed", 9199, 9210, 27, "中断采木", false],
   ["no pickup", 9199, 9210, 27, "没有核实", false],
 ] as const)(
@@ -381,13 +386,18 @@ it.each([
     vi.spyOn(shelter, "ready", "get").mockReturnValue(mode !== "stocked without workshop");
     const plan = vi.spyOn(night, "plan").mockImplementation(async (_ctx, world, _site, gap) => {
       if (world.timeOfDay < 9200) return;
-      expect(gap).toBe(0);
+      expect(gap).toBe(mode === "search short" ? 3 : 0);
       if (mode === "no site") return;
       if (mode === "cancelled") controller.abort();
       return "夜间选址";
     });
     const log = vi.spyOn(felling, "runOwnerLogging").mockImplementation(async () => {
       w.timeOfDay = end;
+      if (mode.startsWith("search ")) {
+        w.inventorySummary[0]!.count += mode === "search short" ? 2 : 5;
+        if (mode === "search threat") w.nearbyHostiles[0]!.position = w.botPosition;
+        return { status: "stopped" as const, timberExhausted: true as const, reply: "未找到树" };
+      }
       if (mode !== "no pickup") w.inventorySummary[0]!.count += 5;
       if (mode === "late pickup") {
         const first = structuredClone(w);
@@ -429,7 +439,7 @@ it.each([
             shelter,
             woodTools: kit,
             confirm: async () => "denied",
-            stillApproved: async () => true,
+            stillApproved: async () => mode !== "search revoked" || w.timeOfDay === start,
           },
           async () => {},
         );
@@ -438,10 +448,23 @@ it.each([
       else expect(result).toBeUndefined();
       expect(f.craft.mock.calls.length > 0).toBe(crafted);
       expect(plan.mock.calls.filter((c) => c[3] === 0)).toHaveLength(
-        ["dusk", "no site", "cancelled", "stocked after logging", "late pickup"].includes(mode)
+        [
+          "dusk",
+          "no site",
+          "cancelled",
+          "stocked after logging",
+          "late pickup",
+          "search supplied",
+        ].includes(mode)
           ? 1
           : 0,
       );
+      if (mode.startsWith("search ")) {
+        expect(plan.mock.calls.filter((c) => c[3] === 3)).toHaveLength(
+          mode === "search short" ? 1 : 0,
+        );
+        expect(f.tasks.budgetSnapshot().toolCalls).toBe(0);
+      }
       if (mode === "no site") {
         w.timeOfDay = 9600;
         expect(await prepare()).toContain("附近没找到");
