@@ -19,7 +19,10 @@ import type { TimberTrail } from "./timberTrail.js";
 export const timberActions = [...loggingActions, "craft_item", "place_block"] as const;
 export interface TimberApproval {
   /** One request per drawing. This is never authorization to act. */
-  assistance?: { requestedLogs?: number };
+  assistance?: {
+    requestedLogs?: number;
+    expectedStock?: { logs: number; planks: number; built: number };
+  };
   askWorkshop?: (
     kind: WorkshopSite,
     at: Vec3,
@@ -415,18 +418,33 @@ export async function prepareHouseTimber(
         const pause = handoffPause(reading);
         if (pause) return pause;
       }
-      if (plan.ready) return;
+      // Boards already crafted for the hut belong to that approved job.
+      // Re-enter its own site and inventory checks before releasing the house.
+      const resumeHut =
+        approval.woodTools?.ready && approval.shelter?.started && !approval.shelter.ready;
+      if (plan.ready && !resumeHut) return;
       const audit = tasks.budgetSnapshot();
       const left = audit.limits.maxToolCalls - audit.toolCalls;
-      if (plan.gatherOakLogs > 0) {
+      if (plan.gatherOakLogs > 0 || resumeHut) {
         const kit = approval.woodTools;
         if (kit && (!kit.isCurrent() || !kit.active))
           return "工作台授权失效或上次操作尚未核实，停止备料。";
         const shelter = approval.shelter;
+        // The deficit shrinks both on deliveries and on a successful cut.
+        // Only the exact stock accounted for by this draft can resume tool work.
         const requested = approval.assistance?.requestedLogs;
+        const expected = approval.assistance?.expectedStock;
+        const accounted =
+          expected &&
+          expected.logs === logs &&
+          expected.planks === reading.planks &&
+          expected.built === plan.built;
         if (
           requested !== undefined &&
-          plan.gatherOakLogs < requested &&
+          !resumeHut &&
+          !accounted &&
+          (plan.gatherOakLogs < requested ||
+            (expected && (logs > expected.logs || reading.planks > expected.planks))) &&
           ((kit && !kit.ready) || (shelter && !shelter.ready))
         ) {
           // Keep partial deliveries for the house. Do not divert them into
@@ -476,7 +494,17 @@ export async function prepareHouseTimber(
           );
           const pause = await kit.prepare(ctx, { origin, ...timberSite });
           if (!pause) {
-            if (kit.ready) workshopUpdate += "已收回临时工作台，5 把木斧也做好了。";
+            if (kit.ready) {
+              // HouseWoodTools verifies the entire conversion and table recovery.
+              // Compare against the expected balance on the next fresh reading.
+              if (accounted && approval.assistance)
+                approval.assistance.expectedStock = {
+                  logs: logs - 8,
+                  planks: 1,
+                  built: plan.built,
+                };
+              workshopUpdate += "已收回临时工作台，5 把木斧也做好了。";
+            }
             continue;
           }
           if (pause !== "next-tree") return pause;
@@ -608,7 +636,14 @@ export async function prepareHouseTimber(
               return message + roomNotice;
             if (approval.assistance?.requestedLogs !== undefined)
               return message + "进度已保留，说“继续建造”后我会再查背包和附近的树。";
-            if (approval.assistance) approval.assistance.requestedLogs = need;
+            if (approval.assistance) {
+              approval.assistance.requestedLogs = need;
+              approval.assistance.expectedStock = {
+                logs: after.logs,
+                planks: after.planks,
+                built: remaining.built,
+              };
+            }
             return (
               message +
               "能帮我补一下吗？在我身边按 Q 丢给我，等我捡到后说“继续建造”。我会先核对背包。"
@@ -626,6 +661,24 @@ export async function prepareHouseTimber(
             (result.reportedShortage === shortage ? "。" : "，还需采集 " + shortage + " 根。") +
             (result.approachLimited ? "说“继续建造”后我会重新检查路线，砍树前会再问你。" : "")
           );
+        }
+        const cut = result.oakHarvest;
+        if (
+          approval.assistance?.requestedLogs !== undefined &&
+          ((kit && !kit.ready) || (shelter && !shelter.ready)) &&
+          cut &&
+          cut.before === logs &&
+          after.logs === logs + cut.logs &&
+          after.planks === reading.planks &&
+          !after.plan.blocked &&
+          after.plan.built === plan.built &&
+          after.plan.gatherOakLogs === plan.gatherOakLogs - cut.logs
+        ) {
+          approval.assistance.expectedStock = {
+            logs: after.logs,
+            planks: after.planks,
+            built: after.plan.built,
+          };
         }
         const pause = harvestPause(after, extra);
         if (after.logs <= logs)

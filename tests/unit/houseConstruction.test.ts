@@ -161,6 +161,89 @@ it("reports an already matching site without taking credit or consuming material
   expect(f.place).not.toHaveBeenCalled();
 });
 
+const pair = [2, 3].map((z) => ({ ...unit[0]!, z }));
+
+it.each(["oak_planks", "stone", "stale"])(
+  "checks newly occupied cells after the previous placement debit (%s)",
+  async (kind) => {
+    const f = setup(pair, 0, true);
+    const wait = vi.fn(async () => "timer" as const);
+    Object.assign(f.m, { waitForPlacementInventory: wait });
+    f.progress.mockImplementationOnce(async () => {
+      for (const { z } of pair) {
+        const p = point(0, 0, z);
+        if (f.read(p).clear) f.put(p, kind === "stone" ? "stone" : "oak_planks");
+      }
+      if (kind === "stale") f.m.world.inventorySummary[0]!.count++;
+    });
+    const r = await f.run(1, 1);
+    expect(f.place).toHaveBeenCalledTimes(1);
+    expect(r.audit.blockChanges).toBe(1);
+    expect(r.audit.toolCalls).toBe(1);
+    if (kind === "oak_planks") {
+      expect(r).toMatchObject({ status: "completed", built: 2 });
+      expect(r.reply).toContain("本段只放置了 1 块");
+      expect(f.m.world.inventorySummary[0]!.count).toBe(1);
+    } else {
+      expect(r).toMatchObject({ status: "stopped", built: 1 });
+      expect(r.reply).toContain(kind === "stone" ? "挡住了" : "背包数量还没同步");
+      expect(wait).toHaveBeenCalledTimes(kind === "stone" ? 0 : 24);
+    }
+  },
+);
+
+it.each(["match", "owner", "cancel", "health", "missing", "changed", "spawn", "unloaded"] as const)(
+  "rechecks a matching inspection before reporting completion (%s)",
+  async (kind) => {
+    const f = setup(unit);
+    vi.mocked(f.m.inspectBlock).mockImplementationOnce(async (position) => {
+      if (kind === "unloaded") return null;
+      if (kind !== "missing") f.put(position, "oak_planks");
+      if (kind === "owner") f.m.world.ownerPosition = point(0.5, 1, 0.5);
+      if (kind === "cancel") f.controller.abort();
+      if (kind === "health") f.m.world.health = 8;
+      if (kind === "spawn") f.spawn(origin);
+      if (kind === "changed") {
+        const snapshot = f.m.snapshot.bind(f.m);
+        vi.spyOn(f.m, "snapshot").mockImplementationOnce(async (owner) => {
+          f.put(position, "air");
+          return snapshot(owner);
+        });
+      }
+      return { position, name: "oak_planks", properties: {} };
+    });
+    const r = await f.run();
+    expect(r.status).toBe(kind === "match" ? "completed" : "stopped");
+    if (kind === "match") {
+      expect(r.built).toBe(1);
+      expect(r.reply).toContain("本段未放置");
+      expect(r.reply).not.toContain("原本就");
+    }
+    if (kind === "changed") expect(r.built).toBe(0);
+    if (r.built > 0) expect(r.verifiedZero).toBeUndefined();
+    expect(f.place).not.toHaveBeenCalled();
+    expect(f.m.inspectBlock).toHaveBeenCalledTimes(1);
+    expect(r.audit.toolCalls).toBe(0);
+  },
+);
+
+it("does not chase alternating matches or spend a placement on a retired cell", async () => {
+  const f = setup(pair);
+  let previous: Vec3 | undefined;
+  vi.mocked(f.m.inspectBlock).mockImplementation(async (position) => {
+    if (previous) f.put(previous, "air");
+    f.put(position, "oak_planks");
+    previous = position;
+    return { position, name: "oak_planks", properties: {} };
+  });
+  const r = await f.run();
+  expect(r).toMatchObject({ status: "stopped", built: 1 });
+  expect(r.reply).toContain("复查");
+  expect(f.m.inspectBlock).toHaveBeenCalledTimes(2);
+  expect(f.place).not.toHaveBeenCalled();
+  expect(r.audit.toolCalls).toBe(0);
+});
+
 it.each([0, 1])("rechecks the net oak bill after stock loss with %i spare logs", async (logs) => {
   const floor = Array.from({ length: 5 }, (_, x) => ({ x, y: 0, z: 0, block: "oak_planks" }));
   const f = setup(floor, 0, true);

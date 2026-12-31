@@ -30,8 +30,10 @@ function setup(maxToolCalls = 128, drawing = blocks) {
   w.inventorySummary = [];
   w.nearbyHostiles = [];
   let treeX: number | undefined;
+  const removed = new Set<number>();
   const cell = ({ x, y, z }: Vec3) => {
     if (y < 65) return "dirt";
+    if (x === treeX && removed.has(y) && z === 110) return "air";
     if (x === treeX && z === 110 && y <= 70) return y === 70 ? "oak_leaves" : "oak_log";
     return "air";
   };
@@ -55,16 +57,17 @@ function setup(maxToolCalls = 128, drawing = blocks) {
     undefined,
     tasks,
   );
-  const task = tasks.start({
-    goal: "从零建房",
-    expectedActions: [...timberActions, "equip_item"],
-    limits: { ...HARD_TASK_LIMITS, maxToolCalls },
-    stopCondition: "完工或停止",
-  });
+  const start = () =>
+    tasks.start({
+      goal: "从零建房",
+      expectedActions: [...timberActions, "equip_item"],
+      limits: { ...HARD_TASK_LIMITS, maxToolCalls },
+      stopCondition: "完工或停止",
+    });
   const ctx = {
     minecraft,
     taskController: tasks,
-    taskLease: task.lease,
+    taskLease: start().lease,
     budget: new TurnToolBudget(base),
     executor,
     ownerUsername: "Owner",
@@ -73,18 +76,25 @@ function setup(maxToolCalls = 128, drawing = blocks) {
     isCurrent: () => true,
     safetyContextProvider: async () => ({ owner: w.ownerPosition!, spawn: w.worldSpawn! }),
   };
-  const confirm = vi.fn(async () => "denied" as const);
+  const confirm = vi.fn(async (): Promise<"allowed" | "denied"> => "denied");
   const assistance = {};
   const approved = vi.fn(async () => true);
-  const run = (woodTools?: HouseWoodTools) =>
+  const run = (woodTools?: HouseWoodTools, shelter?: HouseShelter) =>
     prepareHouseTimber(
       ctx,
       site,
       drawing,
-      { confirm, assistance, stillApproved: approved, ...(woodTools ? { woodTools } : {}) },
+      {
+        confirm,
+        assistance,
+        stillApproved: approved,
+        ...(woodTools ? { woodTools } : {}),
+        ...(shelter ? { shelter } : {}),
+      },
       async () => {},
     );
   const addTree = (persistent: boolean, x = 99) => {
+    removed.clear();
     treeX = x;
     vi.spyOn(minecraft, "inspectBlock").mockImplementation(async (position) => ({
       position,
@@ -100,6 +110,11 @@ function setup(maxToolCalls = 128, drawing = blocks) {
     confirm,
     approved,
     addTree,
+    removed,
+    nextSegment: () => {
+      tasks.stop("completed");
+      ctx.taskLease = start().lease;
+    },
     execute: vi.spyOn(executor, "execute"),
   };
 }
@@ -236,6 +251,189 @@ it("accounts for space left in an existing oak stack when no planks are needed",
   withPlanks.w.inventorySummary = f.w.inventorySummary;
   expect(await withPlanks.run()).toContain("整理背包");
 });
+
+function allowTree(f: ReturnType<typeof setup>, x: number, extra = 0) {
+  const initial = f.w.inventorySummary[0]?.count ?? 0;
+  f.addTree(false, x);
+  const trunk = Array.from({ length: 5 }, (_, i) => ({
+    name: "oak_log",
+    position: { x, y: 65 + i, z: 110 },
+    properties: { axis: "y" },
+  }));
+  f.minecraft.findBlocksResult = { blocks: trunk, truncated: false };
+  Object.assign(f.minecraft, { canSeeTarget: () => true });
+  f.confirm.mockResolvedValueOnce("allowed");
+  vi.spyOn(f.minecraft, "digBlock").mockImplementation(async (p) => {
+    f.removed.add(p.y);
+    f.w.inventorySummary = [{ name: "oak_log", count: initial + f.removed.size + extra }];
+  });
+}
+
+it.each([0, 1])(
+  "rechecks the next tree after a help request and protects %i extra logs",
+  async (extra) => {
+    const f = setup(
+      128,
+      blocks.map((b) => ({ ...b, block: "oak_log" })),
+    );
+    const tools = new HouseWoodTools(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    expect(await f.run(tools)).toContain("能帮我");
+    allowTree(f, 99, extra);
+    const first = await f.run(tools);
+    expect(f.removed.size, first).toBe(5);
+    expect(first).not.toContain("能帮我");
+    // A new owner request starts a new segment under the same limits.
+    f.nextSegment();
+    f.addTree(false, 101);
+    const next = await f.run(tools);
+    expect(next).not.toContain("能帮我");
+    if (extra) {
+      expect(next).toContain("还差 5 根");
+      expect(f.confirm).toHaveBeenCalledTimes(1);
+    } else {
+      expect(next).toContain("已取消");
+      expect(f.confirm).toHaveBeenCalledTimes(2);
+    }
+    expect(f.w.inventorySummary).toEqual([{ name: "oak_log", count: 5 + extra }]);
+  },
+  15000,
+);
+
+it.each([0, 1])(
+  "keeps gathering after tool conversion unless %i unaccounted logs arrive",
+  async (extra) => {
+    const f = setup(
+      128,
+      Array.from({ length: 21 }, (_, x) => ({ x, y: 0, z: 0, block: "oak_log" })),
+    );
+    const tools = new HouseWoodTools(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    const shelter = new HouseShelter(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    vi.spyOn(shelter, "authorize").mockResolvedValue(true);
+    let ready = false;
+    vi.spyOn(tools, "ready", "get").mockImplementation(() => ready);
+    vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+    vi.spyOn(tools, "prepare").mockImplementation(async () => {
+      // The workbench consumes eight logs, leaving one plank after the doors.
+      f.w.inventorySummary = [
+        { name: "oak_log", count: 2 + extra },
+        { name: "oak_planks", count: 1 },
+      ];
+      ready = true;
+    });
+    expect(await f.run(tools, shelter)).toContain("能帮我");
+    for (const x of [99, 101]) {
+      f.nextSegment();
+      allowTree(f, x);
+      const reply = await f.run(tools, shelter);
+      expect(f.removed.size, reply).toBe(5);
+      expect(reply).not.toContain("能帮我");
+    }
+    expect(ready).toBe(true);
+    f.nextSegment();
+    f.addTree(false, 99);
+    const next = await f.run(tools, shelter);
+    expect(next).not.toContain("能帮我");
+    if (extra) {
+      expect(next).toContain("还差 18 根");
+      expect(f.confirm).toHaveBeenCalledTimes(2);
+    } else {
+      expect(next).toContain("已取消");
+      expect(f.confirm).toHaveBeenCalledTimes(3);
+    }
+  },
+  15000,
+);
+
+it("reserves a partial delivery even if crafting previously increased the deficit", async () => {
+  const f = setup(
+    128,
+    Array.from({ length: 21 }, (_, x) => ({ x, y: 0, z: 0, block: "oak_log" })),
+  );
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  const shelter = new HouseShelter(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  f.w.inventorySummary = [{ name: "oak_log", count: 7 }];
+  expect(await f.run(tools, shelter)).toContain("还差 14 根");
+  let ready = false;
+  vi.spyOn(tools, "ready", "get").mockImplementation(() => ready);
+  vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+  vi.spyOn(shelter, "authorize").mockResolvedValue(true);
+  vi.spyOn(tools, "prepare").mockImplementation(async () => {
+    f.w.inventorySummary = [
+      { name: "oak_log", count: 4 },
+      { name: "oak_planks", count: 1 },
+    ];
+    ready = true;
+  });
+  const build = vi.spyOn(shelter, "build");
+  f.nextSegment();
+  allowTree(f, 99);
+  await f.run(tools, shelter);
+  expect(ready).toBe(true);
+  f.nextSegment();
+  f.w.inventorySummary[0]!.count += 2;
+  const reply = await f.run(tools, shelter);
+  expect(reply).toContain("还差 15 根");
+  expect(reply).not.toContain("能帮我");
+  expect(build).not.toHaveBeenCalled();
+  expect(f.w.inventorySummary[0]!.count).toBe(6);
+}, 15000);
+
+it.each([0, 1])(
+  "returns to a started hut before using its boards for the house (%i logs left)",
+  async (left) => {
+    const f = setup(
+      128,
+      blocks.map((b, x) => ({ ...b, block: x ? "oak_planks" : "oak_log" })),
+    );
+    const tools = new HouseWoodTools(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    const shelter = new HouseShelter(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    vi.spyOn(tools, "ready", "get").mockReturnValue(true);
+    vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+    expect(await f.run(tools, shelter)).toContain("能帮我");
+    // A later segment can stop with 15 of the original 25 boards after ten placements.
+    vi.spyOn(shelter, "started", "get").mockReturnValue(true);
+    f.nextSegment();
+    f.w.inventorySummary = [
+      ...(left ? [{ name: "oak_log", count: left }] : []),
+      { name: "oak_planks", count: 15 },
+      { name: "oak_door", count: 3 },
+    ];
+    const reply = await f.run(tools, shelter);
+    // No center was granted on this test port. The real hut must check its
+    // own permission instead of yielding the stock to the main drawing.
+    expect(reply).toContain("临时屋的授权失效");
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.w.inventorySummary.find((i) => i.name === "oak_planks")?.count).toBe(15);
+  },
+);
 
 it("does not spend a partial delivery on axes before the next delivery", async () => {
   const f = setup(

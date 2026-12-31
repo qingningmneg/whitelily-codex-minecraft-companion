@@ -341,6 +341,8 @@ export async function runOwnerLogging(
 ): Promise<{
   status: "completed" | "stopped";
   reply: string;
+  /** Completed house cut only. Never count an extra pickup as part of this stem. */
+  oakHarvest?: { before: number; logs: number };
   /** Set only after a house timber search has run out of suitable stems. */
   timberExhausted?: true;
   reportedShortage?: number;
@@ -1924,6 +1926,9 @@ export async function runOwnerLogging(
       if (picked < removed) throw new Stop("背包里还没收齐原木。" + dropNote);
       return {
         status: "completed",
+        ...(site && name === "oak_log" && removed > 0 && stock(world, name) === before + removed
+          ? { oakHarvest: { before, logs: removed } }
+          : {}),
         reply: "这棵树的树干已经砍完了，背包里新增了 " + picked + " 块原木。",
       };
     }

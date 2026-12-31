@@ -441,6 +441,7 @@ export function layerWork(
   for (const t of todo) {
     if (t.position.y !== layer || (t !== firstTarget && (stand || t.closeFrom))) break;
     const name = read(t.position)?.name;
+    if (name === t.block) return { layer, stand, work, missing, matched: t };
     if (!name || !air.has(name)) throw new Pause(describeHouseObstacle(t.position, name));
     const support = supportFor(read, t);
     if (!support) continue;
@@ -1113,6 +1114,15 @@ export async function runHouseConstruction(
     let movesWithoutProgress = 0;
     let lastFloor: Vec3 | undefined;
     let pendingSlot: { item: string; before: number } | undefined;
+    // Retire each late match once. Never reopen it in this lease, even if the
+    // cell changes again. The final scan catches removals without another write.
+    let lateMatches = 0;
+    function retireMatch(target: Target) {
+      verifiedZero = false;
+      todo.delete(target);
+      built++;
+      lateMatches++;
+    }
     while (todo.size || pendingSlot) {
       let world = await observe();
       // The block update may precede the slot update. Use the successful
@@ -1155,7 +1165,13 @@ export async function runHouseConstruction(
       }
       const start = walkingCell(mc, world.botPosition);
       if (!dryStand(read, start)) throw new Pause("我脚下不稳定，站稳后再继续施工。");
-      const { layer, stand, work, missing } = layerWork(read, todo, (block) => count(world, block));
+      const { layer, stand, work, missing, matched } = layerWork(read, todo, (block) =>
+        count(world, block),
+      );
+      if (matched) {
+        retireMatch(matched);
+        continue;
+      }
       if (!work.length) {
         if (missing) {
           // Only the self-gathering oak workflow returns from a timber trip.
@@ -1284,6 +1300,12 @@ export async function runHouseConstruction(
       const { position, block: blockName } = target;
       const observed = await mc.inspectBlock(position);
       check();
+      if (observed && sameCell(observed.position, position) && observed.name === blockName) {
+        if (read(position)?.name !== blockName)
+          throw new Pause("施工位置的两次核对结果不一致，请核对现场后继续建造。");
+        retireMatch(target);
+        continue;
+      }
       if (!observed || !sameCell(observed.position, position) || !air.has(observed.name))
         throw new Pause(describeHouseObstacle(position, observed?.name));
       const ref = read(support);
@@ -1344,9 +1366,21 @@ export async function runHouseConstruction(
       check();
       pendingSlot = { item: blockName, before: count(world, blockName) };
     }
+    if (lateMatches) {
+      verifyZone(await ctx.safetyContextProvider());
+      check();
+    }
     await observe();
     scan();
     if (todo.size) throw new Pause("复查时发现部分方块发生变化，请核对现场后继续建造。");
+    if (lateMatches) {
+      const placed = timing.placements ? `本段只放置了 ${timing.placements} 块` : "本段未放置方块";
+      return {
+        status: "completed",
+        built,
+        reply: `已逐块核对 ${built} 个方块，全部符合图纸。施工时发现 ${lateMatches} 块已经就位，我${placed}。`,
+      };
+    }
     if (!timing.placements)
       return {
         status: "completed",
