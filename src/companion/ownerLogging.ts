@@ -228,16 +228,25 @@ function* timberScan(
   read: (p: Vec3) => { name: string } | undefined,
   from: Vec3,
   site: Vec3,
-  radius = 31,
+  radius = 32,
   inner = -1,
   siteRadius = 32,
 ) {
   const trees: { root: Vec3; name: string; height: number }[] = [];
   let columns = 0;
-  for (let x = Math.floor(from.x) - radius; x <= Math.floor(from.x) + radius; x++) {
-    for (let z = Math.floor(from.z) - radius; z <= Math.floor(from.z) + radius; z++) {
+  // Earlier rings start at the bot. Finish the approved site even if the
+  // previous harvest left us near one edge. Never repeat the inner rings.
+  const finalRing = radius === siteRadius;
+  const origin = finalRing ? site : from;
+  for (let x = Math.floor(origin.x) - radius; x <= Math.floor(origin.x) + radius; x++) {
+    for (let z = Math.floor(origin.z) - radius; z <= Math.floor(origin.z) + radius; z++) {
       const range = horizontal(from, { x, z });
-      if (range <= inner || range > radius || horizontal(site, { x, z }) >= siteRadius) continue;
+      if (
+        range <= inner ||
+        (!finalRing && range > radius) ||
+        horizontal(site, { x, z }) >= siteRadius
+      )
+        continue;
       // An 80-block search can inspect more than 250,000 loaded blocks.
       // Break it into small slices so incoming packets can cancel the trip.
       if (++columns % 256 === 0) yield;
@@ -1170,7 +1179,7 @@ export async function runOwnerLogging(
         }
         return false;
       };
-      for (const radius of site.radius > 32 ? [24, 40, 56, 80] : [31]) {
+      for (const radius of site.radius > 32 ? [24, 40, 56, site.radius] : [site.radius]) {
         check();
         charge("find_blocks");
         const scan = timberScan(
@@ -1190,7 +1199,9 @@ export async function runOwnerLogging(
         const candidates = batch.value;
         inner = radius;
         if (goal) {
-          pool.push(...candidates);
+          // An oversized stem cannot be felled for this draft. Exclude it
+          // before eligibility records hazards at potential work sites.
+          pool.push(...candidates.filter((t) => t.height <= goal));
           let available = pool.filter((t) => !tried.has(t) && eligible(t, true));
           const ordered = available.filter((t) => canFinish(t, available)).slice(0, 12);
           for (const t of ordered) {
@@ -1203,12 +1214,12 @@ export async function runOwnerLogging(
             available = available.filter((other) => !tried.has(other) && eligible(other, true));
           }
           // A speculative remainder must not revive a failed combination.
-          if (radius === 80 || radius === 31) {
+          if (radius === site.radius) {
             if (ctx.gatherBeforeAsking && !routeOverBudget && !nearestBlock) {
               // Exact totals failed. Maximize the amount we can gather without
               // exceeding the outstanding need. A hint still goes through the
               // ordinary route, natural crown, tool, safety and consent checks.
-              const options = available.filter((t) => !tried.has(t) && t.height <= goal);
+              const options = available.filter((t) => !tried.has(t));
               for (let attempt = 0; attempt < 12 && options.length; attempt++) {
                 const first = new Map<number, Stem>();
                 for (const tree of options) {

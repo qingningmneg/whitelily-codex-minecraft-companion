@@ -264,6 +264,28 @@ it("stops before asking for four logs when the only matching six fails inspectio
   expect(await finalTimber(false)).toEqual([]);
 });
 
+it.each([
+  { radius: 32, offset: 12, tree: 76, inner: -1 },
+  { radius: 80, offset: 45, tree: 60, inner: 56 },
+])(
+  "checks the far side of a $radius-block site before declaring it exhausted",
+  ({ radius, offset, tree, inner }) => {
+    const found = nearbyTimber(
+      ({ x, y, z }) => {
+        if (y === 64) return { name: "dirt" };
+        if (z !== 100 || ![tree, 100 + radius, 100 + offset].includes(x)) return { name: "air" };
+        return { name: y < 70 ? "oak_log" : y === 70 ? "oak_leaves" : "air" };
+      },
+      { ...site, x: 100 + offset },
+      site,
+      radius,
+      inner,
+      radius,
+    );
+    expect(found.map(({ root }) => root.x)).toEqual(radius === 32 ? [112, 76] : [60]);
+  },
+);
+
 it("finds a complete natural stem behind a saturated page of unsuitable tall trees", () => {
   const trees = nearbyTimber(
     ({ x, y, z }) => {

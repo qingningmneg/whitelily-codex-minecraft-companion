@@ -27,10 +27,10 @@ function setup(maxToolCalls = 128, drawing = blocks) {
   w.worldSpawn = { x: 0, y: 64, z: 0 };
   w.inventorySummary = [];
   w.nearbyHostiles = [];
-  let tree = false;
+  let treeX: number | undefined;
   const cell = ({ x, y, z }: Vec3) => {
     if (y < 65) return "dirt";
-    if (tree && x === 99 && z === 110 && y <= 70) return y === 70 ? "oak_leaves" : "oak_log";
+    if (x === treeX && z === 110 && y <= 70) return y === 70 ? "oak_leaves" : "oak_log";
     return "air";
   };
   Object.assign(minecraft, {
@@ -82,8 +82,8 @@ function setup(maxToolCalls = 128, drawing = blocks) {
       { confirm, assistance, stillApproved: approved, ...(woodTools ? { woodTools } : {}) },
       async () => {},
     );
-  const addTree = (persistent: boolean) => {
-    tree = true;
+  const addTree = (persistent: boolean, x = 99) => {
+    treeX = x;
     vi.spyOn(minecraft, "inspectBlock").mockImplementation(async (position) => ({
       position,
       name: cell(position),
@@ -136,6 +136,34 @@ it("asks after the only matching whole stem fails the natural leaf check", async
   expect(reply).toContain("还差 5 根橡木原木");
   expect(f.confirm).not.toHaveBeenCalled();
 });
+
+it.each([1, 5])(
+  "counts a remote tree hazard only for a usable stem when short by %i",
+  async (missing) => {
+    const f = setup();
+    if (missing === 1) f.w.inventorySummary.push({ name: "oak_log", count: 4 });
+    f.addTree(false, 127);
+    f.w.nearbyHostiles = [{ entityId: 5, kind: "skeleton", position: { x: 130, y: 65, z: 110 } }];
+    const tools = new HouseWoodTools(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    vi.spyOn(tools, "ready", "get").mockReturnValue(true);
+    vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+
+    const reply = await f.run(tools);
+    if (missing === 1) {
+      expect(reply).toContain("能帮我");
+      expect(reply).toContain("还差 1 根橡木原木");
+    } else {
+      expect(reply).toContain("敌对生物");
+      expect(reply).not.toContain("能帮我");
+    }
+    expect(f.confirm).not.toHaveBeenCalled();
+    expect(f.execute).not.toHaveBeenCalled();
+  },
+);
 
 it("respects a declined cut without asking the owner to supply wood", async () => {
   const f = setup();
