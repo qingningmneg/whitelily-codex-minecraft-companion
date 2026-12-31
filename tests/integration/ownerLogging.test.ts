@@ -1064,43 +1064,98 @@ describe("construction timber selection before approval", () => {
     },
   );
 
+  function setupTimberPair(timeOfDay: number, invalidCrown: boolean) {
+    const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 }, [
+      ...loggingActions,
+      "equip_item",
+    ]);
+    const second = { ...root, x: 3 };
+    f.tree(root, 6, "oak");
+    f.tree(second, 5, "oak");
+    if (invalidCrown) f.put(offset(second, 5), "oak_leaves", { persistent: true, distance: "1" });
+    const { world } = f.mc;
+    Object.assign(world, {
+      health: 20,
+      food: 20,
+      nearbyHostiles: [],
+      weather: "clear",
+      timeOfDay,
+      worldSpawn: f.safety.spawn,
+      // Both trunks share a stand, slightly closer to the first.
+      botPosition: { x: 4.7, y: 64, z: 0.5 },
+      ownerPosition: { x: 20.5, y: 64, z: 0.5 },
+      inventorySummary: [],
+    });
+    f.safety.owner = world.ownerPosition!;
+    Object.assign(f.mc, {
+      journeyCell: (p: Vec3) => {
+        const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
+        return { name, sky: 15, ground: name !== "air", clear: name === "air" };
+      },
+      campSafetySnapshot: () => world,
+      woodenAxeUses: () => ({ count: 1, remaining: 59, held: 59 }),
+    });
+    const woodTools = new HouseWoodTools(async () => false, f.ctx.isCurrent, vi.fn());
+    vi.spyOn(woodTools, "ready", "get").mockReturnValue(true);
+    vi.spyOn(woodTools, "remaining", "get").mockReturnValue(59);
+    return { f, second, woodTools };
+  }
+
+  it.each(["preferred", "failed crown", "cutoff", "foreign hint"] as const)(
+    "keeps dusk hints inside the exact eleven-log combinations with %s",
+    async (mode) => {
+      const { f, second, woodTools } = setupTimberPair(
+        mode === "cutoff" ? 10400 : 9153,
+        mode === "failed crown",
+      );
+      const four = { ...root, x: 1 };
+      f.tree(four, 4, "oak");
+      const preferTimberRoot = vi.fn((_world: unknown, roots: readonly Vec3[]) =>
+        mode === "foreign hint" ? four : roots[1],
+      );
+      const approve = vi.fn(async () => "denied" as const);
+      const result = await runOwnerLogging(
+        "砍一棵橡树",
+        {
+          ...f.ctx,
+          woodTools,
+          timberSite: { x: -25, y: 64, z: 0, width: 15, depth: 16, radius: 80 },
+          timberGoal: 11,
+          preferTimberRoot,
+        },
+        approve,
+      );
+      expect(result.status).toBe("stopped");
+      expect(f.dig).not.toHaveBeenCalled();
+      if (mode === "cutoff") {
+        expect(preferTimberRoot).not.toHaveBeenCalled();
+      } else {
+        expect(preferTimberRoot).toHaveBeenCalledTimes(1);
+        expect(preferTimberRoot.mock.calls[0]![1]).toEqual([root, second]);
+      }
+      if (mode === "failed crown") {
+        // This isolates exact selection. A separate partial harvest is not enabled.
+        expect(f.inspect.mock.calls.map(([p]) => p)).toContainEqual(offset(second, 5));
+        expect(approve).not.toHaveBeenCalled();
+        expect(result).toMatchObject({ timberExhausted: true, reportedShortage: 11 });
+        return;
+      }
+      const useFive = mode === "preferred";
+      expect(approve, result.reply).toHaveBeenCalledTimes(1);
+      expect(approve).toHaveBeenCalledWith(
+        Array.from({ length: useFive ? 5 : 6 }, (_, y) => ({
+          position: offset(useFive ? second : root, y),
+          blockName: "oak_log",
+        })),
+      );
+      expect(result.reply).toContain("已取消");
+    },
+  );
+
   it.each(["preferred", "failed crown", "throwing trace", "exact pair"] as const)(
     "keeps the original first-ring ranks and respects denial with %s",
     async (mode) => {
-      const f = setup({ maxToolCalls: 128, maxBlockChanges: 14, maxHorizontalTravel: 60 }, [
-        ...loggingActions,
-        "equip_item",
-      ]);
-      const second = { ...root, x: 3 };
-      f.tree(root, 6, "oak");
-      f.tree(second, 5, "oak");
-      if (mode === "failed crown")
-        f.put(offset(second, 5), "oak_leaves", { persistent: true, distance: "1" });
-      const { world } = f.mc;
-      Object.assign(world, {
-        health: 20,
-        food: 20,
-        nearbyHostiles: [],
-        weather: "clear",
-        timeOfDay: 1800,
-        worldSpawn: f.safety.spawn,
-        // Both trunks share a stand, slightly closer to the first.
-        botPosition: { x: 4.7, y: 64, z: 0.5 },
-        ownerPosition: { x: 20.5, y: 64, z: 0.5 },
-        inventorySummary: [],
-      });
-      f.safety.owner = world.ownerPosition!;
-      Object.assign(f.mc, {
-        journeyCell: (p: Vec3) => {
-          const name = f.get(p)?.name ?? (p.y === 63 ? "dirt" : "air");
-          return { name, sky: 15, ground: name !== "air", clear: name === "air" };
-        },
-        campSafetySnapshot: () => world,
-        woodenAxeUses: () => ({ count: 1, remaining: 59, held: 59 }),
-      });
-      const woodTools = new HouseWoodTools(async () => false, f.ctx.isCurrent, vi.fn());
-      vi.spyOn(woodTools, "ready", "get").mockReturnValue(true);
-      vi.spyOn(woodTools, "remaining", "get").mockReturnValue(59);
+      const { f, second, woodTools } = setupTimberPair(1800, mode === "failed crown");
       const preferTimberRoot = vi.fn((_world: unknown, roots: readonly Vec3[]) => roots[1]);
       const order: string[] = [];
       const trace = vi.fn((event: string, _fields: Record<string, unknown>) => {

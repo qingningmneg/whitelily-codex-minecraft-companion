@@ -1164,6 +1164,14 @@ export async function runOwnerLogging(
           ? ctx.timberGoal
           : 0;
       type Stem = { root: Vec3; name: string; height: number };
+      const preferNearbyGround = (shortList: Stem[], radius: number) => {
+        if (ctx.preferWorkshop || !kit || radius !== 24 || !ctx.preferTimberRoot) return;
+        firstRing = shortList.map((t) => t.root);
+        const hint = ctx.preferTimberRoot(world, firstRing, survey);
+        const index = shortList.findIndex((t) => t.root === hint);
+        preferredRank = index + 1;
+        if (index > 0) shortList.unshift(...shortList.splice(index, 1));
+      };
       const pool: Stem[] = [];
       const tried = new Set<Stem>();
       const canFinish = (chosen: Stem, available: Stem[]) => {
@@ -1204,6 +1212,11 @@ export async function runOwnerLogging(
           pool.push(...candidates.filter((t) => t.height <= goal));
           let available = pool.filter((t) => !tried.has(t) && eligible(t, true));
           const ordered = available.filter((t) => canFinish(t, available)).slice(0, 12);
+          // Near dusk a complete combination can still strand us without a
+          // campsite. Rank only its eligible first stems and recheck the sum
+          // after each failed walk or crown inspection.
+          if (ordered.length >= 2 && world.timeOfDay >= 8000 && world.timeOfDay < 10400)
+            preferNearbyGround(ordered, radius);
           for (const t of ordered) {
             if (!available.includes(t) || !canFinish(t, available)) continue;
             tried.add(t);
@@ -1269,13 +1282,7 @@ export async function runOwnerLogging(
             preferred.sort((a, b) => Number(clear.has(b)) - Number(clear.has(a)));
           }
           const shortList = preferred.slice(0, 12);
-          if (!ctx.preferWorkshop && kit && radius === 24 && ctx.preferTimberRoot) {
-            firstRing = shortList.map((t) => t.root);
-            const hint = ctx.preferTimberRoot(world, firstRing, survey);
-            const index = shortList.findIndex((t) => t.root === hint);
-            preferredRank = index + 1;
-            if (index > 0) shortList.unshift(...shortList.splice(index, 1));
-          }
+          preferNearbyGround(shortList, radius);
           yield* shortList;
         }
         if (routeOverBudget) return;
