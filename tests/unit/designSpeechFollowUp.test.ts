@@ -174,6 +174,66 @@ function positionContext(
 
 for (const language of ["en", "zh-CN"] as const) {
   const en = language === "en";
+  const rowQuestion = en
+    ? "In the design, does a row of 3 blue blocks go between the yellow blocks?"
+    : "方案里，3 个蓝色方块排成一排，位于黄色方块之间，对吗？";
+  async function pointedRow(reply: string, firstReply = rowQuestion) {
+    const input = positionContext(
+      "Like that?",
+      [["Please start by placing a row of 3 blue blocks between the yellow blocks.", rowQuestion]],
+      language,
+    );
+    const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input))!;
+    const first = async () => JSON.stringify({ kind: "chat", reply: firstReply });
+    const repair = async () =>
+      JSON.stringify({
+        kind: "chat",
+        topic: en
+          ? "a row of three blue blocks between yellow blocks"
+          : "主人要求在黄色方块之间摆一排三个蓝色方块",
+        basis: "owner",
+        reply,
+      });
+    let calls = 0;
+    const next = () => {
+      if (calls >= 2) throw new Error("Unexpected third draft for an explicit row");
+      return calls++ === 0 ? first() : repair();
+    };
+    const result = JSON.parse(await follow(next, next));
+    expect(result).toEqual({ kind: "chat", reply: expect.any(String), memoryCandidates: [] });
+    return result.reply as string;
+  }
+
+  it("distinguishes a pointed row from a paraphrase of the plan in " + language, async () => {
+    const line = await pointedRow(
+      en
+        ? "The plan has three blue blocks in a row between the yellow blocks."
+        : "方案中有三个蓝色方块排成一排，位于黄色方块之间",
+    );
+    expect(line).toMatch(en ? /can't see|cannot see/iu : /看不到|看不见/u);
+    expect(line).toMatch(
+      en
+        ? /check.*row of (?:three|3) blue blocks between the yellow blocks/iu
+        : /核对黄色方块之间.*[三3]\s*个蓝色方块排成一排/u,
+    );
+  });
+
+  it("rejects a false sight claim about a pointed row in " + language, async () => {
+    const claim = en
+      ? "I can see three blue blocks in a row between the yellow blocks."
+      : "我看到三个蓝色方块排成一排，位于黄色方块之间。";
+    const line = await pointedRow(claim, claim);
+    expect(line).toMatch(en ? /can't see|cannot see/iu : /看不到|看不见/u);
+    expect(line).not.toMatch(/I can see|我看到/u);
+  });
+
+  it("retains a grounded pointed row check in " + language, async () => {
+    const valid = en
+      ? "I can't see your placement. Check for a row of three blue blocks between the yellow blocks."
+      : "我看不见你指的地方。请检查三个蓝色方块是否排成一排，位于黄色方块之间。";
+    expect(await pointedRow(valid)).toBe(valid);
+  });
+
   // Only supply bad drafts. No answer, action or state is injected by the stub.
   async function publicLine(message: string, turns: string[][], stale: string) {
     const input = positionContext(message, turns, language);

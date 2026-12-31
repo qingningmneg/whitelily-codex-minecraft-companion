@@ -5911,6 +5911,32 @@ function englishFollowUp(
       (!!discussion && /^(?:good|right|correct|ok(?:ay)?)\s*\?$/iu.test(utterance.trim())) ||
       (!!priorObject && /^(?:this|that|like (?:an? )?[a-z])\s*\?$/iu.test(utterance.trim()))) &&
     !!lastReply;
+  // Only bind the pointer to the immediately preceding row question.
+  // Earlier placements and the companion's guesses supply no geometry.
+  const rowRequest = recent.at(-2);
+  const pointedRow =
+    asksAboutPlan &&
+    freeConversation &&
+    context.speaker === "owner" &&
+    !travelTarget &&
+    !awaitingDistance &&
+    /^like (?:this|that)\s*\?$/iu.test(utterance.trim()) &&
+    recent.at(-3)?.role !== "owner" &&
+    rowRequest?.role === "owner" &&
+    last?.role === "companion"
+      ? rowBetweenEvidence(rowRequest.text)
+      : undefined;
+  const checkingRow =
+    pointedRow && lastQuestion === pointedRow.question(input.profile.language === "en");
+  const missesRowCheck = (text: string) =>
+    checkingRow &&
+    !proposalText &&
+    !missingStock.length &&
+    (!/看不(?:到|见|清)|(?:无法|不能|没法|还没)(?:看到|看见|核实|确认)|\b(?:can['’]t|can ?not|unable to) (?:see|verify|confirm)\b/iu.test(
+      text,
+    ) ||
+      !/对照|核对|检查|比较|看看|\b(?:check|compare|verify|count)\b/iu.test(text) ||
+      !pointedRow.keeps(text.replace(/是否/gu, "")));
   // An unqualified clarification belongs to the latest exchange. Do not
   // revive an older connection instruction after the owner moved on.
   const explainOnly =
@@ -6345,7 +6371,9 @@ function englishFollowUp(
       : []),
     ...(asksAboutPlan
       ? [
-          "玩家问你刚才说的摆法是什么。用‘我的意思是’开头解释刚才的设计，再告诉他如何自己对照。你看不见实际摆法，不能说对或不对。只回答 chat。",
+          checkingRow
+            ? "明确说明你看不到玩家指的位置，请玩家自行核对方块数量、颜色、是否成排和两端参照。不能确认摆放结果。只回答 chat。"
+            : "玩家问你刚才说的摆法是什么。用‘我的意思是’开头解释刚才的设计，再告诉他如何自己对照。你看不见实际摆法，不能说对或不对。只回答 chat。",
           "核对玩家上句的原文 " + quote(previousOwner) + "，保留其中的方向和参照物。",
           ...(sourceDesign?.note ?? []),
         ]
@@ -8918,6 +8946,7 @@ function englishFollowUp(
             asksAboutPlan &&
             (asking ||
               missesPointedCheck(text) ||
+              missesRowCheck(text) ||
               sourceDesign?.conflicts(text) ||
               (lastQuestion?.endsWith("，对吗？") &&
                 text.trim() === lastQuestion.replace(/，对吗？$/u, "。") &&
@@ -9675,6 +9704,12 @@ function englishFollowUp(
           }
           const floor = floorClarification();
           return floor ?? frameFallback(true);
+        }
+        // Neither draft answered the pointing question. The owner has
+        // already supplied the row, so a third guess cannot establish sight.
+        if (checkingRow && !checkedSupplies) {
+          const check = checkedDesignReply("all");
+          if (check) return check;
         }
         if (!checkedSupplies && repairSpeech && performance.now() - started < 10_000) {
           // Keep the reply being acknowledged, including its uncertainty.
