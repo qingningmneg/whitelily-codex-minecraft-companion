@@ -123,9 +123,15 @@
   Function WhiteLilyRunMinecraftComponentPreferenceAuthority
     SetOutPath "$PLUGINSDIR"
     File "/oname=validate-minecraft-component-preferences.ps1" "${WHITELILY_COMPONENT_VALIDATOR_SOURCE}"
+    !ifdef WHITELILY_COMPONENT_TEST_HOOKS
+      !insertmacro WhiteLilyTestAuthorityBegin
+    !endif
     nsExec::ExecToStack /TIMEOUT=30000 '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\validate-minecraft-component-preferences.ps1"'
     Pop $3
     Pop $2
+    !ifdef WHITELILY_COMPONENT_TEST_HOOKS
+      !insertmacro WhiteLilyTestAuthorityEnd
+    !endif
     Call WhiteLilyClearMinecraftComponentPreferenceEnvironment
     ${If} $3 != 0
       Goto invalid_preference_authority

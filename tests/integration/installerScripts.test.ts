@@ -1388,6 +1388,19 @@ async function createNsisComponentPreferenceFixture(): Promise<{
       `!define PROJECT_DIR "${projectDir}"`,
       '!define WHITELILY_COMPONENT_DATA_ROOT "$EXEDIR\\data"',
       "!define WHITELILY_COMPONENT_TEST_HOOKS",
+      "!macro WhiteLilyTestAuthorityBegin",
+      "  System::Call 'kernel32::GetTickCount() i .r5'",
+      "!macroend",
+      "!macro WhiteLilyTestAuthorityEnd",
+      "  System::Call 'kernel32::GetTickCount() i .r6'",
+      "  IntOp $6 $6 - $5",
+      '  ReadEnvStr $7 "WHITELILY_COMPONENT_PREFERENCES_OPERATION"',
+      "  StrLen $8 $2",
+      '  FileOpen $9 "$EXEDIR\\authority.txt" a',
+      "  FileSeek $9 0 END",
+      '  FileWrite $9 "$7 exit=$3 outputChars=$8 elapsedMs=$6$\\r$\\n"',
+      "  FileClose $9",
+      "!macroend",
       `!define WHITELILY_COMPONENT_VALIDATOR_SOURCE "${validatorPath}"`,
       `!include "${join(repositoryRoot, "packaging", "nsis", "installer.nsh")}"`,
       'Name "WhiteLily component preference fixture"',
@@ -1435,7 +1448,10 @@ async function runNsisComponentPreferenceFixture(
   ]);
   await writeFile(fixture.modePath, mode, "utf8");
   await rm(fixture.lastErrorPath, { force: true });
-  return run(fixture.installer, ["/S"], {
+  const trace = join(fixture.root, "authority.txt");
+  await rm(trace, { force: true });
+  const started = performance.now();
+  const result = run(fixture.installer, ["/S"], {
     cwd: fixture.root,
     timeout: 45_000,
     env: {
@@ -1444,6 +1460,20 @@ async function runNsisComponentPreferenceFixture(
       WHITELILY_COMPONENT_TEST_MODE_PATH: fixture.modePath,
     },
   });
+  if (result.status !== 0) {
+    const elapsedMs = Math.round(performance.now() - started);
+    // Keep paths, preference data and child output out of the diagnostic.
+    const report = await readFile(trace, "utf8").catch(() => "");
+    const phases = report
+      .split(/\r?\n/u)
+      .filter((line) =>
+        /^(publish|validate) exit=(?:-?\d+|error|timeout) outputChars=\d+ elapsedMs=\d+$/u.test(
+          line,
+        ),
+      );
+    result.stderr += `\nComponent fixture elapsedMs=${elapsedMs} ${phases.join(", ") || "no completed phase"}`;
+  }
+  return result;
 }
 
 function initializeInstallerToolsets(): Promise<void> {
@@ -1598,6 +1628,17 @@ describe("WhiteLily installer packaging scripts", () => {
     await expect(readFile(fixture.preferences, "utf8")).resolves.toBe(
       '{"schemaVersion":1,"bridgeEnabled":true,"avatarEnabled":true}',
     );
+  }, 120_000);
+
+  it("identifies a rejected component validation without logging preferences or paths", async () => {
+    const fixture = await createNsisComponentPreferenceFixture();
+    await mkdir(dirname(fixture.preferences), { recursive: true });
+    await writeFile(fixture.preferences, "sensitive invalid preference", "utf8");
+    const result = await runNsisComponentPreferenceFixture(fixture, "upgrade");
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/validate exit=1 outputChars=0 elapsedMs=\d+/u);
+    expect(result.stderr).not.toContain("sensitive invalid preference");
+    expect(result.stderr).not.toContain(fixture.root);
   }, 120_000);
 
   it("executes no-clobber component preference publication across collision and cleanup boundaries", async () => {
