@@ -172,6 +172,137 @@ function positionContext(
   };
 }
 
+for (const language of ["en", "zh-CN"] as const) {
+  const en = language === "en";
+  // Only supply bad drafts. No answer, action or state is injected by the stub.
+  async function publicLine(message: string, turns: string[][], stale: string) {
+    const input = positionContext(message, turns, language);
+    const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input));
+    if (!follow) throw new Error("Expected a design follow-up");
+    const draft = async () => JSON.stringify({ kind: "clarify", question: stale });
+    const result = JSON.parse(await follow(draft, draft));
+    expect(["chat", "clarify"]).toContain(result.kind);
+    expect(result.memoryCandidates ?? []).toEqual([]);
+    expect(result).not.toHaveProperty("task");
+    expect(result).not.toHaveProperty("actions");
+    const line: string = result.kind === "clarify" ? result.question : result.reply;
+    expect(line).toMatch(/\S/u);
+    expect(line).not.toMatch(
+      /I (?:can see|saw|measured|placed|built)|already placed|我看见|我看到|量过|实测|已经放|放好了|建好了/iu,
+    );
+    return line;
+  }
+
+  const model = [
+    ["The toy looks like a tower.", en ? "Which part?" : "哪一部分？"],
+    ["How much room?", en ? "Which part of the tower?" : "你指塔的哪一部分？"],
+  ];
+
+  it("keeps an ordered size when the part is unresolved in " + language, async () => {
+    const line = await publicLine(
+      "7x5",
+      model,
+      en ? "Which block should I inspect?" : "要检查哪个方块？",
+    );
+    expect(line).toMatch(/7\s*(?:x|×|by)\s*5/iu);
+    expect(line).toMatch(en ? /which part|what part|whole|entire/iu : /哪.*部分|整座|整体|全部/u);
+    expect(line).toMatch(/[?？]$/u);
+    expect(line).not.toMatch(/inspect|reference block|检查|参照物/iu);
+  });
+
+  it("does not transfer a tower question to a new toy in " + language, async () => {
+    const line = await publicLine(
+      "The toy boat is 8x3.",
+      model,
+      en ? "Which part of the tower is 8x3?" : "塔的哪部分是8×3？",
+    );
+    expect(line).not.toMatch(/tower|塔/iu);
+    expect(line).toMatch(/8\s*(?:x|×|by)\s*3/iu);
+  });
+
+  const oldPlan = [
+    [
+      "Put a row of three green blocks between the yellow blocks.",
+      en ? "Between the yellow blocks?" : "在黄色方块之间吗？",
+    ],
+    ["Is that right?", en ? "In the gap between them." : "在它们之间的空隙里。"],
+  ];
+  it("preserves a grounded size question after a topic change in " + language, async () => {
+    const draft = en ? "Is 8 by 3 the size of the whole toy boat?" : "8×3 是整艘小船的尺寸吗？";
+    const line = await publicLine("The toy boat is 8x3.", model, draft);
+    expect(line).toBe(draft);
+  });
+
+  it("retains a valid size question labeled as chat on the first pass in " + language, async () => {
+    const message = en ? "Which part is 7x5?" : "你说的哪部分是 7×5 呢？";
+    const input = positionContext("7x5", model, language);
+    const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input))!;
+    let calls = 0;
+    const complete = async () => {
+      calls++;
+      return JSON.stringify({ kind: "chat", reply: message });
+    };
+    const result = JSON.parse(await follow(complete, complete));
+    expect(result).toStrictEqual({ kind: "clarify", question: message });
+    expect(calls).toBe(1);
+  });
+
+  it("compares both complete dimensions in " + language, async () => {
+    const line = await publicLine(
+      "7x5",
+      model,
+      en ? "Is 17×50 the size of the whole design?" : "17×50 是整体的尺寸吗？",
+    );
+    expect(line.match(/\d+/gu)).toEqual(["7", "5"]);
+  });
+
+  it("does not return to blocks after a new location question in " + language, async () => {
+    const route = [...oldPlan, ["Where should we meet?", en ? "By the lake?" : "在湖边吗？"]];
+    const line = await publicLine(
+      "No, not there.",
+      route,
+      en ? "Should we meet by the path?" : "我们在小路旁见面吗？",
+    );
+    expect(line).not.toMatch(/blocks?|方块/iu);
+  });
+
+  const change = "No! At the opposite end put three green blocks.";
+  const oldQuestion = en
+    ? "Should three green blocks stay between the yellow blocks?"
+    : "三个绿色方块还要留在黄色方块之间吗？";
+
+  function checkObject(line: string) {
+    expect(line).toMatch(en ? /(?:three|3) green blocks/iu : /[三3]\s*[个块]?\s*绿(?:色)?方块/u);
+    expect(line).not.toMatch(/yellow|between|in a row|黄色|之间|一排/iu);
+  }
+
+  it("replaces a rejected landmark without adding a copy in " + language, async () => {
+    const line = await publicLine(change, oldPlan, oldQuestion);
+    checkObject(line);
+    expect(line).toMatch(en ? /(?:other|opposite) end/iu : /另一端|另一头|另一个端/u);
+    expect(line).not.toMatch(/also|repeat|as well|both ends|也放|也摆|再放|重复|两端/u);
+  });
+
+  it("carries only the corrected object to a subsequent repeat in " + language, async () => {
+    const line = await publicLine(
+      "Please repeat it on the opposite far side.",
+      [...oldPlan, [change, en ? "OK." : "好的。"]],
+      oldQuestion,
+    );
+    checkObject(line);
+    expect(line).toMatch(en ? /opposite far side/iu : /另一远端|另一远侧|另一远边/u);
+  });
+
+  it("does not infer a destination from rejection alone in " + language, async () => {
+    const line = await publicLine(
+      "No, not there.",
+      oldPlan,
+      en ? "Should the blocks go on the opposite end?" : "方块要放在另一端吗？",
+    );
+    expect(line).not.toMatch(/(?:opposite|other) end|另一端|另一头/iu);
+  });
+}
+
 async function checkPosition(
   ownerMessage: string,
   turns: readonly (readonly string[])[],
