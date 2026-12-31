@@ -46,6 +46,49 @@ export interface TimberApproval {
   }) => void;
 }
 
+// The adapter reserves a destination before consuming each log. A free
+// space of one to three planks in a stack cannot hold a recipe output.
+function hasTimberRoom(
+  inventory: readonly { name: string; count: number }[],
+  incomingLogs: number,
+  missingPlanks: number,
+) {
+  let free = 36 - inventory.length;
+  let recipesInStacks = 0;
+  let mergeLogs = 0;
+  const logs: number[] = [];
+  for (const item of inventory) {
+    if (!Number.isSafeInteger(item.count) || item.count <= 0 || item.count > 64) return false;
+    const name = item.name.replace(/^minecraft:/u, "");
+    if (name === "oak_planks") recipesInStacks += Math.floor((64 - item.count) / 4);
+    if (name === "oak_log") {
+      mergeLogs += 64 - item.count;
+      logs.push(item.count);
+    }
+  }
+  free -= Math.ceil(Math.max(0, incomingLogs - mergeLogs) / 64);
+  if (free < 0) return false;
+  // Unknown pickup order: budget for the fullest stacks being consumed first.
+  // Once delivered, the observation and adapter both use inventory.items() order.
+  const recipes = Math.ceil(missingPlanks / 4);
+  let stack = 0;
+  let remaining = incomingLogs ? 64 : logs[0];
+  for (let i = 0; i < recipes; i++) {
+    if (!recipesInStacks) {
+      if (!free) return false;
+      free--;
+      recipesInStacks = 16;
+    }
+    recipesInStacks--;
+    if (remaining === undefined) return false;
+    if (--remaining === 0) {
+      free++;
+      remaining = incomingLogs ? 64 : logs[++stack];
+    }
+  }
+  return true;
+}
+
 export async function prepareHouseTimber(
   ctx: ScoutContext,
   origin: Vec3,
@@ -141,6 +184,15 @@ export async function prepareHouseTimber(
       approval.shelter?.ready &&
       approval.shelter.active
     );
+  const roomNotice = "背包放不下原木和合成的木板，先整理背包再说“继续建造”。";
+  const handoffPause = (reading: Reading) => {
+    const { world, plan } = reading;
+    const pause = harvestPause(reading, 0);
+    if (pause) return pause;
+    if (world.weather !== "clear" || !(world.timeOfDay >= 0 && world.timeOfDay < 9200))
+      return "已保留图纸和材料。等白天天气晴好再说“继续建造”，我会重新检查现场。";
+    if (!hasTimberRoom(world.inventorySummary, 0, plan.missing.oak_planks ?? 0)) return roomNotice;
+  };
   const canAdvance = ({ world, plan, logs, planks }: Reading) =>
     workshopReady() &&
     !plan.blocked &&
@@ -186,6 +238,22 @@ export async function prepareHouseTimber(
         fresh.world.ownerPosition?.z !== world.ownerPosition?.z
       )
         return stopped;
+    }
+    if (!advance && approval.assistance?.requestedLogs !== undefined) {
+      if (!(await approval.stillApproved()) || !live()) return stopped;
+      const fresh = await observe();
+      if (
+        !live() ||
+        fresh.plan.blocked ||
+        fresh.plan.gatherOakLogs ||
+        fresh.logs !== logs ||
+        fresh.planks !== planks ||
+        fresh.plan.craftOakPlanks !== count ||
+        fresh.plan.reserveOakLogs !== plan.reserveOakLogs
+      )
+        return stopped;
+      const pause = handoffPause(fresh);
+      if (pause) return pause;
     }
     if (!live() || budget.snapshot().active || executor.isBusy()) return stopped;
     const lease = budget.begin(taskLease, { allowedActions: ["craft_item"] });
@@ -297,6 +365,11 @@ export async function prepareHouseTimber(
           night ??
           "原木已经采齐，但天快黑了，附近没找到合适的过夜地点。暂不制板或施工，等天亮后再说“继续建造”。"
         );
+      }
+      if (approval.assistance?.requestedLogs !== undefined && !plan.gatherOakLogs) {
+        if (!(await approval.stillApproved()) || !live()) return stopped;
+        const pause = handoffPause(reading);
+        if (pause) return pause;
       }
       if (plan.ready) return;
       const audit = tasks.budgetSnapshot();
@@ -464,18 +537,8 @@ export async function prepareHouseTimber(
               !(current.timeOfDay >= 0 && current.timeOfDay < 9200)
             )
               return message + "等白天天气晴好再说“继续建造”，我会重新找树。";
-            const capacity = current.inventorySummary.reduce(
-              (space, item) =>
-                space +
-                (item.name.replace(/^minecraft:/u, "") === "oak_log" &&
-                Number.isSafeInteger(item.count) &&
-                item.count > 0 &&
-                item.count <= 64
-                  ? 64 - item.count
-                  : 0),
-              Math.max(0, 36 - current.inventorySummary.length) * 64,
-            );
-            if (need > capacity) return message + "背包空位不够，先整理背包再说“继续建造”。";
+            if (!hasTimberRoom(current.inventorySummary, need, remaining.missing.oak_planks ?? 0))
+              return message + roomNotice;
             if (approval.assistance?.requestedLogs !== undefined)
               return message + "进度已保留，说“继续建造”后我会再查背包和附近的树。";
             if (approval.assistance) approval.assistance.requestedLogs = need;

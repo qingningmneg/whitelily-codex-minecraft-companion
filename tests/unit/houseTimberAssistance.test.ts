@@ -192,13 +192,19 @@ it("tries a smaller whole stem before asking the owner for any outstanding remai
   expect(f.execute).not.toHaveBeenCalled();
 });
 
-it("accounts for space left in an existing oak stack", async () => {
-  const f = setup();
+it("accounts for space left in an existing oak stack when no planks are needed", async () => {
+  const f = setup(
+    128,
+    blocks.slice(0, 5).map((b) => ({ ...b, block: "oak_log" })),
+  );
   f.w.inventorySummary = Array.from({ length: 35 }, () => ({ name: "dirt", count: 64 }));
   f.w.inventorySummary.push({ name: "minecraft:oak_log", count: 2 });
   const reply = await f.run();
   expect(reply).toContain("能帮我");
   expect(reply).toContain("还差 3 根橡木原木");
+  const withPlanks = setup();
+  withPlanks.w.inventorySummary = f.w.inventorySummary;
+  expect(await withPlanks.run()).toContain("整理背包");
 });
 
 it("does not spend a partial delivery on axes before the next delivery", async () => {
@@ -284,3 +290,115 @@ it("asks once per reviewed drawing and recomputes the full 700-block house on re
   if (typeof next !== "number") throw new Error(next);
   expect((await studio.run(f.ctx, next, approval)).reply).toContain("能帮我");
 }, 15000);
+
+const filler = (count: number) =>
+  Array.from({ length: count }, () => ({ name: "dirt", count: 64 }));
+
+it("checks room for all the planks before asking for a full house delivery", async () => {
+  const drawing = Array.from({ length: 700 }, (_, i) => ({
+    x: i % 15,
+    y: Math.floor(i / 240),
+    z: Math.floor(i / 15) % 16,
+    block: i < 99 ? "oak_log" : "oak_planks",
+  }));
+  const f = setup(128, drawing);
+  for (const used of [32, 31, 25]) {
+    f.w.inventorySummary = filler(used);
+    const reply = await f.run();
+    expect(reply).toContain("整理背包");
+    expect(reply).not.toContain("能帮我");
+  }
+  // Four stacks come in. Two are consumed in time to free output slots.
+  f.w.inventorySummary = filler(24);
+  expect(await f.run()).toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+}, 15000);
+
+it("keeps the drawing resumable if unexpected pickups fill the last output slot", async () => {
+  const f = setup();
+  expect(await f.run()).toContain("能帮我");
+  f.w.inventorySummary = [...filler(35), { name: "oak_log", count: 5 }];
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  expect(await f.run(tools)).toContain("整理背包");
+  expect(tools.active).toBe(true);
+  expect(f.execute).not.toHaveBeenCalled();
+  f.w.inventorySummary = [
+    { name: "oak_log", count: 3 },
+    { name: "oak_planks", count: 8 },
+  ];
+  expect(await f.run(tools)).toBeUndefined();
+});
+
+it("counts complete four-plank outputs, including space in existing stacks", async () => {
+  const f = setup(
+    128,
+    Array.from({ length: 68 }, (_, x) => ({
+      x,
+      y: 0,
+      z: 0,
+      block: x < 3 ? "oak_log" : "oak_planks",
+    })),
+  );
+  f.w.inventorySummary = [
+    ...filler(34),
+    { name: "oak_log", count: 2 },
+    { name: "minecraft:oak_planks", count: 61 },
+  ];
+  expect(await f.run()).toContain("整理背包");
+  // A 60-plank stack can take exactly one four-plank recipe.
+  const ok = setup(
+    128,
+    Array.from({ length: 67 }, (_, x) => ({
+      x,
+      y: 0,
+      z: 0,
+      block: x < 3 ? "oak_log" : "oak_planks",
+    })),
+  );
+  ok.w.inventorySummary = [
+    ...filler(34),
+    { name: "oak_log", count: 2 },
+    { name: "minecraft:oak_planks", count: 60 },
+  ];
+  expect(await ok.run()).toContain("能帮我");
+});
+
+it("rechecks the handoff after the last log arrives and before releasing a ready build", async () => {
+  const f = setup();
+  expect(await f.run()).toContain("能帮我");
+  f.w.inventorySummary = [{ name: "oak_log", count: 5 }];
+  f.w.weather = "thunder";
+  expect(await f.run()).toContain("晴");
+  f.w.weather = "clear";
+  f.w.timeOfDay = 9200;
+  expect(await f.run()).toContain("白天");
+  f.w.timeOfDay = 800;
+  f.w.inventorySummary = [
+    { name: "oak_log", count: 3 },
+    { name: "oak_planks", count: 8 },
+  ];
+  f.w.nearbyHostiles = [{ entityId: 7, kind: "zombie", position: { ...f.w.botPosition, x: 121 } }];
+  expect(await f.run()).toContain("敌对生物");
+  f.w.nearbyHostiles = [];
+  f.approved.mockResolvedValue(false);
+  expect(await f.run()).toContain("停止");
+  f.approved.mockResolvedValue(true);
+  expect(await f.run()).toBeUndefined();
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("checks again just before crafting after the progress notification", async () => {
+  const f = setup();
+  expect(await f.run()).toContain("能帮我");
+  f.w.inventorySummary = [{ name: "oak_log", count: 5 }];
+  f.ctx.safetyContextProvider = async () => {
+    f.w.weather = "rain";
+    return { owner: f.w.ownerPosition!, spawn: f.w.worldSpawn! };
+  };
+  expect(await f.run()).toContain("晴");
+  expect(f.execute).not.toHaveBeenCalled();
+});
