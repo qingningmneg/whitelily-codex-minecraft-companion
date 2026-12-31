@@ -5606,6 +5606,9 @@ export function designDiscussion(
     mirroredAdjustment: pending?.mirror === true,
     floorQuestion: floor?.question,
     connectionFollowUp: !!followUp,
+    // A true statement about the current position can still miss the
+    // owner's question about the constraints on choosing a site.
+    siteQuestion: floatingSite,
     // A complete relation can be re-stated without trusting a bad draft.
     explicitRelation:
       rings?.summary ?? (connection && "singleLine" in connection ? connection.summary : undefined),
@@ -5666,8 +5669,8 @@ export function designDiscussion(
       if (span) return span.summary(en);
       if (floatingSite)
         return en
-          ? "It needs to stay suspended. Which spot do you have in mind?"
-          : "这个物体要保持悬空。你想选哪个位置？";
+          ? "The spot must let it stay suspended. Are there any other location requirements?"
+          : "选的位置要能让它保持悬空。除此之外，还有指定的范围吗？";
       if (suspended) return suspended.summary(en);
       if (paired) return paired.summary(en);
       if (animal)

@@ -123,3 +123,29 @@ it("reads a single explicit English number word", async () => {
   );
   expect(result.reply).toBe(explanation);
 });
+
+it.each(["要放置", "需要摆"])(
+  "explains a planned row after the previous reply used %s",
+  async (verb) => {
+    const { result } = await speak(
+      { kind: "clarify", question: "需要我再解释一下怎样连接吗？" },
+      {},
+      prior.replace("放置", verb),
+    );
+    expect(result.kind).toBe("chat");
+    expect(result.reply).toMatch(/3 个蓝色方块.*排.*蓝色方块下方/u);
+    expect(result.reply).not.toMatch(/连接|施工|已经/u);
+  },
+);
+
+it.each(["不要放置", "不需要摆", "已经放置", "可能要放置"])(
+  "does not treat %s as an agreed plan",
+  async (verb) => {
+    const { result } = await speak(
+      { kind: "clarify", question: "需要我再解释一下怎样连接吗？" },
+      {},
+      prior.replace("放置", verb),
+    );
+    expect(result.reply ?? result.question).not.toMatch(/我的意思.*方块排成一[排列]/u);
+  },
+);

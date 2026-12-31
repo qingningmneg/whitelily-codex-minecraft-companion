@@ -148,7 +148,7 @@ function confirmedDesignLine(source: string, prior: string, en: boolean) {
   if (extra !== undefined || !position || !layout) return;
   if (!["在", "在刚才提到的", "在提到的"].some((s) => position === s + place)) return;
   const unit = shape[1]!;
-  const line = layout.replace(/^(?:做|放置|放|摆)(?:一个)?/u, "").replace(/。$/u, "");
+  const line = layout.replace(/^(?:需要|要)?(?:做|放置|放|摆)(?:一个)?/u, "").replace(/。$/u, "");
   if (
     ![
       "一" + unit + count,
@@ -2104,6 +2104,32 @@ function diagonalCheck(source: string, history: readonly string[], question: str
   )
     return false;
   return parts[2]!.includes(axis) && !/[左右上下]/u.test(question.replace(axis, ""));
+}
+
+// Recover a question mislabeled as chat only when the owner's previous
+// comparison names a single object. A question can ask which part needs
+// space, but cannot introduce a measurement, observation or proposed action.
+function asksWhichPart(source: string, previous: string, reply: string) {
+  if (!/^how much (?:space|room)\s*\??$/iu.test(source.trim())) return false;
+  if (/[?？]|\b(?:not|no|never|or|if|without|whether)\b|n['’]t\b/iu.test(previous)) return false;
+  const terms = new Map([
+    ["bridge", ["桥", "桥梁"]],
+    ["tower", ["塔", "高塔"]],
+    ["arch", ["拱门"]],
+    ["gate", ["大门", "门"]],
+    ["wall", ["墙", "墙壁"]],
+    ["platform", ["平台"]],
+    ["house", ["房子", "房屋"]],
+  ]);
+  const subjects = previous
+    .toLowerCase()
+    .split(/\W+/u)
+    .filter((word) => terms.has(word));
+  if (subjects.length !== 1) return false;
+  const part = /^(?:您|你)是指(.{1,3})的哪一?部分(?:的|要预留|需要预留)?空间[?？]$/u.exec(
+    reply.trim(),
+  );
+  return !!part && terms.get(subjects[0]!)?.includes(part[1]!) === true;
 }
 
 // A small bilingual glossary for checking a translation against its source.
@@ -8518,6 +8544,7 @@ function englishFollowUp(
           stage?: "linkedQuestion" | "acknowledgedPlan",
         ) =>
           (!asksMiddleSelection || (asking && asksMiddleSelection(text))) &&
+          (!discussion?.siteQuestion || !asking || /[?？]$/u.test(text.trim())) &&
           (!repeat || repeat.keeps(text)) &&
           (!rowEvidence || rowEvidence.keeps(text)) &&
           (!sideCorrection || sideCorrection.accepts(text)) &&
@@ -9225,11 +9252,11 @@ function englishFollowUp(
           // A revised question can be mislabeled as chat too. Only
           // reclassify a single design clarification, never a cited
           // layout, task, observation, travel or mixed statement.
+          const spaceQuestion = asksWhichPart(utterance, designHistory.at(-1) ?? "", reply);
           const markedQuestion =
             kind === "chat" &&
             !linked &&
             freeConversation &&
-            designContext &&
             !frame &&
             !asksForView &&
             !travelTarget &&
@@ -9238,7 +9265,8 @@ function englishFollowUp(
             !seeksAdvice &&
             !sightClaim &&
             (candidate.basis === "plan" || candidate.basis === "owner") &&
-            /^(?:您|你)是指[^。！？.!?\n]+吗[?？]$/u.test(reply.trim());
+            (spaceQuestion ||
+              (designContext && /^(?:您|你)是指[^。！？.!?\n]+吗[?？]$/u.test(reply.trim())));
           const asking =
             markedQuestion ||
             (kind === "clarify" &&
@@ -9295,8 +9323,8 @@ function englishFollowUp(
           return praiseReply(input.profile.language === "en");
         const acceptedRevision = correction.success && acceptRevision(correction.data);
         if (acceptedRevision) return acceptedRevision;
-        // Both attempts missed the selection. Use the checked, count-free row question.
-        if (asksMiddleSelection) return missingTarget();
+        // Both attempts missed the selection. Use the checked row or site question.
+        if (asksMiddleSelection || discussion?.siteQuestion) return missingTarget();
         if (
           pointedCheck &&
           correction.success &&
