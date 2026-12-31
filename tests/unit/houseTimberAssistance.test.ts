@@ -1,0 +1,286 @@
+import { expect, it, vi } from "vitest";
+import { ActionExecutor } from "../../src/actions/actionExecutor.js";
+import { HouseStudio } from "../../src/companion/houseStudio.js";
+import { prepareHouseTimber, timberActions } from "../../src/companion/houseTimber.js";
+import { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
+import { TaskController } from "../../src/companion/taskController.js";
+import type { Vec3 } from "../../src/domain/types.js";
+import { TurnToolBudget } from "../../src/mcp/toolBudget.js";
+import { FakeMinecraftPort } from "../../src/minecraft/fakeMinecraftPort.js";
+import { ConfirmationStore } from "../../src/safety/confirmationStore.js";
+import { SafetyEngine } from "../../src/safety/safetyEngine.js";
+import { HARD_TASK_LIMITS, TaskControllerBudget } from "../../src/safety/taskBudget.js";
+
+const site = { x: 100, y: 65, z: 100 };
+const blocks = Array.from({ length: 11 }, (_, x) => ({
+  x,
+  y: 0,
+  z: 0,
+  block: x < 3 ? "oak_log" : "oak_planks",
+}));
+
+function setup(maxToolCalls = 128, drawing = blocks) {
+  const minecraft = new FakeMinecraftPort();
+  const w = minecraft.world;
+  w.botPosition = { x: 100.5, y: 65, z: 110.5 };
+  w.ownerPosition = { ...site, z: 112 };
+  w.worldSpawn = { x: 0, y: 64, z: 0 };
+  w.inventorySummary = [];
+  w.nearbyHostiles = [];
+  let tree = false;
+  const cell = ({ x, y, z }: Vec3) => {
+    if (y < 65) return "dirt";
+    if (tree && x === 99 && z === 110 && y <= 70) return y === 70 ? "oak_leaves" : "oak_log";
+    return "air";
+  };
+  Object.assign(minecraft, {
+    journeyCell: (p: Vec3) => ({
+      name: cell(p),
+      clear: cell(p) === "air",
+      ground: p.y < 65,
+      sky: 15,
+    }),
+    woodenAxeUses: () => ({ remaining: 59 }),
+  });
+  const base = new TaskControllerBudget();
+  const tasks = new TaskController(base);
+  const store = new ConfirmationStore();
+  const executor = new ActionExecutor(
+    minecraft,
+    new SafetyEngine(store, undefined, (lease) => tasks.isLeaseLive(lease)),
+    store,
+    () => "Owner",
+    undefined,
+    tasks,
+  );
+  const task = tasks.start({
+    goal: "从零建房",
+    expectedActions: [...timberActions, "equip_item"],
+    limits: { ...HARD_TASK_LIMITS, maxToolCalls },
+    stopCondition: "完工或停止",
+  });
+  const ctx = {
+    minecraft,
+    taskController: tasks,
+    taskLease: task.lease,
+    budget: new TurnToolBudget(base),
+    executor,
+    ownerUsername: "Owner",
+    worldGeneration: 1,
+    signal: new AbortController().signal,
+    isCurrent: () => true,
+    safetyContextProvider: async () => ({ owner: w.ownerPosition!, spawn: w.worldSpawn! }),
+  };
+  const confirm = vi.fn(async () => "denied" as const);
+  const assistance = {};
+  const approved = vi.fn(async () => true);
+  const run = (woodTools?: HouseWoodTools) =>
+    prepareHouseTimber(
+      ctx,
+      site,
+      drawing,
+      { confirm, assistance, stillApproved: approved, ...(woodTools ? { woodTools } : {}) },
+      async () => {},
+    );
+  const addTree = (persistent: boolean) => {
+    tree = true;
+    vi.spyOn(minecraft, "inspectBlock").mockImplementation(async (position) => ({
+      position,
+      name: cell(position),
+      properties: { persistent, distance: 1, axis: "y" },
+    }));
+  };
+  return {
+    ctx,
+    w,
+    minecraft,
+    run,
+    confirm,
+    approved,
+    addTree,
+    execute: vi.spyOn(executor, "execute"),
+  };
+}
+
+it("asks for the net oak deficit and counts actual deliveries on resume", async () => {
+  const f = setup();
+  const first = await f.run();
+  expect(first).toContain("能帮我");
+  expect(first).toContain("还差 5 根橡木原木");
+  expect(first).toContain("继续建造");
+  f.w.inventorySummary.push({ name: "minecraft:oak_log", count: 2 });
+  const second = await f.run();
+  expect(second).toContain("还差 3 根橡木原木");
+  expect(second).not.toContain("能帮我");
+  f.w.inventorySummary.push({ name: "oak_planks", count: 4 });
+  expect(await f.run()).toContain("还差 2 根橡木原木");
+  f.w.inventorySummary.push({ name: "oak_log", count: 1 }, { name: "oak_planks", count: 4 });
+  expect(await f.run()).toBeUndefined();
+  expect(f.confirm).not.toHaveBeenCalled();
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("asks after the only matching whole stem fails the natural leaf check", async () => {
+  const f = setup();
+  f.addTree(true);
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  vi.spyOn(tools, "ready", "get").mockReturnValue(true);
+  vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+  const reply = await f.run(tools);
+  expect(reply).toContain("整棵");
+  expect(reply).toContain("能帮我");
+  expect(reply).toContain("还差 5 根橡木原木");
+  expect(f.confirm).not.toHaveBeenCalled();
+});
+
+it("respects a declined cut without asking the owner to supply wood", async () => {
+  const f = setup();
+  f.addTree(false);
+  const reply = await f.run();
+  expect(f.confirm).toHaveBeenCalledTimes(1);
+  expect(reply).toContain("已取消");
+  expect(reply).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("keeps danger and task limits separate from material requests", async () => {
+  const f = setup();
+  f.w.nearbyHostiles = [{ entityId: 1, kind: "creeper", position: f.w.botPosition }];
+  const danger = await f.run();
+  expect(danger).toContain("敌对生物");
+  expect(danger).not.toContain("能帮我");
+  const limit = await setup(64).run();
+  expect(limit).toContain("至少 65 次");
+  expect(limit).not.toContain("能帮我");
+});
+
+it("does not ask for a delivery after authorization changes", async () => {
+  const f = setup();
+  f.approved.mockResolvedValue(false);
+  expect(await f.run()).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("does not send the owner to a full inventory or unsafe handoff", async () => {
+  const f = setup();
+  f.w.inventorySummary = Array.from({ length: 36 }, () => ({ name: "dirt", count: 64 }));
+  expect(await f.run()).not.toContain("能帮我");
+  f.w.inventorySummary = [];
+  f.w.weather = "rain";
+  expect(await f.run()).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("tries a smaller whole stem before asking the owner for any outstanding remainder", async () => {
+  const f = setup(128, [...blocks, ...[11, 12].map((x) => ({ x, y: 0, z: 0, block: "oak_log" }))]);
+  f.addTree(false);
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  vi.spyOn(tools, "ready", "get").mockReturnValue(true);
+  vi.spyOn(tools, "remaining", "get").mockReturnValue(59);
+  const reply = await f.run(tools);
+  expect(f.confirm).toHaveBeenCalledTimes(1);
+  expect(reply).toContain("已取消");
+  expect(reply).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("accounts for space left in an existing oak stack", async () => {
+  const f = setup();
+  f.w.inventorySummary = Array.from({ length: 35 }, () => ({ name: "dirt", count: 64 }));
+  f.w.inventorySummary.push({ name: "minecraft:oak_log", count: 2 });
+  const reply = await f.run();
+  expect(reply).toContain("能帮我");
+  expect(reply).toContain("还差 3 根橡木原木");
+});
+
+it("does not spend a partial delivery on axes before the next delivery", async () => {
+  const f = setup(
+    128,
+    blocks.map((b) => ({ ...b, block: "oak_log" })),
+  );
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  expect(await f.run(tools)).toContain("还差 11 根橡木原木");
+  f.w.inventorySummary.push({ name: "oak_log", count: 8 });
+  const partial = await f.run(tools);
+  expect(partial).toContain("还差 3 根橡木原木");
+  expect(partial).not.toContain("能帮我");
+  f.w.inventorySummary.push({ name: "oak_log", count: 3 });
+  expect(await f.run(tools)).toBeUndefined();
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("rechecks the environment after a search", async () => {
+  const f = setup();
+  const observe = vi.spyOn(f.minecraft, "snapshot");
+  f.approved.mockImplementation(async () => {
+    f.w.nearbyHostiles = [{ entityId: 2, kind: "zombie", position: f.w.botPosition }];
+    return true;
+  });
+  const reply = await f.run();
+  expect(observe).toHaveBeenCalled();
+  expect(reply).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+});
+
+it("asks once per reviewed drawing and recomputes the full 700-block house on resume", async () => {
+  const f = setup();
+  const studio = new HouseStudio(
+    async () => {},
+    async () => ({ online: false, references: [], ideas: {} }),
+  );
+  const propose = () =>
+    studio.propose(
+      { style: "starter", width: 15, depth: 16, height: 12 },
+      false,
+      f.w.ownerPosition,
+      ({ y }) => ({ name: y < 65 ? "dirt" : "air", clear: y >= 65, ground: y < 65, sky: 15 }),
+      () => true,
+      true,
+      f.w.worldSpawn,
+      undefined,
+      undefined,
+      () => true,
+    );
+  const approval = {
+    confirm: f.confirm,
+    stillApproved: f.approved,
+    askWorkshop: vi.fn(async () => false),
+  };
+  await propose();
+  expect(studio.authorize(false)).toBe(1);
+  const first = await studio.run(f.ctx, 1, approval);
+  expect(first.status).toBe("stopped");
+  expect(first.reply).toContain("还差 250 根橡木原木");
+  expect(first.reply).toContain("能帮我");
+  expect(studio.authorize(true)).toBe(1);
+  expect((await studio.run(f.ctx, 1, approval)).reply).not.toContain("能帮我");
+  f.w.inventorySummary.push({ name: "oak_log", count: 64 });
+  expect((await studio.run(f.ctx, 1, approval)).reply).toContain("还差 186 根橡木原木");
+  f.w.inventorySummary.push(
+    { name: "oak_log", count: 64 },
+    { name: "oak_log", count: 64 },
+    { name: "oak_log", count: 36 },
+    { name: "oak_planks", count: 2 },
+  );
+  expect((await studio.run(f.ctx, 1, approval)).reply).toContain("还差 21 根橡木原木");
+  expect(approval.askWorkshop).not.toHaveBeenCalled();
+  expect(f.execute).not.toHaveBeenCalled();
+  await studio.reset();
+  f.w.inventorySummary = [];
+  await propose();
+  const next = studio.authorize(false);
+  if (typeof next !== "number") throw new Error(next);
+  expect((await studio.run(f.ctx, next, approval)).reply).toContain("能帮我");
+}, 15000);

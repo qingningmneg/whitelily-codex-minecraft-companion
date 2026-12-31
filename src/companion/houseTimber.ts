@@ -18,6 +18,8 @@ import type { TimberTrail } from "./timberTrail.js";
 
 export const timberActions = [...loggingActions, "craft_item", "place_block"] as const;
 export interface TimberApproval {
+  /** One request per drawing. This is never authorization to act. */
+  assistance?: { requestedLogs?: number };
   askWorkshop?: (
     kind: WorkshopSite,
     at: Vec3,
@@ -304,6 +306,18 @@ export async function prepareHouseTimber(
         if (kit && (!kit.isCurrent() || !kit.active))
           return "工作台授权失效或上次操作尚未核实，停止备料。";
         const shelter = approval.shelter;
+        const requested = approval.assistance?.requestedLogs;
+        if (
+          requested !== undefined &&
+          plan.gatherOakLogs < requested &&
+          ((kit && !kit.ready) || (shelter && !shelter.ready))
+        ) {
+          // Keep partial deliveries for the house. Do not divert them into
+          // the optional tools or temporary shelter during a split handoff.
+          return (
+            "正屋还差 " + plan.gatherOakLogs + " 根橡木原木。已留好现有材料，补齐后说“继续建造”。"
+          );
+        }
         // A new segment renews remaining quota, but cannot raise a lower
         // user limit. Check the whole workshop before gathering any wood.
         if (kit && shelter && (!kit.ready || !shelter.ready)) {
@@ -401,6 +415,7 @@ export async function prepareHouseTimber(
             ...(approval.trail ? { trail: approval.trail } : {}),
             ...(approval.onTimberDrop ? { onTimberDrop: approval.onTimberDrop } : {}),
             ...(kit?.ready ? { woodTools: kit, timberGoal: plan.gatherOakLogs } : {}),
+            ...(approval.assistance && kit?.ready ? { gatherBeforeAsking: true as const } : {}),
             ...(kit && !kit.ready && logs > 0 ? { preferWorkshop: true } : {}),
             ...(approval.night &&
             kit?.ready &&
@@ -422,9 +437,53 @@ export async function prepareHouseTimber(
         // A late drop can change the count before this draft reaches the owner.
         if (result.status === "stopped" && result.pickupPending)
           return result.reply + "继续备料前我会重新核对库存和缺口。";
+        if (result.timberExhausted && (!(await approval.stillApproved()) || !live()))
+          return stopped;
         const after = await observe();
         if (!live()) return stopped;
         if (result.status !== "completed") {
+          if (result.timberExhausted) {
+            // A pause, refusal, missed pickup or unsafe route is not a supply request.
+            // Count only the unfinished house. A fully supplied resume does not
+            // need to start an optional logging workshop or make new axes.
+            const { plan: remaining, world: current } = after;
+            if (remaining.blocked)
+              return describeHouseObstacle(remaining.blocked, remaining.blockedName);
+            const pause = harvestPause(after, 0);
+            if (pause) return pause;
+            if (!remaining.gatherOakLogs)
+              return "重新核对后，正屋所需的原木已经够了。说“继续建造”后我会复查现场。";
+            const reason = result.reportedShortage
+              ? "没找到能整棵采伐、恰好补齐的安全组合。"
+              : result.reply;
+            const need = remaining.gatherOakLogs;
+            const message =
+              reason + "背包现有 " + after.logs + " 根橡木原木，正屋还差 " + need + " 根橡木原木。";
+            if (
+              current.weather !== "clear" ||
+              !(current.timeOfDay >= 0 && current.timeOfDay < 9200)
+            )
+              return message + "等白天天气晴好再说“继续建造”，我会重新找树。";
+            const capacity = current.inventorySummary.reduce(
+              (space, item) =>
+                space +
+                (item.name.replace(/^minecraft:/u, "") === "oak_log" &&
+                Number.isSafeInteger(item.count) &&
+                item.count > 0 &&
+                item.count <= 64
+                  ? 64 - item.count
+                  : 0),
+              Math.max(0, 36 - current.inventorySummary.length) * 64,
+            );
+            if (need > capacity) return message + "背包空位不够，先整理背包再说“继续建造”。";
+            if (approval.assistance?.requestedLogs !== undefined)
+              return message + "进度已保留，说“继续建造”后我会再查背包和附近的树。";
+            if (approval.assistance) approval.assistance.requestedLogs = need;
+            return (
+              message +
+              "能帮我补一下吗？在我身边按 Q 丢给我，等我捡到后说“继续建造”。我会先核对背包。"
+            );
+          }
           const shortage = after.plan.gatherOakLogs + extra;
           return (
             (result.approachLimited || result.approachLimitedWithHazard

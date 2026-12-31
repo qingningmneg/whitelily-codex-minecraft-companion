@@ -51,6 +51,7 @@ type Idea = {
   origin: Vec3 | undefined;
   expires: number;
   timber: boolean;
+  timberAssistance: NonNullable<TimberApproval["assistance"]>;
   workshop?: {
     current: () => boolean;
     sameSession: () => boolean;
@@ -546,6 +547,7 @@ export class HouseStudio {
       spec,
       expires: view.expiresAt,
       timber,
+      timberAssistance: {},
       ...(marker && { marker }),
       ...(anchor && { anchor }),
       ...(locationIssue && { locationIssue }),
@@ -764,14 +766,15 @@ export class HouseStudio {
                 { ...ctx, signal, isCurrent: live },
                 d.origin,
                 d.view.blocks,
-                workshop
-                  ? {
-                      ...approval,
-                      woodTools: workshop.woodTools,
-                      shelter: workshop.shelter,
-                      night: workshop.night,
-                    }
-                  : approval,
+                {
+                  ...approval,
+                  assistance: d.timberAssistance,
+                  ...(workshop && {
+                    woodTools: workshop.woodTools,
+                    shelter: workshop.shelter,
+                    night: workshop.night,
+                  }),
+                },
                 async (note) => {
                   if (!live()) throw Error("stale design");
                   d.view.note = location + note;

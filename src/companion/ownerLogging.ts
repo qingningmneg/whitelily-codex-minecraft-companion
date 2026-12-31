@@ -310,6 +310,8 @@ export async function runOwnerLogging(
     trail?: TimberTrail;
     onTimberDrop?: (event: Record<string, unknown>) => void;
     timberGoal?: number;
+    /** Only a house that can request supplies may accept a smaller whole-tree total. */
+    gatherBeforeAsking?: true;
     preferWorkshop?: boolean;
     preferTimberRoot?: (
       w: WorldSnapshot,
@@ -330,6 +332,8 @@ export async function runOwnerLogging(
 ): Promise<{
   status: "completed" | "stopped";
   reply: string;
+  /** Set only after a house timber search has run out of suitable stems. */
+  timberExhausted?: true;
   reportedShortage?: number;
   approachLimited?: true;
   /** A rejected candidate must not trigger ordinary resume advice. */
@@ -1199,8 +1203,31 @@ export async function runOwnerLogging(
             available = available.filter((other) => !tried.has(other) && eligible(other, true));
           }
           // A speculative remainder must not revive a failed combination.
-          if (!tried.size && (radius === 80 || radius === 31))
-            yield* available.filter((t) => eligible(t)).slice(0, 12);
+          if (radius === 80 || radius === 31) {
+            if (ctx.gatherBeforeAsking && !routeOverBudget && !nearestBlock) {
+              // Exact totals failed. Maximize the amount we can gather without
+              // exceeding the outstanding need. A hint still goes through the
+              // ordinary route, natural crown, tool, safety and consent checks.
+              const options = available.filter((t) => !tried.has(t) && t.height <= goal);
+              for (let attempt = 0; attempt < 12 && options.length; attempt++) {
+                const first = new Map<number, Stem>();
+                for (const tree of options) {
+                  if (!eligible(tree, true)) continue;
+                  for (let n = goal; n >= tree.height; n--) {
+                    const start = n === tree.height ? tree : first.get(n - tree.height);
+                    if (start && !first.has(n)) first.set(n, start);
+                  }
+                }
+                const best = first.get(Math.max(0, ...first.keys()));
+                if (!best || routeOverBudget || nearestBlock) break;
+                options.splice(options.indexOf(best), 1);
+                yield best;
+                rejectedCombination = goal;
+              }
+            } else if (!tried.size) {
+              yield* available.filter((t) => eligible(t)).slice(0, 12);
+            }
+          }
         } else {
           const preferred = candidates.filter((t) => eligible(t));
           if (ctx.preferWorkshop) {
@@ -1909,12 +1936,14 @@ export async function runOwnerLogging(
             rejectedCombination +
             " 根橡木原木。复核后没找到能整棵砍下、恰好补齐的安全组合。",
         ),
+        timberExhausted: true,
         reportedShortage: rejectedCombination,
       };
     if (site)
-      return stopped(
-        "工地周围 " + site.radius + " 格内已加载的地形中，没找到能安全采集的天然橡树。",
-      );
+      return {
+        ...stopped("工地周围 " + site.radius + " 格内已加载的地形中，没找到能安全采集的天然橡树。"),
+        timberExhausted: true,
+      };
     return stopped(none);
   } catch (error) {
     const pending = picked < removed;
