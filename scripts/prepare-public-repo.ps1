@@ -24,6 +24,12 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "git init failed." }
     & git config core.autocrlf false
     if ($LASTEXITCODE -ne 0) { throw "git config failed." }
+    # The export may sit below a deep temporary directory. Scope this
+    # setting to the new repository and leave the caller's Git settings alone.
+    if ($env:OS -eq "Windows_NT") {
+      & git config --local core.longpaths true
+      if ($LASTEXITCODE -ne 0) { throw "Could not enable long paths in the exported repository." }
+    }
     & git add -f -- .
     if ($LASTEXITCODE -ne 0) { throw "git add failed." }
     & (Join-Path $candidate "scripts\release-check.ps1") -ScanOnly -OwnerConfigPath $sourceOwnerConfig

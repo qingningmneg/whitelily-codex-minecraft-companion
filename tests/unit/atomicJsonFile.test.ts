@@ -31,7 +31,12 @@ async function fixture() {
   const rootDirectory = await mkdtemp(join(tmpdir(), "whitelily-atomic-json-"));
   cleanups.push(() => rm(rootDirectory, { recursive: true, force: true }));
   const path = join(rootDirectory, "settings.json");
-  return { rootDirectory, path };
+  const firstTempPath = resolve(rootDirectory, `.settings.json.${fixtureId(1)}.tmp`);
+  return { rootDirectory, path, firstTempPath };
+}
+
+function fixtureId(sequence: number) {
+  return `00000000-0000-4000-8000-${String(sequence).padStart(12, "0")}`;
 }
 
 function createFile(
@@ -46,7 +51,7 @@ function createFile(
     rootDirectory,
     validate: (value) => valueSchema.parse(value),
     io,
-    randomId: () => `00000000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`,
+    randomId: () => fixtureId(++sequence),
     ...(beforeBoundary === undefined ? {} : { beforeBoundary }),
   } as AtomicJsonFileOptions<z.infer<typeof valueSchema>> & {
     beforeBoundary?: (context: AtomicJsonBoundaryContext) => void | Promise<void>;
@@ -173,7 +178,7 @@ describe("AtomicJsonFile", () => {
   });
 
   it("checks create authority after the final asynchronous path inspection and before link", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     let current = true;
     let linked = false;
     let guardCalls = 0;
@@ -181,7 +186,7 @@ describe("AtomicJsonFile", () => {
       ...nodeAtomicJsonFileIo,
       realpath: async (candidate) => {
         const result = await nodeAtomicJsonFileIo.realpath(candidate);
-        if (candidate.endsWith(".tmp")) current = false;
+        if (candidate === firstTempPath) current = false;
         return result;
       },
       link: async (source, destination) => {
@@ -748,12 +753,12 @@ describe("AtomicJsonFile", () => {
   });
 
   it("cleans the created temp after the first pathname identity verification fails", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     let failed = false;
     const io: AtomicJsonFileIo = {
       ...nodeAtomicJsonFileIo,
       lstat: async (candidate) => {
-        if (!failed && candidate.endsWith(".tmp")) {
+        if (!failed && candidate === firstTempPath) {
           failed = true;
           throw new Error("injected first pathname verification failure");
         }
@@ -794,13 +799,13 @@ describe("AtomicJsonFile", () => {
   });
 
   it("does not delete an unrelated temp-path replacement after pathname verification fails", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     const unrelated = '{"unrelated":"pathname-replacement"}\n';
     let replacementPath: string | undefined;
     const io: AtomicJsonFileIo = {
       ...nodeAtomicJsonFileIo,
       lstat: async (candidate) => {
-        if (replacementPath === undefined && candidate.endsWith(".tmp")) {
+        if (replacementPath === undefined && candidate === firstTempPath) {
           replacementPath = candidate;
           await rm(candidate);
           await writeFile(candidate, unrelated, "utf8");
@@ -818,12 +823,12 @@ describe("AtomicJsonFile", () => {
   });
 
   it("cleans the original temp when final closed-path verification fails", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     let tempLookups = 0;
     const io: AtomicJsonFileIo = {
       ...nodeAtomicJsonFileIo,
       lstat: async (candidate) => {
-        if (candidate.endsWith(".tmp")) {
+        if (candidate === firstTempPath) {
           tempLookups += 1;
           if (tempLookups === 2) {
             throw new Error("injected final closed temp verification failure");
@@ -840,14 +845,14 @@ describe("AtomicJsonFile", () => {
   });
 
   it("preserves an unrelated temp replacement when final closed-path verification fails", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     const unrelated = '{"unrelated":"final-closed-replacement"}\n';
     let replacementPath: string | undefined;
     let tempLookups = 0;
     const io: AtomicJsonFileIo = {
       ...nodeAtomicJsonFileIo,
       lstat: async (candidate) => {
-        if (candidate.endsWith(".tmp")) {
+        if (candidate === firstTempPath) {
           tempLookups += 1;
           if (tempLookups === 2) {
             replacementPath = candidate;
@@ -868,13 +873,13 @@ describe("AtomicJsonFile", () => {
   });
 
   it("keeps the final verification error when identity-safe cleanup also fails", async () => {
-    const { rootDirectory, path } = await fixture();
+    const { rootDirectory, path, firstTempPath } = await fixture();
     let tempLookups = 0;
     let cleanupAttempted = false;
     const io: AtomicJsonFileIo = {
       ...nodeAtomicJsonFileIo,
       lstat: async (candidate) => {
-        if (candidate.endsWith(".tmp")) {
+        if (candidate === firstTempPath) {
           tempLookups += 1;
           if (tempLookups === 2) {
             throw new Error("injected final verification priority failure");
@@ -883,7 +888,7 @@ describe("AtomicJsonFile", () => {
         return nodeAtomicJsonFileIo.lstat(candidate);
       },
       rm: async (candidate) => {
-        if (candidate.endsWith(".tmp")) {
+        if (candidate === firstTempPath) {
           cleanupAttempted = true;
           throw new Error("injected cleanup failure");
         }
