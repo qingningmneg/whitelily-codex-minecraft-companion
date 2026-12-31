@@ -66,6 +66,60 @@ export function singleDesignBlock(source: string) {
   return { colour, relation: words.slice(4).join(" ") };
 }
 
+// An unanswered "below which block?" breaks the chain of references. The
+// next turn can still name a new block and a side, but not the landmark.
+export function sideAfterOpenHeight(
+  source: string,
+  prior: string,
+  question: string,
+  english: boolean,
+) {
+  if (
+    !/^(?:and |then )?(?:underneath|below|above|beneath)[.!]?$/iu.test(prior.trim()) ||
+    !/^(?:(?:你|您)(?:指的是|说的是|是指))?哪一?(?:块(?:方块)?|个方块)的?(?:正)?[上下](?:面|方)[？?]$|^(?:which block (?:should it go )?(?:under|below|above)|(?:under|below|above) which block)\?$/iu.test(
+      question.trim(),
+    )
+  )
+    return;
+  const added = singleDesignBlock(source);
+  if (!added) return;
+  const side = /^(?:to the )?(left|right) of (?:that|this|it)(?: one)?$/u.exec(added.relation)?.[1];
+  if (!side) return;
+  const { en, zh } = added.colour;
+  const direction = side === "left" ? "左侧" : "右侧";
+  const opposite = side === "left" ? /右|\bright\b/iu : /左|\bleft\b/iu;
+  const openEnglish = new RegExp(
+    "\\b(?:which block should (?:the )?(?:new )?" +
+      en +
+      " block go (?:to the )?" +
+      side +
+      " of|(?:new )?" +
+      en +
+      " block (?:go |be placed )(?:to the )?" +
+      side +
+      " of which block)\\?",
+    "iu",
+  );
+  const openChinese = new RegExp(
+    zh + "方块(?:应该|要|应当)?(?:摆|放|摆放)在哪一?块(?:方块)?的?" + direction + "[？?]$",
+    "u",
+  );
+  return {
+    guide: "上次没确定参照块。保留新" + zh + "方块和" + direction + "，只问以哪一块为参照。",
+    question: english
+      ? "In the design, which block should the new " + en + " block go to the " + side + " of?"
+      : "方案里，新的" + zh + "方块要放在哪一块" + direction + "？",
+    keeps(line: string) {
+      return (
+        /[？?]$/u.test(line) &&
+        sameDesignColours(source, line) &&
+        !opposite.test(line) &&
+        (openChinese.test(line) || openEnglish.test(line))
+      );
+    },
+  };
+}
+
 // Resolve the two roles only for two adjacent singular suggestions from the
 // owner. No proposed position is an observation of a block in the world.
 export function sameColourSide(message: string, previous: string | undefined) {
@@ -1054,25 +1108,52 @@ export function placementReference(source: string, history: readonly string[]) {
   const perspective =
     /视角|朝向|面朝|面向|观察方向|站位|\b(?:perspective|viewpoint|facing|orientation|direction|view)\b/iu;
   const location =
-    /地标|坐标|附近|旁边|位置|哪一处|\b(?:landmark|location|coordinates|nearby|next to|where)\b/iu;
+    /(?:地标|坐标|在哪里|在哪儿|哪一处|\b(?:where|which landmark|what landmark|coordinates)\b)[^。.!！?？]*[?？]/iu;
+  const walk = new RegExp(
+    "(?:走到|前往)(?:原来的|那块|原来那块)?" +
+      base +
+      "|\\b(?:walk|go|move) to (?:the |that |this )?(?:original )?" +
+      reference +
+      " block\\b",
+    "iu",
+  );
+  const afterWalk = new RegExp(
+    piece +
+      "放在" +
+      (player ? "你身后" : "它后方") +
+      "|\\b" +
+      subject +
+      " block behind " +
+      (player ? "you" : "it") +
+      "\\b",
+    "iu",
+  );
   const note = report
     ? "玩家在自查自己描述的摆法 " +
       phrase +
       "。不要判断谁放错。建议双方先统一朝向，再核对原方块后方，不能把自述说成你动过手。"
-    : "区分走到的地标与新放的对象。原文摆法为" +
+    : "主人要先走到原来的" +
+      base +
+      "旁，再按以下关系摆放。先问原方块附近的地标，不承诺行动。" +
       phrase +
-      "。实物还没定位。保留关系，只问" +
-      (player || sideKnown
-        ? "原地标附近有什么可辨认的标志。"
-        : "按谁的视角判断后方，或原地标附近有什么标志。");
+      (player || sideKnown ? "。" : "。还需确认按谁的视角判断后方。");
   const keeps = (s: string) => {
     // A unit immediately quantifying the new block is not an offset.
     const rest = s.replace(new RegExp("\\b(?:one|1) (?=" + subject + " block\\b)", "iu"), "");
-    if (
-      !relationship.test(s) ||
-      !(sameDesignColours(text, s) || (player && sameDesignColours(subject, s)))
-    )
-      return false;
+    if (!sameDesignColours(text, s)) return false;
+    if (report) {
+      if (!relationship.test(s)) return false;
+    } else {
+      const destination = walk.exec(s);
+      if (
+        !destination ||
+        !location.test(s) ||
+        /我(?:会|将|这就|马上|现在就)|\bi(?: will|['’]ll| am going to)\b/iu.test(s)
+      )
+        return false;
+      const rest = s.slice(destination.index + destination[0].length);
+      if (!relationship.test(rest) && !afterWalk.test(rest)) return false;
+    }
     if (
       /指代不清|不能改为|只确认|我(?:已经?|刚刚|刚)?(?:把|放|摆|移|走|过去|去了|到了|动了)|我(?:看[到见]|发现|确认了)|你(?:一定|肯定|确实)?放(?:错|反)|\bi (?:see|saw|placed|moved|put)|\byou (?:misplaced|did it wrong)/iu.test(
         s,
@@ -1098,12 +1179,12 @@ export function placementReference(source: string, history: readonly string[]) {
         perspective.test(s) &&
         /核对|对照|统一|比较|对齐|检查|相同|一致|同一|\b(?:check|compare|align|same)\b/iu.test(s)
       );
-    return /[?？]/u.test(s) && (location.test(s) || (!sideKnown && perspective.test(s)));
+    return /[?？]/u.test(s) && (sideKnown || perspective.test(s));
   };
   return {
     note,
     keeps,
-    fallback(en: boolean, landmark = false) {
+    fallback(en: boolean, askCoordinates = false) {
       const origin = "the original " + reference + " block";
       const relation = subject + " block behind " + (player ? "you" : origin);
       if (report)
@@ -1115,16 +1196,32 @@ export function placementReference(source: string, history: readonly string[]) {
               "."
             : "我还没核实现场。先统一朝向，再核对" + piece + "是否在原来那块" + base + "后方。",
         };
+      const askView = !player && !sideKnown;
+      const place = askCoordinates
+        ? "What are the original block's coordinates"
+        : "What landmark is near the original block";
+      const where = askCoordinates ? "原来那块的坐标是多少" : "原来那块附近有什么地标";
       return {
         kind: "clarify",
-        question:
-          player || sideKnown || landmark
-            ? en
-              ? "For the " + relation + ", what landmark is near " + origin + "?"
-              : "我还没核实现场。按你说的，" + phrase + "。原来的" + base + "附近有什么地标？"
-            : en
-              ? "For the " + relation + ", whose viewpoint defines the back?"
-              : phrase + "，这里的后方按谁的视角判断？",
+        question: en
+          ? "You want me to walk to " +
+            origin +
+            ", then place a new " +
+            subject +
+            " block behind " +
+            (player ? "you" : "it") +
+            ". " +
+            place +
+            (askView ? ", and whose view defines the back?" : "?")
+          : "你想让我先走到原来的" +
+            base +
+            "旁，再把新的" +
+            piece +
+            "放在" +
+            (player ? "你身后" : "它后方") +
+            "。" +
+            where +
+            (askView ? "，后方按谁的视角算？" : "？"),
       };
     },
   };

@@ -6,6 +6,7 @@ import {
   blockMention,
   singleDesignBlock,
   sameColourSide,
+  sideAfterOpenHeight,
   blockColours,
   blockWording,
   connectionSide,
@@ -6605,8 +6606,8 @@ function englishFollowUp(
     const en = input.profile.language === "en";
     if (supplyGap) return chat(supplyGap.gap);
     if (placement && !proposalText) {
-      for (const landmark of [false, true]) {
-        const fallback = placement.fallback(en, landmark);
+      for (const askCoordinates of [false, true]) {
+        const fallback = placement.fallback(en, askCoordinates);
         const line = fallback.reply ?? fallback.question;
         if (
           publicSpeech.safeParse(line).success &&
@@ -7506,7 +7507,7 @@ function englishFollowUp(
       ? delegatedEdge(utterance, recent)
       : undefined;
   const adjacent = recent.at(-2);
-  const designClarification =
+  const canClarifyDesign =
     freeConversation &&
     context.speaker === "owner" &&
     last?.role === "companion" &&
@@ -7517,7 +7518,18 @@ function englishFollowUp(
     !asksForView &&
     !checkStep &&
     !proposalText &&
-    !missingStock.length
+    !missingStock.length;
+  const openSide =
+    canClarifyDesign &&
+    allowLayout &&
+    designContext &&
+    lastQuestion &&
+    recent.at(-3)?.role === "companion"
+      ? sideAfterOpenHeight(utterance, adjacent.text, lastQuestion, input.profile.language === "en")
+      : undefined;
+  const designClarification =
+    openSide ??
+    (canClarifyDesign
       ? designAnswer(
           utterance,
           adjacent.text,
@@ -7527,7 +7539,7 @@ function englishFollowUp(
               /方块|\bblocks?\b/iu.test(designHistory.at(-2) ?? "")),
           input.profile.language === "en",
         )
-      : undefined;
+      : undefined);
   // A merged message is split into adjacent owner lines. Its final line
   // alone cannot prove a positive placement ("do not" may precede it).
   const repeat =
@@ -10200,6 +10212,9 @@ function englishFollowUp(
       })
       .safeParse(proposal);
     if (unavailable.success) {
+      // A colour or an unresolved pronoun cannot locate a safe walk target.
+      if (placement) return missingTarget();
+      if (openSide) return JSON.stringify({ kind: "clarify", question: openSide.question });
       const actions = unavailable.data.task.allowedActions;
       const missing = placementMaterialQuestion(input, actions);
       if (missing) return JSON.stringify({ kind: "clarify", question: missing });
