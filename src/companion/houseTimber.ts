@@ -95,6 +95,7 @@ export async function prepareHouseTimber(
   blocks: readonly HouseVoxel[],
   approval: TimberApproval,
   progress: (message: string) => Promise<void>,
+  onSiteCheck?: (built: number, missingLogs: number) => void,
 ): Promise<string | undefined> {
   const { taskController: tasks, taskLease, minecraft: mc, budget, executor } = ctx;
   const live = () => ctx.isCurrent() && !ctx.signal.aborted && tasks.isLeaseLive(taskLease);
@@ -126,9 +127,12 @@ export async function prepareHouseTimber(
         (n, s) => n + (s.name.replace(/^minecraft:/u, "") === name ? s.count : 0),
         0,
       );
+    const plan = planHouseMaterials(blocks, w.inventorySummary, origin, read);
+    // A blocked or unreadable site is not proof that previous work disappeared.
+    if (onSiteCheck && !plan.blocked && live()) onSiteCheck(plan.built, plan.gatherOakLogs);
     return {
       world: w,
-      plan: planHouseMaterials(blocks, w.inventorySummary, origin, read),
+      plan,
       logs: stock("oak_log"),
       planks: stock("oak_planks"),
     };
@@ -185,14 +189,51 @@ export async function prepareHouseTimber(
       approval.shelter.active
     );
   const roomNotice = "背包放不下原木和合成的木板，先整理背包再说“继续建造”。";
+  const roomForBoards = ({ world, plan }: Reading) => {
+    const missing = plan.missing.oak_planks ?? 0;
+    // When gathering is over, enough unused slots for the entire output
+    // prove capacity even without crediting merges or consumed input slots.
+    if (
+      approval.assistance?.requestedLogs === undefined &&
+      36 - world.inventorySummary.length >= Math.ceil(missing / 64) &&
+      world.inventorySummary.every(
+        ({ count }) => Number.isSafeInteger(count) && count >= 0 && count <= 64,
+      )
+    )
+      return true;
+    return hasTimberRoom(world.inventorySummary, 0, missing);
+  };
   const handoffPause = (reading: Reading) => {
-    const { world, plan } = reading;
+    const { world } = reading;
     const pause = harvestPause(reading, 0);
     if (pause) return pause;
     if (world.weather !== "clear" || !(world.timeOfDay >= 0 && world.timeOfDay < 9200))
       return "已保留图纸和材料。等白天天气晴好再说“继续建造”，我会重新检查现场。";
-    if (!hasTimberRoom(world.inventorySummary, 0, plan.missing.oak_planks ?? 0)) return roomNotice;
+    if (!reading.plan.gatherOakLogs && !roomForBoards(reading)) return roomNotice;
   };
+  // Re-evaluate this after asynchronous progress updates too. A final
+  // conversion at dusk could otherwise consume the ten logs needed tonight.
+  function stockedNight({ logs, plan, world }: Reading) {
+    if (
+      logs < 10 ||
+      plan.built !== 0 ||
+      plan.gatherOakLogs !== 0 ||
+      world.timeOfDay < 9200 ||
+      !approval.night ||
+      !approval.woodTools?.ready ||
+      !approval.shelter?.ready
+    )
+      return;
+    if (!approval.woodTools.isCurrent() || !approval.woodTools.active)
+      return "工作台授权失效或上次操作尚未核实，停止备料。";
+    return approval.night.plan(ctx, world, timberSite, 0).then((night) => {
+      if (!live()) return stopped;
+      return (
+        night ??
+        "原木已经采齐，但天快黑了，附近没找到合适的过夜地点。暂不制板或施工，等天亮后再说“继续建造”。"
+      );
+    });
+  }
   const canAdvance = ({ world, plan, logs, planks }: Reading) =>
     workshopReady() &&
     !plan.blocked &&
@@ -210,8 +251,12 @@ export async function prepareHouseTimber(
       ({ name, count }) => name && Number.isSafeInteger(count) && count > 0 && count <= 64,
     ) &&
     !harvestPause({ world, plan, logs, planks }, 0);
-  async function craftBatch({ world, plan, logs, planks }: Reading, advance = false) {
+  async function craftBatch(reading: Reading, advance = false) {
+    const { world, plan, logs, planks } = reading;
     const count = plan.craftOakPlanks;
+    // A full bag is recoverable before the first click. Never start a partial
+    // conversion that would freeze this drawing on an unavailable output slot.
+    if (!advance && !roomForBoards(reading)) return roomNotice;
     await progress(
       "预留 " + plan.reserveOakLogs + " 根梁柱原木，正在合成 " + count + " 块橡木板。",
     );
@@ -238,22 +283,37 @@ export async function prepareHouseTimber(
         fresh.world.ownerPosition?.z !== world.ownerPosition?.z
       )
         return stopped;
-    }
-    if (!advance && approval.assistance?.requestedLogs !== undefined) {
+    } else {
+      // The progress notification and safety query can both yield to pickups,
+      // a changing site or a revoked approval, even without an owner handoff.
       if (!(await approval.stillApproved()) || !live()) return stopped;
       const fresh = await observe();
+      if (!live()) return stopped;
+      if (fresh.plan.blocked)
+        return describeHouseObstacle(fresh.plan.blocked, fresh.plan.blockedName);
+      const night = stockedNight(fresh);
+      if (night) return night;
+      const pause =
+        approval.assistance?.requestedLogs !== undefined
+          ? handoffPause(fresh)
+          : harvestPause(fresh, 0);
+      if (pause) return pause;
+      if (fresh.plan.gatherOakLogs)
+        return (
+          "备料期间材料有变化，正屋还差 " +
+          fresh.plan.gatherOakLogs +
+          " 根橡木原木。已保留梁柱用料，说“继续建造”后我会重新核对并优先自采。"
+        );
       if (
-        !live() ||
-        fresh.plan.blocked ||
-        fresh.plan.gatherOakLogs ||
         fresh.logs !== logs ||
         fresh.planks !== planks ||
+        fresh.plan.built !== plan.built ||
         fresh.plan.craftOakPlanks !== count ||
         fresh.plan.reserveOakLogs !== plan.reserveOakLogs
       )
-        return stopped;
-      const pause = handoffPause(fresh);
-      if (pause) return pause;
+        return "现场或背包数量有变化，未继续制板。说“继续建造”后我会按原图纸重新计算。";
+      if (approval.assistance?.requestedLogs === undefined && !roomForBoards(fresh))
+        return roomNotice;
     }
     if (!live() || budget.snapshot().active || executor.isBusy()) return stopped;
     const lease = budget.begin(taskLease, { allowedActions: ["craft_item"] });
@@ -348,24 +408,8 @@ export async function prepareHouseTimber(
       // Keep the last harvest safe across delayed pickups and a fresh
       // "continue" after an unsuccessful survey. Both workshop milestones
       // belong to this draft. A stocked draft without them is unaffected.
-      if (
-        logs >= 10 &&
-        plan.built === 0 &&
-        plan.gatherOakLogs === 0 &&
-        world.timeOfDay >= 9200 &&
-        approval.night &&
-        approval.woodTools?.ready &&
-        approval.shelter?.ready
-      ) {
-        if (!approval.woodTools.isCurrent() || !approval.woodTools.active)
-          return "工作台授权失效或上次操作尚未核实，停止备料。";
-        const night = await approval.night.plan(ctx, world, timberSite, 0);
-        if (!live()) return stopped;
-        return (
-          night ??
-          "原木已经采齐，但天快黑了，附近没找到合适的过夜地点。暂不制板或施工，等天亮后再说“继续建造”。"
-        );
-      }
+      const night = stockedNight(reading);
+      if (night) return await night;
       if (approval.assistance?.requestedLogs !== undefined && !plan.gatherOakLogs) {
         if (!(await approval.stillApproved()) || !live()) return stopped;
         const pause = handoffPause(reading);

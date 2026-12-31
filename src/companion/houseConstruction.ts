@@ -16,6 +16,7 @@ import {
 } from "../resources/explorationRoute.js";
 import { defaultSafetyLimits, type SafetyContext } from "../safety/safetyEngine.js";
 import type { HouseVoxel } from "./houseDesign.js";
+import { planHouseMaterials } from "./houseMaterials.js";
 import { around, dryStand, planJourney, up, type Terrain } from "./journeyRoute.js";
 import { publicItemLabel } from "./publicQueryReport.js";
 import type { ScoutContext } from "./resourceExploration.js";
@@ -30,6 +31,7 @@ type Result = {
   reply: string;
   built: number;
   verifiedZero?: true;
+  missingLogs?: number;
 };
 
 const materials = new Set([
@@ -592,6 +594,7 @@ export function approach(
   fitsWalk: (route: Vec3[]) => boolean,
   stand?: Vec3,
   ordinary = true,
+  floorY = start.y,
 ): Vec3[] | undefined {
   const cached = new Map<string, ReturnType<Terrain>>();
   const read: Terrain = (p) => {
@@ -650,15 +653,61 @@ export function approach(
   if (end.y !== start.y) return best;
   const dx = end.x - best.at(-2)!.x;
   const dz = end.z - best.at(-2)!.z;
-  const next = { x: end.x + dx, y: end.y, z: end.z + dz };
-  if (!seen.has(key(next)) || visited.has(key(next)) || sameCell(start, next)) return best;
-  const longer = [...best, next];
-  if (constructionLeg(longer).length !== longer.length || !fitsWalk(longer)) return best;
   const feet = (p: Vec3, short: number) => ({
     x: p.x + 0.5 - dx * short,
     y: p.y,
     z: p.z + 0.5 - dz * short,
   });
+  // A straight walk can reach beyond the local BFS scoring window. For
+  // ordinary ground work only, prefer a strict superset of the old clicks
+  // at both landing offsets. Extra distance is still charged in full.
+  if (
+    ordinary &&
+    end.y === floorY &&
+    best.length < 9 &&
+    work.every(
+      ({ target, support }) =>
+        !target.closeFrom &&
+        target.position.y === end.y &&
+        support.y === end.y - 1 &&
+        (target.block === "oak_planks" || target.block === "oak_log"),
+    )
+  ) {
+    const original = work.filter((w) => reachable(read, feet(end, 0), w));
+    if (original.length < work.length) {
+      const extension = [...best];
+      let improved: Vec3[] | undefined;
+      let coverage = original.length;
+      while (extension.length < 9) {
+        const last = extension.at(-1)!;
+        const cell = { ...last, x: last.x + dx, z: last.z + dz };
+        if (
+          visited.has(key(cell)) ||
+          intersects(cell, owner) ||
+          !dryStand(read, cell) ||
+          work.some((w) => sameCell(w.target.position, cell))
+        )
+          break;
+        extension.push(cell);
+        if (constructionLeg(extension).length !== extension.length || !fitsWalk(extension)) break;
+        const center = feet(cell, 0),
+          short = feet(cell, 0.2);
+        const robust = (w: Work) => reachable(read, center, w) && reachable(read, short, w);
+        if (!original.every(robust)) continue;
+        const count = work.filter(robust).length;
+        if (count > coverage) {
+          coverage = count;
+          improved = [...extension];
+          if (coverage === work.length) break;
+        }
+      }
+      if (improved) return improved;
+    }
+  }
+  const next = { x: end.x + dx, y: end.y, z: end.z + dz };
+  if (!seen.has(key(next)) || visited.has(key(next)) || sameCell(start, next)) return best;
+  const longer = [...best, next];
+  if (constructionLeg(longer).length !== longer.length || !fitsWalk(longer)) return best;
   for (const job of work) {
     if (!reachable(read, feet(end, 0), job)) continue;
     if (
@@ -741,7 +790,7 @@ export async function runHouseConstruction(
   origin: Vec3,
   blocks: readonly HouseVoxel[],
   progress: (count: number) => Promise<void>,
-  returning?: (distance: number) => Promise<void>,
+  timberReturn?: (distance: number) => Promise<void>,
 ): Promise<Result> {
   const { minecraft: mc, taskController: tasks, taskLease, budget, executor } = ctx;
   let built = 0;
@@ -985,7 +1034,7 @@ export async function runHouseConstruction(
     // A timber run can end well beyond the local construction search. Keep
     // this walk outside the 32 failed work-stand attempts, but on the same
     // task lease, movement budget, cancellation signal and dispatch fence.
-    if (returning && todo.size) {
+    if (timberReturn && todo.size) {
       const from = walkingCell(mc, initial.botPosition);
       const gap = (p: Vec3) =>
         Math.hypot(
@@ -993,7 +1042,7 @@ export async function runHouseConstruction(
           Math.max(0, origin.z - p.z, p.z - origin.z - depth + 1),
         );
       if (gap(from) > 24) {
-        await returning(Math.ceil(gap(from)));
+        await timberReturn(Math.ceil(gap(from)));
         check();
         const pair = mc.followPositions?.(ctx.ownerUsername);
         if (!pair || !safe(initial)) throw new Pause(occupied);
@@ -1109,6 +1158,28 @@ export async function runHouseConstruction(
       const { layer, stand, work, missing } = layerWork(read, todo, (block) => count(world, block));
       if (!work.length) {
         if (missing) {
+          // Only the self-gathering oak workflow returns from a timber trip.
+          // Reprice the site here, but leave crafting and logging to a fresh
+          // approved supply step. A placement lease grants neither action.
+          if (
+            timberReturn &&
+            blocks.every((b) => b.block === "oak_log" || b.block === "oak_planks")
+          ) {
+            const bill = planHouseMaterials(blocks, world.inventorySummary, origin, read);
+            if (bill.blocked)
+              throw new Pause(describeHouseObstacle(bill.blocked, bill.blockedName));
+            built = bill.built;
+            verifiedZero = built === 0;
+            const need = bill.gatherOakLogs
+              ? `正屋还差 ${bill.gatherOakLogs} 根橡木原木。说“继续建造”后我会先找能安全采伐的橡树。`
+              : bill.craftOakPlanks
+                ? "已有原木够制板。说“继续建造”后我会预留梁柱用料，再合成木板。"
+                : "现场已有变化。说“继续建造”后我会重新核对原图纸。";
+            return {
+              ...stopped(`已核实 ${built}/${blocks.length} 块，` + need),
+              missingLogs: bill.gatherOakLogs,
+            };
+          }
           // The initial scan excludes matching blocks. Each verified placement
           // also leaves todo before the next inventory snapshot.
           const remaining = new Map<string, number>();
@@ -1176,7 +1247,9 @@ export async function runHouseConstruction(
         // centimetres to one side. Try another vantage point instead of oscillating.
         lastFloor = undefined;
         visited.add(key(start));
-        const route = path ?? approach(read, start, work, current.owner, visited, fitsWalk, stand);
+        const route =
+          path ??
+          approach(read, start, work, current.owner, visited, fitsWalk, stand, true, origin.y);
         if (!route || ++movesWithoutProgress > 32)
           throw new Pause(
             "够不到第 " + (layer - origin.y + 1) + " 层，请在外侧留出通道或搭一段安全台阶再继续。",
@@ -1274,6 +1347,12 @@ export async function runHouseConstruction(
     await observe();
     scan();
     if (todo.size) throw new Pause("复查时发现部分方块发生变化，请核对现场后继续建造。");
+    if (!timing.placements)
+      return {
+        status: "completed",
+        built,
+        reply: `已逐块核对 ${built} 个方块，现场原本就符合图纸，这次没有放置方块。`,
+      };
     return { status: "completed", built, reply: "小屋盖好啦，已逐块核对 " + built + " 个方块。" };
   } catch (error) {
     return stopped(

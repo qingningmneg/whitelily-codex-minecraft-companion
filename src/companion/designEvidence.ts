@@ -317,27 +317,26 @@ function middleRemoval(message: string) {
   const enRow = (top ? "top" : "bottom") + " row";
   const zhRow = (top ? "顶" : "底") + "排";
   return {
-    note:
-      "只指定了" + zhRow + "中间的部分。没有说明删几块，不能沿用别排的数量，问句也不能预设数量。",
+    note: "只指定了" + zhRow + "中间的部分。追问要删几块，不能沿用别排的数量或预设数量。",
     summary: (en: boolean) =>
       en
-        ? "Which " +
+        ? "How many " +
           (colour ? colour.en + " " : "") +
           "blocks should we remove from the middle of the " +
           enRow +
           " in the design?"
-        : "方案里，" + zhRow + "中间要去掉哪些" + (colour?.zh ?? "") + "方块？",
-    // Factual consistency alone doesn't make the public line a selection question.
+        : "方案里，" + zhRow + "中间要去掉几个" + (colour?.zh ?? "") + "方块？",
+    // Asking which middle blocks repeats the ambiguity. Ask for the missing count.
     asksSelection(line: string) {
       if (
         !/^[^。！？.!?\n]+[?？]$/u.test(line) ||
         !sameDesignColours(message, line) ||
         /旁边|边上|紧挨|相邻|靠近|\b(?:next to|beside|adjacent|nearby|near)\b/iu.test(line) ||
-        /保留|留下|不删|不移除|是否|多少|哪排|哪一排|\b(?:keep|leave|not|how many)\b/iu.test(line)
+        /保留|留下|不删|不移除|是否|哪排|哪一排|已|刚才|了|\b(?:keep|leave|not|already|did|have|had)\b/iu.test(
+          line,
+        )
       )
         return false;
-      // Strip only the known colour so "which red blocks" and "which ones"
-      // can both refer to the target. "Which row/colour" cannot select it.
       const text = colour
         ? line
             .toLowerCase()
@@ -349,15 +348,12 @@ function middleRemoval(message: string) {
         : line;
       return (
         (/排|行/u.test(text) &&
-          /删|去掉|移除|拆|拿掉|敲掉|打掉|取下|去除|拿走/u.test(text) &&
-          /哪(?:些|几[块个格])(?:方块|块|格|(?=[?？，,]|呢|吗|是|需要|要|应|该|被|删|去掉|移除|拆))/u.test(
+          /(?:删除?|去掉|移除|拆掉?|拿掉|敲掉|打掉|取下|去除|拿走)(?:几[块个格]|多少[块个格]?)(?:方块|块|格|(?=[?？呢]))/u.test(
             text,
           )) ||
         (/\brow\b/iu.test(text) &&
-          /\b(?:remove[ds]?|delete[ds]?|break|take (?:out|away)|taken (?:out|away))\b/iu.test(
-            text,
-          ) &&
-          /\b(?:which|what) (?:of (?:the |these |those )?)?(?:(?:middle|central|cent(?:er|re)) )?(?:blocks|ones)\b/iu.test(
+          /\bhow many (?:(?:middle|central|cent(?:er|re)) )?blocks\b/iu.test(text) &&
+          /\b(?:(?:should|shall) (?:i|we|you)|(?:would you like|do you want) (?:me |us )?to|(?:do (?:i|we) )?need to) (?:remove|delete|break|take (?:out|away))\b|\b(?:should|need to) be (?:removed|deleted|taken (?:out|away))\b/iu.test(
             text,
           ))
       );

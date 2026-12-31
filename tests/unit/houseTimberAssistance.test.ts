@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { ActionExecutor } from "../../src/actions/actionExecutor.js";
-import { HouseStudio } from "../../src/companion/houseStudio.js";
+import { HouseStudio, type HouseDraft } from "../../src/companion/houseStudio.js";
+import { HouseNight } from "../../src/companion/houseNight.js";
+import { HouseShelter } from "../../src/companion/houseShelter.js";
 import { prepareHouseTimber, timberActions } from "../../src/companion/houseTimber.js";
 import { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
 import { TaskController } from "../../src/companion/taskController.js";
@@ -321,6 +323,179 @@ it("asks once per reviewed drawing and recomputes the full 700-block house on re
 
 const filler = (count: number) =>
   Array.from({ length: count }, () => ({ name: "dirt", count: 64 }));
+
+it("reports the remaining bill and actual progress on the same drawing during resupply", async () => {
+  const f = setup();
+  const views: HouseDraft[] = [];
+  const studio = new HouseStudio(async (v) => {
+    if (v) views.push(v);
+  });
+  const terrain = ({ y }: Vec3) => ({
+    name: y < 65 ? "dirt" : "air",
+    clear: y >= 65,
+    ground: y < 65,
+    sky: 15,
+  });
+  await studio.propose(
+    { style: "starter", width: 7, depth: 7, height: 6 },
+    false,
+    f.w.ownerPosition,
+    terrain,
+    () => true,
+    true,
+    f.w.worldSpawn,
+  );
+  const draft = views.at(-1)!;
+  const origin = { x: 97, y: 65, z: 104 };
+  const beam = draft.blocks.find((b) => b.block === "oak_log")!;
+  let standing = true;
+  Object.assign(f.minecraft, {
+    journeyCell: (p: Vec3) =>
+      standing &&
+      p.x === origin.x + beam.x &&
+      p.y === origin.y + beam.y &&
+      p.z === origin.z + beam.z
+        ? { name: "oak_log", clear: false, ground: true, sky: 15 }
+        : terrain(p),
+  });
+  const approval = { confirm: f.confirm, stillApproved: f.approved };
+  expect(studio.authorize(false)).toBe(draft.revision);
+  const first = await studio.run(f.ctx, draft.revision, approval);
+  expect(first.reply).toContain("还差 31 根橡木原木");
+  expect(views.at(-1)?.built).toBe(1);
+  expect(studio.show()).toContain("已核实 1/");
+  expect(studio.show()).toContain("还差 31 根橡木原木");
+  expect(studio.show()).not.toContain("能帮我");
+  // Do not charge the same beam twice, or remember it after it is gone.
+  f.w.inventorySummary = [{ name: "oak_log", count: 2 }];
+  standing = false;
+  expect(studio.authorize(true)).toBe(draft.revision);
+  const second = await studio.run(f.ctx, draft.revision, approval);
+  expect(second.reply).toContain("还差 30 根橡木原木");
+  expect(second.reply).not.toContain("能帮我");
+  expect(views.at(-1)).toMatchObject({ built: 0, revision: draft.revision });
+  expect(studio.show()).toContain("还差 30 根橡木原木");
+  expect(f.execute).not.toHaveBeenCalled();
+  await studio.reset();
+  expect(studio.show()).not.toContain("还差");
+});
+
+it("keeps the latest deficit visible if stock vanishes between preparation and placement", async () => {
+  const f = setup();
+  const studio = new HouseStudio(async () => {});
+  await studio.propose(
+    { style: "starter", width: 7, depth: 7, height: 6 },
+    false,
+    f.w.ownerPosition,
+    ({ y }) => ({ name: y < 65 ? "dirt" : "air", clear: y >= 65, ground: y < 65, sky: 15 }),
+    () => true,
+    true,
+    f.w.worldSpawn,
+  );
+  f.w.inventorySummary = [
+    { name: "oak_log", count: 9 },
+    { name: "oak_planks", count: 64 },
+    { name: "oak_planks", count: 26 },
+  ];
+  Object.assign(f.minecraft, {
+    followPositions: () => ({ owner: f.w.ownerPosition!, bot: f.w.botPosition }),
+  });
+  f.ctx.safetyContextProvider = async () => {
+    f.w.inventorySummary = [];
+    return { owner: f.w.ownerPosition!, spawn: f.w.worldSpawn! };
+  };
+  expect(studio.authorize(false)).toBe(1);
+  const result = await studio.run(f.ctx, 1, { confirm: f.confirm, stillApproved: f.approved });
+  expect(result.reply).toContain("还差 32 根橡木原木");
+  expect(studio.show()).toContain("还差 32 根橡木原木");
+  expect(f.execute).not.toHaveBeenCalled();
+  await studio.reset();
+});
+
+it("reserves the camp logs if dusk falls while the crafting message is being sent", async () => {
+  const f = setup();
+  const tools = new HouseWoodTools(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  const shelter = new HouseShelter(
+    async () => true,
+    () => true,
+    () => {},
+  );
+  const night = new HouseNight(shelter, tools, () => true);
+  vi.spyOn(tools, "ready", "get").mockReturnValue(true);
+  vi.spyOn(shelter, "ready", "get").mockReturnValue(true);
+  const survey = vi.spyOn(night, "plan").mockResolvedValue("检查过夜点");
+  f.w.timeOfDay = 9199;
+  f.w.inventorySummary = [{ name: "oak_log", count: 12 }];
+  const reply = await prepareHouseTimber(
+    f.ctx,
+    site,
+    blocks,
+    { confirm: f.confirm, stillApproved: f.approved, woodTools: tools, shelter, night },
+    async () => {
+      f.w.timeOfDay = 9200;
+    },
+  );
+  expect(reply).toBe("检查过夜点");
+  expect(survey).toHaveBeenCalledTimes(1);
+  expect(f.execute).not.toHaveBeenCalled();
+  expect(f.ctx.taskController.budgetSnapshot().toolCalls).toBe(0);
+});
+
+it.each(["before", "during"] as const)(
+  "preserves a self-supplied drawing when the last slot fills %s craft preparation",
+  async (when) => {
+    const f = setup();
+    const tools = new HouseWoodTools(
+      async () => true,
+      () => true,
+      () => {},
+    );
+    const full = [...filler(35), { name: "oak_log", count: 5 }];
+    f.w.inventorySummary = when === "before" ? full : full.slice(1);
+    const safety = vi.fn(async () => {
+      f.w.inventorySummary = full;
+      return { owner: f.w.ownerPosition!, spawn: f.w.worldSpawn! };
+    });
+    f.ctx.safetyContextProvider = safety;
+    expect(await f.run(tools)).toContain("整理背包");
+    expect(safety).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+    expect(tools.active).toBe(true);
+    expect(f.execute).not.toHaveBeenCalled();
+    expect(f.ctx.taskController.budgetSnapshot().toolCalls).toBe(0);
+    f.w.inventorySummary = [
+      { name: "oak_log", count: 3 },
+      { name: "oak_planks", count: 8 },
+    ];
+    expect(await f.run(tools)).toBeUndefined();
+  },
+);
+
+it("recounts the framing reserve when a log disappears before self-supplied crafting", async () => {
+  const f = setup();
+  f.w.inventorySummary = [{ name: "oak_log", count: 5 }];
+  f.ctx.safetyContextProvider = async () => {
+    f.w.inventorySummary = [{ name: "oak_log", count: 4 }];
+    return { owner: f.w.ownerPosition!, spawn: f.w.worldSpawn! };
+  };
+  const message = await f.run();
+  expect(message).toContain("还差 1 根橡木原木");
+  expect(message).toContain("继续建造");
+  expect(message).not.toContain("能帮我");
+  expect(f.execute).not.toHaveBeenCalled();
+  expect(f.ctx.taskController.budgetSnapshot().toolCalls).toBe(0);
+});
+
+it("does not dispatch a normal craft after approval is revoked", async () => {
+  const f = setup();
+  f.w.inventorySummary = [{ name: "oak_log", count: 5 }];
+  f.approved.mockResolvedValue(false);
+  expect(await f.run()).toContain("停止");
+  expect(f.execute).not.toHaveBeenCalled();
+});
 
 it("checks room for all the planks before asking for a full house delivery", async () => {
   const drawing = Array.from({ length: 700 }, (_, i) => ({

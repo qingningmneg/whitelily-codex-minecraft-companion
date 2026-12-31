@@ -52,6 +52,8 @@ type Idea = {
   expires: number;
   timber: boolean;
   timberAssistance: NonNullable<TimberApproval["assistance"]>;
+  /** Display only. Never use an earlier count to authorize work or order supplies. */
+  lastMissingLogs?: number;
   workshop?: {
     current: () => boolean;
     sameSession: () => boolean;
@@ -184,14 +186,15 @@ function describeEdit(previous: Idea, next: Idea) {
   if (a && b && (a.x !== b.x || a.y !== b.y || a.z !== b.z)) changes.push("换了位置");
   return changes.length ? "这版图纸中，" + changes.join("，") + "。" : "图纸内容没变。";
 }
-function pausedNotice(view: HouseDraft) {
+function pausedNotice(view: HouseDraft, missingLogs?: number) {
   const progress = `已核实 ${view.built}/${view.blocks.length} 块`;
   // Explain the last observed obstacle, without publishing the private
   // coordinates or assuming that it is still there.
   const obstacle =
     /位置（-?\d+,-?\d+,-?\d+）有([\p{Script=Han}]{1,24})挡住了，我不会拆除它。$/u.exec(view.note);
   const last = obstacle ? "上次核对时，预览位置有" + obstacle[1] + "挡住了，我不会拆除它。" : "";
-  return `施工已暂停，${progress}。${last}说“继续建造”可重新核对现场并施工。`;
+  const materials = missingLogs ? `上次核对时，正屋还差 ${missingLogs} 根橡木原木。` : "";
+  return `施工已暂停，${progress}。${last}${materials}说“继续建造”可重新核对现场并施工。`;
 }
 const unavailable = "原址无法容纳这版房屋，或地形还没加载。可修改图纸或说“重新选址”。";
 function site(
@@ -382,7 +385,8 @@ export class HouseStudio {
     if (v.status === "paused")
       return (
         located +
-        (d.workshop?.night.stoppedReason ?? (this.waiting(d) ? waitNotice : pausedNotice(v)))
+        (d.workshop?.night.stoppedReason ??
+          (this.waiting(d) ? waitNotice : pausedNotice(v, d.lastMissingLogs)))
       );
     return (
       located +
@@ -616,7 +620,7 @@ export class HouseStudio {
         ? "还没有开工，请看图后说“确认建造”。"
         : this.waiting(d)
           ? waitNotice
-          : pausedNotice(d.view);
+          : pausedNotice(d.view, d.lastMissingLogs);
     return d.view.revision;
   }
   needsTimber(revision: number) {
@@ -679,6 +683,7 @@ export class HouseStudio {
     const location = locationNote(d.origin);
     this.stopRefresh();
     d.view.status = "building";
+    delete d.lastMissingLogs;
     d.view.note = location + "正在复核现场和材料。说“停止建造”可暂停。";
     let unwatch: (() => void) | undefined;
     let offThreat: (() => void) | undefined;
@@ -780,6 +785,10 @@ export class HouseStudio {
                   d.view.note = location + note;
                   await this.write(d.view);
                 },
+                (built, missingLogs) => {
+                  d.view.built = built;
+                  d.lastMissingLogs = missingLogs;
+                },
               )
             : undefined;
       if (!live()) return stopped(danger ?? "施工授权已失效。");
@@ -816,6 +825,7 @@ export class HouseStudio {
           ("verifiedZero" in result && result.verifiedZero)
         )
           d.view.built = result.built;
+        if ("missingLogs" in result) d.lastMissingLogs = result.missingLogs;
         d.view.note = location + (workshop?.night.location ?? "") + result.reply;
         d.view.status = result.status === "completed" ? "completed" : "paused";
         this.setDeadline(d);

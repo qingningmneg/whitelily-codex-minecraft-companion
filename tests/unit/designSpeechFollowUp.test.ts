@@ -73,6 +73,69 @@ it.each(["en", "zh-CN"] as const)(
   },
 );
 
+it.each(["en", "zh-CN"] as const)(
+  "asks for a missing removal count instead of repeating the middle selection in %s",
+  async (language) => {
+    const msg = "Please remove the central blocks from the lower row of green blocks.";
+    const previous = "The top row has seven green blocks.";
+    const turn = designDiscussion(msg, [previous])!;
+    const en = language === "en";
+    const vague = en
+      ? "Which green blocks should we remove from the middle of the bottom row?"
+      : "底排中间要移除哪些绿色方块？";
+    const ctx = positionContext(msg, [[previous, "OK."]], language);
+    const follow = buildLocalFollowUp(ctx, buildOwnerIntentTurn(ctx))!;
+    const draft = async () => JSON.stringify({ kind: "clarify", question: vague });
+    const output = JSON.parse(await follow(draft, draft));
+    const question = turn.choiceSummary(en)!;
+    expect(question).toMatch(
+      en
+        ? /how many green blocks.+remove.+middle.+bottom row.*\?$/iu
+        : /底排中间.+几个绿色方块？$/u,
+    );
+    expect(output.question ?? output.reply).toBe(question);
+    expect(turn.asksMiddleSelection!(question)).toBe(true);
+    expect(turn.conflicts(question)).toBe(false);
+    expect(turn.asksMiddleSelection!(vague)).toBe(false);
+  },
+);
+
+it("accepts prospective count questions only for the specified row, centre and colour", () => {
+  const turn = designDiscussion("Delete the middle blocks in the upper row of blue.", [
+    "Let's design a wall.",
+  ])!;
+  const accepts = (line: string) => turn.asksMiddleSelection!(line) && !turn.conflicts(line);
+  expect(accepts("顶排中间需要删除多少蓝色方块？")).toBe(true);
+  expect(accepts("How many blue blocks should I delete from the center of the top row?")).toBe(
+    true,
+  );
+  for (const line of [
+    "底排中间要删除几块蓝色方块？",
+    "顶排中间要删除几块黄色方块？",
+    "顶排要删除几块蓝色方块？",
+    "顶排中间已经删除了多少蓝色方块？",
+    "顶排中间要删除几个蓝色方块，三个吗？",
+    "How many blue blocks did I remove from the middle of the top row?",
+    "How many blue blocks should I remove from the middle of the top row, three?",
+    "How many blue blocks should remain in the middle of the top row after I removed some?",
+    "How many of the two blue blocks in the middle of the top row should I remove?",
+  ])
+    expect(accepts(line), line).toBe(false);
+});
+
+it("leaves the colour open when only the row was given", () => {
+  const turn = designDiscussion("Remove the middle blocks of the bottom row.", [
+    "Let's design a wall.",
+  ])!;
+  for (const line of [
+    "底排中间要去掉几块？",
+    "How many blocks should be removed from the middle of the bottom row?",
+  ]) {
+    expect(turn.asksMiddleSelection!(line), line).toBe(true);
+    expect(turn.conflicts(line), line).toBe(false);
+  }
+});
+
 function positionContext(
   ownerMessage: string,
   turns: readonly (readonly string[])[],

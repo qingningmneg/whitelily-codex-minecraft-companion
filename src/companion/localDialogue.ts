@@ -1065,13 +1065,43 @@ function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
 // owner statement can establish separate groups. Inventory "left" and
 // unanswered placement questions cannot supply a partition.
 function removalLocation(owner: string, history: readonly string[], line: string, en: boolean) {
+  const request = owner.trim().toLowerCase().replaceAll("grey", "gray");
+  const direct =
+    /^(?:(?:now|please) )?(?:delete|remove) (?:the |these |those )?([a-z]+(?: [a-z]+)?) blocks\s*[.!?？]?$/u.exec(
+      request,
+    );
   const target =
+    direct ??
     /^(?:can|could|would) you (?:please )?remove (?:these|those) ([a-z]+(?: [a-z]+)?) blocks\s*[?？]?$/u.exec(
-      owner.trim().toLowerCase().replaceAll("grey", "gray"),
+      request,
     );
   if (!target || !canQuote(owner)) return;
   const [colour] = blockColours(owner);
   if (!colour || colour.en !== target[1]) return;
+  // A second removal option changes the target. Keep colours used only as landmarks.
+  if (direct) {
+    if (!multipleDesignColours(line) || !canQuote(line, "companion")) return;
+    const alternatives = line
+      .split(/还是|\bor\b/iu)
+      .map(
+        (part) =>
+          /(?:删除|移除|拆掉|拆除|拆)(?:[^，。？！]*的)?([\p{Script=Han}]{1,4}色方块)/u.exec(
+            part,
+          )?.[1] ??
+          /\b(?:remove|delete) (?:the |these |those )?([a-z]+(?: [a-z]+)? blocks?)\b/iu.exec(
+            part,
+          )?.[1],
+      );
+    if (
+      alternatives.length !== 2 ||
+      !alternatives.some((noun) => noun && sameDesignColours(owner, noun)) ||
+      !alternatives.some((noun) => noun && multipleDesignColours(owner + " " + noun))
+    )
+      return;
+    return en
+      ? "Which " + colour.en + " blocks do you mean?"
+      : "你指的是哪些" + colour.zh + "方块？";
+  }
   // Preserve a plural target without borrowing a count from inventory.
   // A singular landmark in a longer question may be intentional.
   const singular =

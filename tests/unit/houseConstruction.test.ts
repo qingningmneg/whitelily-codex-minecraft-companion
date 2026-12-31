@@ -34,7 +34,7 @@ const house = designHouse({
 });
 const unit: HouseVoxel[] = [{ x: 0, y: 0, z: 0, block: "oak_planks" }];
 
-function setup(plan = house, landingOffsetX = 0) {
+function setup(plan = house, landingOffsetX = 0, timber = false) {
   const m = new FakeMinecraftPort(),
     cells = new Map<string, string>();
   m.world.ownerPosition = point(-4.5, 0, -4.5);
@@ -122,7 +122,13 @@ function setup(plan = house, landingOffsetX = 0) {
         botPosition: m.world.botPosition,
       }),
     };
-    const result = await runHouseConstruction(ctx, origin, plan, progress);
+    const result = await runHouseConstruction(
+      ctx,
+      origin,
+      plan,
+      progress,
+      timber ? async () => {} : undefined,
+    );
     const audit = tasks.budgetSnapshot();
     tasks.stop("completed");
     expect(budget.snapshot().active).toBe(false);
@@ -143,6 +149,32 @@ function setup(plan = house, landingOffsetX = 0) {
     },
   };
 }
+
+it("reports an already matching site without taking credit or consuming material", async () => {
+  const f = setup(unit);
+  f.put(origin, "oak_planks");
+  const r = await f.run();
+  expect(r).toMatchObject({ status: "completed", built: 1 });
+  expect(r.reply).toContain("原本就");
+  expect(r.reply).not.toContain("盖好啦");
+  expect(r.audit.blockChanges).toBe(0);
+  expect(f.place).not.toHaveBeenCalled();
+});
+
+it.each([0, 1])("rechecks the net oak bill after stock loss with %i spare logs", async (logs) => {
+  const floor = Array.from({ length: 5 }, (_, x) => ({ x, y: 0, z: 0, block: "oak_planks" }));
+  const f = setup(floor, 0, true);
+  f.put(origin, "oak_planks");
+  f.m.world.inventorySummary = logs ? [{ name: "oak_log", count: logs }] : [];
+  const r = await f.run();
+  expect(r).toMatchObject({ status: "stopped", built: 1 });
+  expect(r.reply).toContain("1/5");
+  expect(r.reply).toContain(logs ? "已有原木够制板" : "还差 1 根橡木原木");
+  expect(r.reply).toContain("继续建造");
+  expect(r.reply).not.toContain("补齐后");
+  expect(r.audit.blockChanges).toBe(0);
+  expect(f.place).not.toHaveBeenCalled();
+});
 
 it.each([
   ["HOUSE_PLAIN_PLANKS_REQUIRED", "普通橡木板"],
