@@ -10,7 +10,7 @@
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-**换电脑安装**　[快速安装指南](docs/quickstart.md)介绍已有 Fabric 实例补装和新建独立整合包。beta.4 在 Prism 12 中导入后可能无法连接。尚未发布的 beta.5 候选版新增 Prism 只读识别，游戏连接仍待验证。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
+**换电脑安装**　[下载 Windows beta.5](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.5)。用快速安装程序给已有的 Fabric 实例补齐组件，或导出独立整合包。两种方式都包含桌面版。[快速安装指南](docs/quickstart.md)有详细步骤。完整组件适配 Minecraft Java 1.21.5 Fabric，另外 20 个版本仅提供实验性基础聊天。beta.5 新增 Prism 12 只读识别，已核验启动进程，进世界连接仍待实测。
 
 **连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 
@@ -299,7 +299,7 @@ beta.2 同时内置固定哈希的 WhiteLily Bridge、可选 Avatar、Fabric API
 
 **R32.3 is a source preview.** WhiteLily joins a local Minecraft Java world as a companion. Ask her to guide you, mine, fish or plan a house in chat. Inspect her inventory and review building plans on the desktop.
 
-This branch supports DeepSeek, ChatGPT and local Qwen3 8B. See [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) for available builds. The [Quick Start guide](docs/quickstart.md) covers existing Fabric instances and separate Modrinth packs. Prism 12 may import the beta.4 pack but fail to connect. The unreleased beta.5 candidate adds read-only Prism detection. In-game connection testing is pending. Full components target Java 1.21.5. Other recognized Java versions offer experimental chat only when the world accepts this companion identity.
+This branch supports DeepSeek, ChatGPT and local Qwen3 8B. [Download Windows beta.5](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.5). Use Quick Start to add missing components to an existing Fabric instance or export a separate Modrinth pack. Both options install the desktop app. See the [setup guide](docs/quickstart.md) for details. Full components target Minecraft Java 1.21.5 with Fabric. Another 20 versions offer experimental chat where the world accepts the companion identity. Prism 12 detection is read-only. We verified the launcher process. In-game connection testing is pending.
 
 **Ongoing conversations**　In-game checks have verified that WhiteLily can receive and reply to messages over multiple turns. You can ask follow-up questions or correct earlier details. She can still mix up speakers or directions, so check the plan before approving construction.
 

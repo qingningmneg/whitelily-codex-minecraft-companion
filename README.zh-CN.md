@@ -8,7 +8,7 @@
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-**换电脑安装**　[快速安装指南](docs/quickstart.md)介绍已有 Fabric 实例补装和新建独立整合包。beta.4 在 Prism 12 中导入后可能无法连接。尚未发布的 beta.5 候选版新增 Prism 只读识别，游戏连接仍待验证。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
+**换电脑安装**　[下载 Windows beta.5](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.5)。用快速安装程序给已有的 Fabric 实例补齐组件，或导出独立整合包。两种方式都包含桌面版。[快速安装指南](docs/quickstart.md)有详细步骤。完整组件适配 Minecraft Java 1.21.5 Fabric，另外 20 个版本仅提供实验性基础聊天。beta.5 新增 Prism 12 只读识别，已核验启动进程，进世界连接仍待实测。
 
 **连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 
