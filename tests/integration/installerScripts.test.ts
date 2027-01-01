@@ -2440,6 +2440,8 @@ public static class SmokeWindowFixture {
     public static int Main(string[] args) {
         var mode = args.Length == 0 ? "white" : args[0];
         if (StringComparer.Ordinal.Equals(mode, "exit")) return 0;
+        // Exercise a cold first launch that would leave less than a second to observe the form.
+        if (StringComparer.Ordinal.Equals(mode, "white")) System.Threading.Thread.Sleep(2200);
         Application.EnableVisualStyles();
         var main = new Form {
             Text = StringComparer.Ordinal.Equals(mode, "error")
@@ -2450,6 +2452,9 @@ public static class SmokeWindowFixture {
             ShowInTaskbar = true
         };
         Form error = null;
+        main.Shown += (sender, eventArgs) => {
+            using (var ready = System.Threading.EventWaitHandle.OpenExisting(args[1])) ready.Set();
+        };
         if (StringComparer.Ordinal.Equals(mode, "both") || StringComparer.Ordinal.Equals(mode, "late")) {
             main.Shown += (sender, eventArgs) => {
                 // Reproduce a slow runner where two main-window polls precede the dialog.
@@ -2515,8 +2520,15 @@ public static class SmokeWindowFixture {
         "Invoke-Expression $functionAst.Extent.Text",
         "function Invoke-WindowCase {",
         "    param([string]$Mode, [int]$TimeoutMilliseconds)",
-        "    $process = Start-Process -FilePath $FixturePath -ArgumentList @($Mode) -PassThru",
+        "    # Keep cold CLR startup separate from the main-window observation interval.",
+        "    $eventName = 'WhiteLilySmoke-' + [Guid]::NewGuid().ToString('N')",
+        "    $shown = [Threading.EventWaitHandle]::new($false, [Threading.EventResetMode]::ManualReset, $eventName)",
+        "    $process = $null",
         "    try {",
+        "        $process = Start-Process -FilePath $FixturePath -ArgumentList @($Mode, $eventName) -PassThru",
+        "        if ($Mode -ne 'exit' -and -not $shown.WaitOne(10000)) {",
+        '            throw "Window fixture $Mode did not report Shown within 10 seconds"',
+        "        }",
         "        if ($Mode -eq 'both') {",
         "            # Test simultaneous windows only once the fixture has actually shown both.",
         "            $timer = [Diagnostics.Stopwatch]::StartNew()",
@@ -2535,8 +2547,11 @@ public static class SmokeWindowFixture {
         "    } catch {",
         "        return $_.Exception.Message",
         "    } finally {",
-        "        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }",
-        "        $process.Dispose()",
+        "        $shown.Dispose()",
+        "        if ($null -ne $process) {",
+        "            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }",
+        "            $process.Dispose()",
+        "        }",
         "    }",
         "}",
         "$results = [ordered]@{",
