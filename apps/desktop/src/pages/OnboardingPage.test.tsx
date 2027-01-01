@@ -3057,7 +3057,7 @@ describe("first-run onboarding", () => {
     });
     await reachLan(harness);
 
-    expect(screen.getByText(/请先用 PCL2 启动 Minecraft Java 1\.21\.5/u)).toBeTruthy();
+    expect(screen.getByText(/请先用 PCL2 启动 Minecraft Java/u)).toBeTruthy();
     expect(screen.getByText(/白百合会自动检测/u)).toBeTruthy();
     expect(screen.getByText(/白百合会自动检测/u).textContent).not.toContain("然后刷新");
     expect(await screen.findAllByText("检测到本机 Minecraft 实例")).toHaveLength(2);
@@ -3151,6 +3151,57 @@ describe("first-run onboarding", () => {
     expect(harness.start).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["1.20.1", "1.18.2"])(
+    "shows version %s without inspecting or writing 1.21.5 components",
+    async (version) => {
+      const harness = createApiHarness({
+        pcl2: [pcl2Candidate],
+        lan: [{ ...lanCandidate, version }],
+        confirm: { status: "confirmed", port: lanCandidate.port, version, confirmedAt: Date.now() },
+      });
+      await reachLan(harness);
+      const action = await screen.findByRole("button", { name: "确认并连接这个候选项" });
+      expect(screen.getByText("Minecraft " + version)).toBeTruthy();
+      expect(harness.getMinecraftComponentStatus).not.toHaveBeenCalled();
+      expect(harness.confirmLanCandidate).not.toHaveBeenCalled();
+      if (version === "1.20.1") {
+        expect(screen.getByText(/基础兼容模式仅支持手动连接/u)).toBeTruthy();
+        fireEvent.click(action);
+        await waitFor(() => expect(harness.start).toHaveBeenCalledOnce());
+        expect(harness.api.updateSafetyProfile).not.toHaveBeenCalled();
+      } else {
+        expect(screen.getByText(/暂不支持这个版本/u)).toBeTruthy();
+        expect((action as HTMLButtonElement).disabled).toBe(true);
+      }
+      expect(harness.installMinecraftComponents).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires manual confirmation for a basic release and rejects a changed version before binding", async () => {
+    const harness = createApiHarness({
+      pcl2: [pcl2Candidate],
+      owner: configuredOwner,
+      lan: [{ ...lanCandidate, version: "1.20.1" }],
+    });
+    Object.assign(harness.api, {
+      readAutoConnectPreference: vi.fn(async () => ({
+        revision: 1,
+        enabled: true,
+        safetyPreset: "standard",
+      })),
+      setAutoConnectPreference: vi.fn(),
+    });
+    await resumeLanWithFakeTimers(harness);
+    await flushComponentUi();
+    expect(harness.confirmLanCandidate).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Confirm and connect to this candidate" }));
+    await flushComponentUi();
+    expect(harness.confirmLanCandidate).toHaveBeenCalledOnce();
+    expect(harness.api.bindConfirmedWorld).not.toHaveBeenCalled();
+    expect(harness.api.updateSafetyProfile).not.toHaveBeenCalled();
+    expect(harness.start).not.toHaveBeenCalled();
+  });
+
   it("keeps an unsupported or unknown candidate non-actionable without calling it verified", async () => {
     const harness = createApiHarness({
       pcl2: [pcl2Candidate],
@@ -3172,11 +3223,8 @@ describe("first-run onboarding", () => {
     await resumeLanWithFakeTimers(harness);
     await flushComponentUi();
 
-    expect(
-      screen.getByText(
-        "This candidate is not a verified PCL2 Fabric 1.21.5 instance. Component installation is unavailable.",
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText(/The Minecraft version could not be verified/u)).toBeTruthy();
+    expect(harness.getMinecraftComponentStatus).not.toHaveBeenCalled();
     expect(screen.queryByText("Current verified PCL2 Fabric 1.21.5 instance")).toBeNull();
     expect(screen.queryByRole("button", { name: "Install in this PCL2 instance" })).toBeNull();
     expect(

@@ -722,11 +722,62 @@ export class McpLifecycle implements ManagedMcp {
   }
 }
 
+// Expose a positive list of chat and observation capabilities. Optional gameplay
+// methods (including save evidence, previews and teleport) are absent entirely.
+function basicChatPort(transport: MinecraftPort): MinecraftPort {
+  const unavailable = async (): Promise<never> => {
+    throw new Error("MINECRAFT_CHAT_ONLY");
+  };
+  return {
+    connect: () => transport.connect(),
+    disconnect: () => transport.disconnect(),
+    onEvent: (listener) => transport.onEvent(listener),
+    isOwnerOnline: (name) => transport.isOwnerOnline(name),
+    snapshot: (name) => transport.snapshot(name),
+    say: (message) => transport.say(message),
+    findBlock: unavailable,
+    inspectBlock: unavailable,
+    findBlocks: unavailable,
+    furnaceSnapshot: unavailable,
+    moveTo: unavailable,
+    followOwner: unavailable,
+    lookAt: unavailable,
+    jump: unavailable,
+    digBlock: unavailable,
+    placeBlock: unavailable,
+    craftItem: unavailable,
+    smeltItem: unavailable,
+    collectDropped: unavailable,
+    equipItem: unavailable,
+    attackHostile: unavailable,
+    approachFoodFish: unavailable,
+    attackFoodFish: unavailable,
+    wait: unavailable,
+    fish: unavailable,
+    consumeItem: unavailable,
+    sleepInBed: unavailable,
+    wakeUp: unavailable,
+    tillSoil: unavailable,
+    plantCrop: unavailable,
+    harvestCrop: unavailable,
+  };
+}
+
 export function createProductionRuntime(
   context: AppCompositionContext,
   sharedCodexClient?: CodexAppServerClient | ChatCompletionClient,
 ): AppRuntime {
   const { config, paths, mode, budget, taskController, logger } = context;
+  const { basicJavaVersion } = context.worldSafety;
+  const basic = basicJavaVersion !== undefined;
+  if (
+    basic &&
+    (context.worldSafety.compatibilityVerified ||
+      context.worldSafety.requestedPreset !== "conservative" ||
+      context.worldSafety.activateSaveIdentity ||
+      context.worldSafety.resourceWorldId !== undefined)
+  )
+    throw new Error("MINECRAFT_VERSION_UNVERIFIED");
   const effectiveWorldSafety = effectiveSafetyProfile(
     context.worldSafety.requestedPreset,
     context.worldSafety.compatibilityVerified,
@@ -750,12 +801,14 @@ export function createProductionRuntime(
   );
   const minecraft = new MineflayerAdapter({
     ...config.minecraft,
+    ...(basic ? { basicJavaVersion } : {}),
     currentOwner: () => context.ownerIdentity.snapshot(),
     dataRoot: paths.dataRoot,
     ...(context.lanSessionFingerprint
       ? { lanSessionFingerprint: context.lanSessionFingerprint }
       : {}),
   });
+  const port = basic ? basicChatPort(minecraft) : minecraft;
   let companion: CompanionService | undefined;
   let respawnMemoryMode: ReturnType<CompanionService["getMemoryScope"]>["mode"] | undefined;
   const saveBinding = new LiveSaveBinding({
@@ -1057,7 +1110,7 @@ export function createProductionRuntime(
     };
   };
   const resourceGuard = new ResourceActionGuard({
-    minecraft,
+    minecraft: port,
     coordinator: maintenance,
     ensureMaintenanceView,
     inventory: (signal) => minecraft.getResourceReader().inventory(signal),
@@ -1075,8 +1128,19 @@ export function createProductionRuntime(
     },
   });
   const executor = new ActionExecutor(
-    minecraft,
-    safety,
+    port,
+    basic
+      ? {
+          evaluate: (action, ctx) =>
+            action.kind === "say"
+              ? safety.evaluate(action, ctx)
+              : { kind: "deny", reason: "MINECRAFT_CHAT_ONLY" },
+          evaluatePermanent: (action, ctx) =>
+            action.kind === "say"
+              ? safety.evaluatePermanent(action, ctx)
+              : { kind: "deny", reason: "MINECRAFT_CHAT_ONLY" },
+        }
+      : safety,
     confirmations,
     ownerUsername,
     () => taskController.stop("owner_stop"),
@@ -1089,7 +1153,7 @@ export function createProductionRuntime(
     },
     new PendingEffectGuard({
       ledger,
-      minecraft,
+      minecraft: port,
       scope: effectScope,
       lifecycle: resourceGuard,
       requiresScope: () => context.worldSafety.compatibilityVerified,
@@ -1109,7 +1173,7 @@ export function createProductionRuntime(
   });
   const trustedSnapshots = createTrustedSnapshotStore();
   const safetyContextProvider = createTrustedSafetyContextProvider(
-    minecraft,
+    port,
     ownerUsername,
     trustedSnapshots,
     () => context.farmingPreference.snapshot().status === "allowed",
@@ -1152,7 +1216,7 @@ export function createProductionRuntime(
   });
   const autonomy = new AutonomyScheduler({
     mode,
-    minecraft,
+    minecraft: port,
     ownerUsername,
     requestTurn: async (reason) => {
       if (!companion) throw new Error("companion composition is incomplete");
@@ -1161,10 +1225,10 @@ export function createProductionRuntime(
     requestLocalCheck: async (reason) => {
       await companion?.requestAutonomousTurn(reason, { localOnly: true });
     },
-    isBusy: () => companion?.isBusyForAutonomy() ?? true,
+    isBusy: () => basic || (companion?.isBusyForAutonomy() ?? true),
   });
   const survival = new SurvivalController({
-    minecraft,
+    minecraft: port,
     taskController,
     mode,
     executor,
@@ -1185,7 +1249,7 @@ export function createProductionRuntime(
           ? effectScope()
           : null,
     },
-    explorationEnabled: process.env.WHITELILY_RESOURCE_EXPLORATION === "1",
+    explorationEnabled: !basic && process.env.WHITELILY_RESOURCE_EXPLORATION === "1",
     captureLocalWorld: () => {
       const scope = effectScope();
       if (!scope) return;
@@ -1194,7 +1258,7 @@ export function createProductionRuntime(
       return () =>
         saveCurrent() && ownerEpoch === epoch && effectScope()?.worldId === scope.worldId;
     },
-    minecraft,
+    minecraft: port,
     codex,
     mode,
     memories,
@@ -1314,7 +1378,7 @@ export function createProductionRuntime(
       if (!companion) throw new Error("companion composition is incomplete");
       return companion.askOwner(input);
     },
-    minecraft,
+    minecraft: port,
     executor,
     budget,
     safetyContextProvider,
@@ -1357,15 +1421,19 @@ export function createProductionRuntime(
 
   return {
     preferredModel,
-    ensureMaintenanceView,
-    legacyMaintenanceReview: maintenance.legacyReview(),
-    activateWorldIdentity: async () => {
-      const authority = await minecraft.getSaveIdentity(new AbortController().signal);
-      await saveBinding.activate(authority);
-      admittedScope = resourceWorldId();
-      if (admittedScope)
-        unsubscribeReconnect ??= minecraft.onSaveReconnect(() => revalidateSave(true));
-    },
+    ...(basic
+      ? {}
+      : {
+          ensureMaintenanceView,
+          legacyMaintenanceReview: maintenance.legacyReview(),
+          activateWorldIdentity: async () => {
+            const authority = await minecraft.getSaveIdentity(new AbortController().signal);
+            await saveBinding.activate(authority);
+            admittedScope = resourceWorldId();
+            if (admittedScope)
+              unsubscribeReconnect ??= minecraft.onSaveReconnect(() => revalidateSave(true));
+          },
+        }),
     invalidateWorldIdentity: () => {
       retired = true;
       admittedScope = null;
@@ -1388,7 +1456,7 @@ export function createProductionRuntime(
         : selectModel,
     switchModel: (selection, commitPreference) =>
       companion!.switchModel(selection, commitPreference),
-    minecraft,
+    minecraft: port,
     companion,
     executor,
     taskProjection: {
@@ -1711,7 +1779,14 @@ export async function createRuntimeFacade(
       },
     },
     memory: {
-      setScope: (scope) => composition.runtime.companion.setMemoryScope?.(scope),
+      setScope: (scope) => {
+        if (
+          options.worldSafety?.basicJavaVersion !== undefined &&
+          (scope.mode !== "global" || scope.worldId !== undefined)
+        )
+          throw new Error("SAVE_IDENTITY_UNAVAILABLE");
+        composition.runtime.companion.setMemoryScope?.(scope);
+      },
     },
     ownerMessage: {
       submit: (text) => composition.runtime.companion.submitOwnerMessage?.(text) ?? false,

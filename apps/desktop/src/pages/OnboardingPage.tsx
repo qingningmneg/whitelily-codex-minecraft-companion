@@ -8,6 +8,10 @@ import {
   autoConnectPreferenceSchema,
   type AutoConnectPreference,
 } from "../../../../src/desktop/autoConnectPreference";
+import {
+  minecraftJavaVersions,
+  supportsMinecraftVersion,
+} from "../../../../src/minecraft/javaCompatibility.js";
 import type { SafetyPreset } from "../../../../src/safety/safetyPreset";
 import type { Pcl2Candidate } from "../../src-main/discovery/pcl2Discovery";
 import type { LanCandidate } from "../../src-main/discovery/lanDetector";
@@ -786,6 +790,7 @@ export function OnboardingPage({
     }
     const initial = new Map<string, CandidateComponentEntry>();
     for (const candidate of lanCandidates) {
+      if (candidate.version !== "1.21.5") continue;
       initial.set(candidate.id, {
         status: null,
         loading: true,
@@ -797,6 +802,7 @@ export function OnboardingPage({
     }
     setComponentEntries(initial);
     for (const candidate of lanCandidates) {
+      if (candidate.version !== "1.21.5") continue;
       void api.getMinecraftComponentStatus(candidate.id).then(
         (status) => {
           if (
@@ -874,6 +880,7 @@ export function OnboardingPage({
   };
 
   const installComponents = async (candidate: LanCandidate): Promise<void> => {
+    if (candidate.version !== "1.21.5") return;
     const generation = componentGeneration.current;
     const entry = componentEntriesRef.current.get(candidate.id);
     if (!entry || entry.pending || !entry.status || isUnsupportedComponentStatus(entry.status)) {
@@ -931,7 +938,15 @@ export function OnboardingPage({
     async (candidateId: string, automatic = false): Promise<void> => {
       if (offlinePending.current || connectionInFlight.current || preferenceWritePending.current)
         return;
-      if (!componentStatusAllowsConfirmation(componentEntriesRef.current.get(candidateId))) return;
+      const candidate = lanCandidates.find((item) => item.id === candidateId);
+      if (!candidate || !supportsMinecraftVersion(candidate.version)) return;
+      const basic = candidate.version !== "1.21.5";
+      if (
+        basic
+          ? automatic
+          : !componentStatusAllowsConfirmation(componentEntriesRef.current.get(candidateId))
+      )
+        return;
       const generation = flowGeneration.current;
       const autoGeneration = autoConnectGeneration.current;
       const operation = {};
@@ -960,13 +975,20 @@ export function OnboardingPage({
         const confirmed = await api.confirmLanCandidate(candidateId);
         candidateConfirmed = true;
         if (!isCurrent()) return;
+        if (confirmed.version !== candidate.version || confirmed.port !== candidate.port)
+          throw new Error("LAN_CANDIDATE_CHANGED");
         const bound = await api.bindConfirmedWorld({
           expectedRevision: profile.revision,
-          label: profile.value?.label ?? `Minecraft ${confirmed.version}`,
+          label:
+            profile.value?.label && !/^Minecraft [0-9.]+$/u.test(profile.value.label)
+              ? profile.value.label
+              : `Minecraft ${confirmed.version}`,
         });
         if (!isCurrent()) return;
         if (!bound.value) throw new Error("MINECRAFT_CONNECT_FAILED");
-        if (connectionPreset === "standard") {
+        if (basic && bound.value.safetyPreset !== "conservative")
+          throw new Error("MINECRAFT_CONNECT_FAILED");
+        if (!basic && connectionPreset === "standard") {
           const updated = await api.updateSafetyProfile({
             expectedRevision: bound.revision,
             safetyPreset: "standard",
@@ -989,7 +1011,11 @@ export function OnboardingPage({
         setErrorKey(key);
         if (candidateConfirmed && isActionRecoveryErrorKey(key)) {
           setActionRecoveryAvailable(true);
-        } else if (key === "onboarding.error.LAN_CANDIDATE_EXPIRED" || candidateConfirmed) {
+        } else if (
+          key === "onboarding.error.LAN_CANDIDATE_EXPIRED" ||
+          key === "onboarding.error.MINECRAFT_VERSION_UNVERIFIED" ||
+          candidateConfirmed
+        ) {
           restartLanDiscovery(key);
           setErrorKey(key);
         }
@@ -1000,7 +1026,15 @@ export function OnboardingPage({
         }
       }
     },
-    [api, connectionPreset, connectionIsCurrent, onReady, persist, restartLanDiscovery],
+    [
+      api,
+      connectionPreset,
+      connectionIsCurrent,
+      lanCandidates,
+      onReady,
+      persist,
+      restartLanDiscovery,
+    ],
   );
 
   const saveConnectionPreference = async (
@@ -1480,6 +1514,8 @@ export function OnboardingPage({
             <fieldset
               className="preset-options"
               disabled={
+                (lanCandidates.length > 0 &&
+                  !lanCandidates.some((entry) => entry.version === "1.21.5")) ||
                 connectingCandidate !== null ||
                 actionRecoveryAvailable ||
                 actionRetryPending ||
@@ -1565,6 +1601,14 @@ export function OnboardingPage({
             <div className="instruction-card">
               <strong>{translate(locale, "onboarding.lan.instructionsTitle")}</strong>
               <p>{translate(locale, "onboarding.lan.instructionsBody")}</p>
+              <details>
+                <summary>{translate(locale, "onboarding.lan.basicVersions")}</summary>
+                <p>
+                  {minecraftJavaVersions
+                    .filter((version) => version !== "1.21.5")
+                    .join(locale === "zh-CN" ? "、" : ", ")}
+                </p>
+              </details>
             </div>
             {lanCandidates.length > 0 ? (
               <div className="lan-candidate-list">
@@ -1579,18 +1623,21 @@ export function OnboardingPage({
                         actionRecoveryAvailable ||
                         actionRetryPending ||
                         autoConnectPending ||
-                        !componentStatusAllowsConfirmation(componentEntries.get(candidate.id))
+                        (candidate.version === "1.21.5" &&
+                          !componentStatusAllowsConfirmation(componentEntries.get(candidate.id)))
                       }
                       onConfirm={(id) => void confirmAndConnect(id)}
                     />
-                    <CandidateComponentControls
-                      entry={componentEntries.get(candidate.id)}
-                      locale={locale}
-                      onSelectionChange={(component, selected) =>
-                        updateComponentSelection(candidate.id, component, selected)
-                      }
-                      onInstall={() => void installComponents(candidate)}
-                    />
+                    {candidate.version === "1.21.5" ? (
+                      <CandidateComponentControls
+                        entry={componentEntries.get(candidate.id)}
+                        locale={locale}
+                        onSelectionChange={(component, selected) =>
+                          updateComponentSelection(candidate.id, component, selected)
+                        }
+                        onInstall={() => void installComponents(candidate)}
+                      />
+                    ) : null}
                   </div>
                 ))}
               </div>

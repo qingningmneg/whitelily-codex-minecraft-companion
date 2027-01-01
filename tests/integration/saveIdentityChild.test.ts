@@ -38,6 +38,63 @@ const addition = (expectedRevision: number) => ({
 });
 
 describe("child current save authority", () => {
+  it.each(["1.21.11", "1.20.1", "unknown", "1.21.5"])(
+    "scopes the private Java %s binding without borrowing save authority",
+    async (version) => {
+      const f = await stores();
+      const seen: import("../../src/safety/safetyProfile.js").RuntimeSafetyConfiguration[] = [];
+      const current = {
+        ...binding,
+        ownerUsername: "HarnessOwner",
+        javaSession: { ...binding.javaSession, version },
+      };
+      const harness = createDesktopChildHarness({
+        worldProfiles: f.worlds,
+        memories: f.memories,
+        lazyRuntime: true,
+        now: () => 2000,
+        getConfirmedWorldBinding: async () => current,
+        createRuntime: async (_connection, initialRevision, _selection, safety) => {
+          seen.push(safety);
+          return new RuntimeFacade({
+            initialRevision,
+            lifecycle: { start: async () => {}, stop: async () => {} },
+          });
+        },
+      });
+      try {
+        for (const [id, command] of [
+          ["confirm", { kind: "set_confirmed_connection", proof: current.proof }],
+          ["bind", { kind: "bind_confirmed_world", expectedRevision: 0, label: "Java fixture" }],
+          ["start", { kind: "start_runtime" }],
+        ] as const) {
+          harness.send(request(id, command));
+          expect(await harness.nextResponse()).toMatchObject({ id, ok: true });
+        }
+        if (version === "1.21.5") {
+          expect(seen[0]).toMatchObject({
+            compatibilityVerified: true,
+            activateSaveIdentity: expect.any(Function),
+          });
+          expect(seen[0]?.basicJavaVersion).toBeUndefined();
+        } else {
+          expect(seen).toEqual([
+            version === "unknown"
+              ? { compatibilityVerified: false }
+              : {
+                  compatibilityVerified: false,
+                  requestedPreset: "conservative",
+                  basicJavaVersion: version,
+                },
+          ]);
+          harness.send(request("write", addition(0)));
+          expect(await harness.nextResponse()).toMatchObject({ id: "write", ok: false });
+        }
+      } finally {
+        await harness.server.stop();
+      }
+    },
+  );
   it("does not turn persisted or provisional profile identity into implicit memory authority", async () => {
     const f = await stores();
     await f.worlds.bindConfirmedWorld(0, binding);

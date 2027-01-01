@@ -106,7 +106,7 @@ function assertAttestationShape(
 }
 
 describe("public release readiness", () => {
-  it("attests the current beta.3 installer lifecycle without personal host details", async () => {
+  it("retains the historical beta.3 candidate independently of the current installer", async () => {
     const attestationPath =
       "docs/release-evidence/WhiteLily-0.2.0-beta.3-installer-lifecycle.attestation.json";
     const attestation = JSON.parse(await readFile(attestationPath, "utf8")) as unknown;
@@ -189,9 +189,11 @@ describe("public release readiness", () => {
       readFile("packaging/electron/runtime-manifest.json", "utf8"),
       readFile("packaging/electron/public-installer-baselines.json", "utf8"),
     ]);
-    expect(JSON.parse(rootPackage).version).toBe(record.productVersion);
-    expect(JSON.parse(desktopPackage).version).toBe(record.productVersion);
-    expect(JSON.parse(runtimeManifest).productVersion).toBe(record.productVersion);
+    const currentVersion = "0.2.0-beta.4";
+    expect(record.productVersion).not.toBe(currentVersion);
+    expect(JSON.parse(rootPackage).version).toBe(currentVersion);
+    expect(JSON.parse(desktopPackage).version).toBe(currentVersion);
+    expect(JSON.parse(runtimeManifest).productVersion).toBe(currentVersion);
     expect(JSON.parse(baselineContract).baselines).toContainEqual({
       version: "0.2.0-beta.1",
       releaseTag: record.publicBaseline.releaseTag,
@@ -216,6 +218,12 @@ describe("public release readiness", () => {
       { encoding: "utf8" },
     );
     expect(verification.status, `${verification.stdout}\n${verification.stderr}`).toBe(0);
+    expect(JSON.parse(verification.stdout)).toEqual({
+      currentVersion,
+      attestedVersion: record.productVersion,
+      attestedCandidateSha256: record.candidate.sha256,
+      localArtifactCheck: expect.stringMatching(/^(skipped|verified)$/u),
+    });
   });
 
   it("retains beta.2 as the exact known historical lifecycle record", async () => {

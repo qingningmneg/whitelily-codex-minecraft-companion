@@ -494,6 +494,87 @@ describe("createWorldSnapshot", () => {
 });
 
 describe("MineflayerAdapter", () => {
+  describe("confirmed Java chat-only connection", () => {
+    it.each([
+      ["1.20.1", 763],
+      ["1.21.11", 774],
+      ["1.21.10", 773],
+    ] as const)(
+      "checks %s and publishes chat without evidence or transport reuse",
+      async (version, protocolVersion) => {
+        const bot = Object.assign(new FakeBot(), {
+          version: version === "1.21.10" ? "1.21.9" : version,
+          protocolVersion,
+        });
+        createBot.mockReturnValue(bot);
+        const originalWrite = bot._client.write;
+        const adapter = createOwnedAdapter({ ...config(), basicJavaVersion: version });
+        const events = vi.fn();
+        adapter.onEvent(events);
+        const pending = adapter.connect();
+        await settleMicrotasks();
+        expect(issueProof).toHaveBeenCalledWith(25565);
+        expect(createBot).toHaveBeenCalledWith(
+          expect.objectContaining({
+            host: "127.0.0.1",
+            auth: "offline",
+            fakeHost: expect.stringContaining("WL1"),
+          }),
+        );
+        bot.emit("chat", "TestOwner", "early");
+        expect(events).not.toHaveBeenCalled();
+        bot.emit("spawn");
+        await pending;
+        expect(events).toHaveBeenCalledWith({ kind: "connected" });
+        bot.emit("chat", "TestOwner", "hello");
+        expect(events).toHaveBeenCalledWith({
+          kind: "chat",
+          username: "TestOwner",
+          message: "hello",
+        });
+        await adapter.say("hi");
+        expect(bot.chat).toHaveBeenCalledWith("hi");
+        await expect(adapter.say("/op TestOwner")).rejects.toThrow();
+        await expect(adapter.getSaveIdentity(new AbortController().signal)).rejects.toThrow(
+          "SAVE_IDENTITY_UNAVAILABLE",
+        );
+        expect(originalWrite).not.toHaveBeenCalled();
+        bot.emit("end");
+        await settleMicrotasks();
+        expect(events).toHaveBeenCalledWith(expect.objectContaining({ kind: "connection_failed" }));
+        expect(createBot).toHaveBeenCalledTimes(1);
+      },
+    );
+
+    it.each(["unknown", "1.21.5", "1.18.2"])("rejects %s as a chat-only fallback", (version) => {
+      expect(() => new MineflayerAdapter({ ...config(), basicJavaVersion: version })).toThrow(
+        "MINECRAFT_VERSION_UNVERIFIED",
+      );
+      expect(createBot).not.toHaveBeenCalled();
+    });
+
+    it("fails closed before publishing the wrong protocol or an unverified session", async () => {
+      const bot = Object.assign(new FakeBot(), { version: "1.21.5", protocolVersion: 770 });
+      createBot.mockReturnValue(bot);
+      const adapter = createOwnedAdapter({ ...config(), basicJavaVersion: "1.21.11" });
+      const events = vi.fn();
+      adapter.onEvent(events);
+      const pending = adapter.connect();
+      await settleMicrotasks();
+      bot.emit("spawn");
+      await expect(pending).rejects.toThrow("MINECRAFT_VERSION_UNVERIFIED");
+      expect(events).not.toHaveBeenCalled();
+      expect(bot.end).toHaveBeenCalled();
+    });
+
+    it("does not convert proof failure into a direct login", async () => {
+      issueProof.mockRejectedValue(new Error("unavailable"));
+      const adapter = createOwnedAdapter({ ...config(), basicJavaVersion: "1.20.1" });
+      await expect(adapter.connect()).rejects.toMatchObject({ code: "MINECRAFT_BRIDGE_REQUIRED" });
+      expect(createBot).not.toHaveBeenCalled();
+    });
+  });
+
   describe("placement inventory wakeup", () => {
     async function setup() {
       const bot = new FakeBot();

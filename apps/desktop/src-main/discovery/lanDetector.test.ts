@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { zipSync } from "fflate";
 import { describe, expect, it, vi } from "vitest";
 import {
   FIXED_JAVA_LISTENER_PROBE_SCRIPT,
@@ -178,6 +179,79 @@ function minecraftCommandLine(instanceId: string, versionJarPath: string): strin
 }
 
 describe("fixed Java listener probe", () => {
+  it("keeps the full PowerShell command within the Windows launch limit", () => {
+    const quoted = FIXED_JAVA_LISTENER_PROBE_SCRIPT.replace(/(\\*)"/gu, '$1$1\\"');
+    expect(quoted.length + 512).toBeLessThan(32767);
+  });
+
+  it.runIf(process.platform === "win32")(
+    "requires Prism instance, classpath and JAR metadata to agree",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "wl prism "));
+      try {
+        const version = "1.21.8";
+        const launcher = join(root, "NewLaunch.jar");
+        await writeFile(launcher, "fixture");
+        const mc = { uid: "net.minecraft", version, cachedVersion: version };
+        const pack = (components: unknown[]) => JSON.stringify({ formatVersion: 1, components });
+        const manifest = pack([mc, { uid: "net.fabricmc.fabric-loader", version: "0.16.14" }]);
+        const descriptor = JSON.stringify({
+          id: version,
+          name: version,
+          stable: true,
+          protocol_version: 772,
+        });
+        const fixture = async (id: string, metadata = manifest, game = descriptor) => {
+          const instance = join(root, id);
+          const folder = join(instance, "libraries", "com", "mojang", "minecraft", version);
+          await mkdir(folder, { recursive: true });
+          const jar = join(folder, "minecraft-1.21.8-client.jar");
+          await writeFile(jar, zipSync({ "version.json": Buffer.from(game) }));
+          await writeFile(join(instance, "mmc-pack.json"), metadata);
+          const command = `javaw.exe -Duser.language=en -Xmx2048m "-Djava.library.path=${instance}/natives" -cp "${launcher};${jar}" org.prismlauncher.EntryPoint`;
+          return { command, jar };
+        };
+        const { command, jar } = await fixture("private instance");
+        const commands = [
+          command,
+          command.replace("org.prismlauncher.EntryPoint", "other.Main"),
+          command.replace("-Xmx2048m", "other.Main"),
+          command.replace(launcher, join(root, "missing", "NewLaunch.jar")),
+          command.replace(jar, jar + ";" + jar),
+          command.replace(jar, jar + ";C:\\versions\\other\\other.jar"),
+          command.replace("private instance/natives", "unknown/natives"),
+          command + " --version 1.21.8",
+          (await fixture("disabled", pack([{ ...mc, disabled: true }]))).command,
+          (await fixture("wrong", pack([{ ...mc, version: "1.21.7" }]))).command,
+          (await fixture("cached", pack([{ ...mc, cachedVersion: "1.21.7" }]))).command,
+          (await fixture("duplicate", pack([mc, mc]))).command,
+          (
+            await fixture(
+              "keys",
+              manifest.replace('"version":', '"ver\\u0073ion":"1.21.7","version":'),
+            )
+          ).command,
+          (await fixture("otherGame", manifest, descriptor.replaceAll(version, "1.21.7"))).command,
+          (await fixture("wrongProtocol", manifest, descriptor.replace("772", "774"))).command,
+          (await fixture("snapshot", manifest, descriptor.replace("true", "false"))).command,
+          (await fixture("oversize", manifest, descriptor + " ".repeat(65537))).command,
+          (await fixture("broken", manifest, "invalid")).command,
+        ];
+        const records = await runRealFixedJavaListenerProbeScript(
+          root,
+          commands.map((commandLine, i) => ({ commandLine, pid: 100 + i, port: 42000 + i })),
+        );
+        expect(records.map((record) => record.version)).toEqual(
+          commands.map((_, i) => (i === 0 ? version : null)),
+        );
+        expect(JSON.stringify(records)).not.toContain("private instance");
+      } finally {
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+    20000,
+  );
+
   it("excludes Gradle daemon listeners only when the daemon is the Java main class", async () => {
     const root = await mkdtemp(join(tmpdir(), "whitelily-gradle-probe-"));
     try {
@@ -260,6 +334,41 @@ describe("fixed Java listener probe", () => {
     }
   });
 
+  it("extracts stable versions from vanilla and custom profiles without leaking the profile name", async () => {
+    const root = await mkdtemp(join(tmpdir(), "whitelily-release-probe-"));
+    try {
+      const metadata = [
+        { id: "1.20.1" },
+        { id: "1.18.2" },
+        { id: "custom-fabric", inheritsFrom: "1.21.4" },
+        { id: "custom-forge", clientVersion: "1.19" },
+        { id: "1.21.5", clientVersion: "1.20.1" },
+        { id: "conflict", clientVersion: "1.21.5", inheritsFrom: "1.21.4" },
+        { id: "not-a-release", clientVersion: "24w01a" },
+      ];
+      const fixtures = await Promise.all(
+        metadata.map(async (m, i) => ({
+          commandLine: minecraftCommandLine(m.id, await writeVersionFixture(root, m.id, m)),
+          pid: 4501 + i,
+          port: 52001 + i,
+        })),
+      );
+      const result = await runRealFixedJavaListenerProbeScript(root, fixtures);
+      expect(result.map((record) => record.version)).toEqual([
+        "1.20.1",
+        "1.18.2",
+        "1.21.4",
+        "1.19",
+        null,
+        null,
+        null,
+      ]);
+      expect(JSON.stringify(result)).not.toMatch(/custom|conflict|fabric|forge|24w01a/iu);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("verifies a quoted custom PCL2 instance from its exact bounded version metadata", async () => {
     const root = await mkdtemp(join(tmpdir(), "whitelily-version-probe-"));
     try {
@@ -302,7 +411,7 @@ describe("fixed Java listener probe", () => {
       const wrongVersionId = "wrong-version";
       const wrongVersionJar = await writeVersionFixture(root, wrongVersionId, {
         id: wrongVersionId,
-        clientVersion: "1.21.4",
+        clientVersion: "1.21.4-pre1",
       });
       const mismatchedId = "mismatched-id";
       const mismatchedJar = await writeVersionFixture(root, mismatchedId, {
@@ -328,7 +437,7 @@ describe("fixed Java listener probe", () => {
       const substringId = "substring-lookalike";
       const substringJar = await writeVersionFixture(root, substringId, {
         id: substringId,
-        clientVersion: "1.21.50",
+        clientVersion: "1.21.5-private",
       });
       const duplicateMetadataId = "duplicate-metadata";
       const duplicateMetadataDirectory = join(root, "versions", duplicateMetadataId);
@@ -527,7 +636,7 @@ describe("fixed Java listener probe", () => {
       String.raw`Get-CimInstance Win32_Process -Filter "ProcessId = $pidValue"`,
     );
     expect(FIXED_JAVA_LISTENER_PROBE_SCRIPT).not.toContain("$args");
-    expect(FIXED_JAVA_LISTENER_PROBE_SCRIPT).toContain("return '1.21.5'");
+    expect(FIXED_JAVA_LISTENER_PROBE_SCRIPT).toContain("return $release");
     expect(FIXED_JAVA_LISTENER_PROBE_SCRIPT).not.toContain("$Matches[1]");
   });
 
@@ -557,7 +666,7 @@ describe("fixed Java listener probe", () => {
     expect(JSON.stringify(result)).not.toMatch(/accessToken|secret|Profiles|commandLine/iu);
   });
 
-  it.each(["accessToken_secret", "Alice.Private", "1.21.50"])(
+  it.each(["accessToken_secret", "Alice.Private", "1.21.5-pre1", "1.021.5"])(
     "never publishes command-line-derived version lookalike %s",
     async (version) => {
       const execFile: ExecFilePort = (_file, _args, _options, callback) => {
@@ -767,6 +876,105 @@ describe("local Minecraft LAN detector", () => {
     await expect(detector.detectLanCandidates()).resolves.toEqual([]);
   });
 
+  it.each([null, "1.18.2", "1.21.50", "24w10a"])(
+    "never verifies or signs an unsupported release %s",
+    async (version) => {
+      const verifyProtocol = vi.fn(async () => true);
+      const record: JavaListenerProbeRecord = {
+        localAddress: "127.0.0.1",
+        localPort: 51321,
+        pid: 4200,
+        processName: "javaw.exe",
+        processStartedAt: 100,
+        version,
+      };
+      const detector = new LanDetector({
+        probe: async () => ({ records: [record], diagnostic: null }),
+        verifyProtocol,
+      });
+      const [candidate] = await detector.detectLanCandidates();
+      const apply = vi.fn();
+      await expect(detector.confirmLanCandidate(candidate!.id, apply)).rejects.toThrow(
+        "MINECRAFT_VERSION_UNVERIFIED",
+      );
+      expect(verifyProtocol).not.toHaveBeenCalled();
+      expect(apply).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["failure", "exception", "drift", "redeem", "success"] as const)(
+    "checks LAN protocol before signing a basic session (%s)",
+    async (mode) => {
+      let version = "1.20.1";
+      const verifyProtocol = vi.fn(async () => {
+        if (mode === "exception") throw Error("transport");
+        return mode !== "failure";
+      });
+      const detector = new LanDetector({
+        probe: async () => ({
+          records: [
+            {
+              localAddress: "127.0.0.1",
+              localPort: 51321,
+              pid: 4200,
+              processName: "javaw.exe",
+              processStartedAt: 100,
+              version,
+            },
+          ],
+          diagnostic: null,
+        }),
+        verifyProtocol,
+      });
+      const [candidate] = await detector.detectLanCandidates();
+      expect(candidate!.version).toBe("1.20.1");
+      if (mode === "drift") version = "1.21.5";
+      const apply = vi.fn(async (proof: ConfirmedConnectionProof) => ({
+        status: "configured" as const,
+        port: proof.port,
+        confirmedAt: proof.issuedAt,
+      }));
+      const result = detector.confirmLanCandidate(candidate!.id, apply);
+      if (mode === "redeem" || mode === "success") {
+        await expect(result).resolves.toMatchObject({ version: "1.20.1" });
+        if (mode === "redeem") version = "1.21.5";
+        const redeem = detector.redeemConfirmedProof(apply.mock.calls[0]![0]);
+        if (mode === "redeem") await expect(redeem).rejects.toThrow("LAN_CONFIRMATION_FAILED");
+        else await expect(redeem).resolves.toMatchObject({ version: "1.20.1" });
+      } else {
+        await expect(result).rejects.toThrow(
+          mode === "drift" ? "LAN_CANDIDATE_CHANGED" : "MINECRAFT_VERSION_UNVERIFIED",
+        );
+        expect(apply).not.toHaveBeenCalled();
+      }
+      if (mode === "drift") expect(verifyProtocol).not.toHaveBeenCalled();
+      else expect(verifyProtocol).toHaveBeenCalledExactlyOnceWith(51321, "1.20.1");
+      await expect(detector.confirmLanCandidate(candidate!.id, apply)).rejects.toThrow(
+        "LAN_CANDIDATE_EXPIRED",
+      );
+    },
+  );
+
+  it("blocks conflicting releases on a dual-stack socket regardless of record order", async () => {
+    const first: JavaListenerProbeRecord = {
+      localAddress: "127.0.0.1",
+      localPort: 51321,
+      pid: 4200,
+      processName: "javaw.exe",
+      processStartedAt: 100,
+      version: "1.20.1",
+    };
+    const second = { ...first, localAddress: "::1", version: "1.21.5" };
+    for (const records of [
+      [first, second],
+      [second, first],
+    ]) {
+      const detector = new LanDetector({ probe: async () => ({ records, diagnostic: null }) });
+      const candidates = await detector.detectLanCandidates();
+      expect(candidates.map((c) => c.version)).toEqual(["unknown"]);
+    }
+  });
+
   it("re-probes immediately, consumes the candidate once, and rejects stale or reused identity", async () => {
     let now = 1_000;
     let records: readonly JavaListenerProbeRecord[] = [
@@ -776,7 +984,7 @@ describe("local Minecraft LAN detector", () => {
         pid: 4200,
         processName: "javaw.exe",
         processStartedAt: 1785196800123,
-        version: null,
+        version: "1.20.1",
       },
     ];
     const detector = new LanDetector({
@@ -799,7 +1007,7 @@ describe("local Minecraft LAN detector", () => {
     ).resolves.toEqual({
       status: "confirmed",
       port: 51321,
-      version: "unknown",
+      version: "1.20.1",
       confirmedAt: 1_000,
     });
     expect(proofs).toEqual([
@@ -849,7 +1057,7 @@ describe("local Minecraft LAN detector", () => {
       pid: 4200,
       processName: "java.exe",
       processStartedAt: 1785196800123,
-      version: null,
+      version: "1.20.1",
     };
     const detector = new LanDetector({
       probe: async () => {

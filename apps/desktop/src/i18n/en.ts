@@ -197,11 +197,16 @@ export const en = {
     "Confirmation binds the selected world and starts your companion. Conservative leaves terrain unchanged; Standard allows bounded world actions.",
   "onboarding.lan.instructionsTitle": "Open the world to LAN first",
   "onboarding.lan.instructionsBody":
-    "Use PCL2 to launch Minecraft Java 1.21.5, enter the intended world, and open it to LAN manually. WhiteLily scans every second at first, then continues automatically at a lower frequency; manual refresh remains available.",
+    "Launch Minecraft Java with PCL2, enter your world and open it to LAN. WhiteLily scans automatically. You can refresh manually. Version 1.21.5 supports all features. Other compatible versions require manual confirmation.",
   "onboarding.lan.candidate": "Detected local Minecraft instance",
   "onboarding.lan.port": "Port {port}",
   "onboarding.lan.version": "Minecraft {version}",
   "onboarding.lan.versionUnknown": "Minecraft version unknown",
+  "onboarding.lan.basicVersions": "Java versions with basic compatibility only",
+  "onboarding.lan.basicMode":
+    "Basic compatibility mode is chat only and requires manual connection. Component installation and elevated actions are disabled. Your local LAN world must allow local companions. Servers that require authentication need a matching Bridge.",
+  "onboarding.lan.unsupportedVersion":
+    "This version is unsupported. Choose Java 1.21.5 or a stable release from 1.19 onward supported by both the client and protocol library.",
   "onboarding.lan.observed": "Just discovered",
   "onboarding.lan.confirm": "Confirm and connect",
   "onboarding.lan.connecting": "Connecting",
@@ -258,7 +263,7 @@ export const en = {
   "onboarding.error.LAN_CANDIDATE_EXPIRED":
     "The candidate expired. Open the world to LAN again; WhiteLily keeps detecting automatically, and you can also refresh manually.",
   "onboarding.error.MINECRAFT_VERSION_UNVERIFIED":
-    "The Minecraft version could not be verified. Confirm the target world is 1.21.5.",
+    "The Minecraft version could not be verified. The running instance lacks reliable version information or the LAN protocol check failed. Open the intended world to LAN and refresh.",
   "onboarding.error.OFFLINE_UNAVAILABLE":
     "Unable to confirm the companion has stopped. Check its status and try again.",
   "onboarding.error.MINECRAFT_CONNECT_FAILED":

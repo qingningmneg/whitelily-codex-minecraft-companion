@@ -44,7 +44,7 @@
     ${NSD_CreateCheckbox} 0 38u 100% 12u "WhiteLily Bridge（官方认证局域网连接，必需） / official-auth LAN bridge (required)"
     Pop $WhiteLilyBridgeCheckbox
     ${NSD_Check} $WhiteLilyBridgeCheckbox
-    ${NSD_CreateCheckbox} 0 56u 100% 12u "WhiteLily Avatar（可选外观，包含 Fabric API 与 GeckoLib） / optional avatar with Fabric API and GeckoLib"
+    ${NSD_CreateCheckbox} 0 56u 100% 12u "WhiteLily Avatar（可选外观，包含 Fabric API） / optional avatar with Fabric API"
     Pop $WhiteLilyAvatarCheckbox
     ${NSD_Check} $WhiteLilyAvatarCheckbox
     nsDialogs::Show

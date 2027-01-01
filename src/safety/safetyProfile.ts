@@ -16,6 +16,8 @@ export interface RuntimeSafetyConfiguration {
   /** Carried only by the existing confirmed child-world binding, never renderer/model input. */
   readonly resourceWorldId?: string;
   readonly requestedPreset?: SafetyPreset;
+  /** Chat-only admission from a confirmed, version-checked local Java listener. */
+  readonly basicJavaVersion?: string;
   readonly compatibilityVerified: boolean;
 }
 

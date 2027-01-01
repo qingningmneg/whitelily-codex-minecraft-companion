@@ -3866,3 +3866,64 @@ describe("Windows CLI", () => {
     expect(deleted).toEqual(["C:\\WhiteLily\\data\\stop.request"]);
   });
 });
+
+describe("basic Java production composition", () => {
+  it("starts without save/MCP world authority, permits speech only and refuses a world memory scope", async () => {
+    const files = await createCliHarness();
+    cleanups.push(files.cleanup);
+    const configPath = join(files.directory, "config.toml");
+    await writeFile(configPath, validConfig);
+    const { createProductionRuntime } = await import("../../src/app.js");
+    const codex = new CodexAppServerClient(realCodexConfig);
+    let production!: import("../../src/app.js").AppRuntime;
+    const say = vi.spyOn(MineflayerAdapter.prototype, "say").mockResolvedValue();
+    const jump = vi.spyOn(MineflayerAdapter.prototype, "jump").mockResolvedValue();
+    const proof = vi
+      .spyOn(MineflayerAdapter.prototype, "getSaveIdentity")
+      .mockRejectedValue(new Error("unexpected save access"));
+    const facade = await createRuntimeFacade(configPath, {
+      cwd: files.directory,
+      ownerIdentity: controlledOwnerIdentity("TestOwner").ownerIdentity,
+      worldSafety: {
+        basicJavaVersion: "1.21.11",
+        compatibilityVerified: false,
+        requestedPreset: "conservative",
+      },
+      confirmedMinecraftConnection: { host: "127.0.0.1", port: 51321 },
+      runtimeFactory(context) {
+        production = createProductionRuntime(context, codex);
+        expect(production.activateWorldIdentity).toBeUndefined();
+        expect(production.ensureMaintenanceView).toBeUndefined();
+        expect(production.legacyMaintenanceReview).toBeUndefined();
+        vi.spyOn(production.minecraft, "connect").mockResolvedValue();
+        vi.spyOn(production.minecraft, "disconnect").mockResolvedValue();
+        vi.spyOn(production.mcp, "start").mockResolvedValue();
+        vi.spyOn(production.mcp, "stop").mockResolvedValue();
+        vi.spyOn(production.codex, "assertChatGptLogin").mockResolvedValue();
+        vi.spyOn(production.codex, "start").mockResolvedValue();
+        vi.spyOn(production.codex, "listModels").mockResolvedValue([production.preferredModel]);
+        vi.spyOn(production.codex, "stop").mockResolvedValue();
+        vi.spyOn(production.companion, "start").mockResolvedValue();
+        vi.spyOn(production.companion, "stop").mockResolvedValue();
+        return production;
+      },
+    });
+    try {
+      await facade.start();
+      const port =
+        production.minecraft as import("../../src/minecraft/minecraftPort.js").MinecraftPort;
+      await port.say("hello");
+      expect(say).toHaveBeenCalledWith("hello");
+      await expect(port.jump(new AbortController().signal)).rejects.toThrow("MINECRAFT_CHAT_ONLY");
+      expect(jump).not.toHaveBeenCalled();
+      expect(port.teleportToOwner).toBeUndefined();
+      expect(port.getResourceEvidence).toBeUndefined();
+      expect(proof).not.toHaveBeenCalled();
+      expect(() => facade.setMemoryScope({ mode: "world", worldId: "previous" })).toThrow(
+        "SAVE_IDENTITY_UNAVAILABLE",
+      );
+    } finally {
+      await facade.stop("process_exit");
+    }
+  });
+});

@@ -8,7 +8,7 @@
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-[Windows x64 预发布安装包 beta.3](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/windows-0.2.0-beta.3) 早于这次源码更新。要验证下文中的最新改动，请从此分支构建。旧版 [Windows 公测安装包 beta.1](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1) 只支持 ChatGPT 登录，未包含 R32.3 的新玩法。要体验下方示例，请使用这个分支。
+**换电脑安装**　[查看 beta.4 快速安装指南](docs/quickstart.md)，可选已有 Fabric 实例或新建独立整合包。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
 
 **连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 

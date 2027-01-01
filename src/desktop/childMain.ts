@@ -1,3 +1,4 @@
+import { minecraftJavaVersions } from "../minecraft/javaCompatibility.js";
 import type { Readable, Writable } from "node:stream";
 import { dirname, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -267,7 +268,7 @@ export async function createDefaultDesktopChildServices(
       mineflayer: "4.37.1",
     },
     compatibilityManifest: {
-      minecraftJava: ["1.21.5"],
+      minecraftJava: [...minecraftJavaVersions],
       supportLevel: "public-beta",
     },
     configSchemaSummary: {

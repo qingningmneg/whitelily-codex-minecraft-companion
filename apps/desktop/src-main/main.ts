@@ -20,6 +20,7 @@ import { Pcl2Discovery } from "./discovery/pcl2Discovery.js";
 import { WorldBindingAuthority } from "./discovery/worldBindingAuthority.js";
 import { LanDetector } from "./discovery/lanDetector.js";
 import { createExternalUrlHandlers, ExternalUrlPolicy } from "./externalUrlPolicy.js";
+import { verifyJavaProtocol } from "./verifyJavaProtocol.js";
 import { registerIpcHandlers } from "./ipcRegistry.js";
 import { exportSerializedJson } from "./safeExportDestination.js";
 import { saveDiagnosticArchive } from "./diagnosticExport.js";
@@ -709,7 +710,10 @@ export async function runElectronMain(): Promise<void> {
             const externalUrlPolicy = new ExternalUrlPolicy();
             const pcl2Discovery = new Pcl2Discovery();
             const connectionDiagnostics = createConnectionDiagnostics(prepared.paths.logRoot);
-            const lanDetector = new LanDetector({ diagnostic: connectionDiagnostics.lan });
+            const lanDetector = new LanDetector({
+              diagnostic: connectionDiagnostics.lan,
+              verifyProtocol: verifyJavaProtocol,
+            });
             const worldAuthority = new WorldBindingAuthority({
               configPath: prepared.paths.configPath,
               lanDetector,

@@ -3,7 +3,8 @@ import { createReadStream } from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 
-const productVersion = "0.2.0-beta.3";
+// This checkout records a historical candidate. Only its pinned bytes are covered.
+const attestedVersion = "0.2.0-beta.3";
 const packageSourceCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const lifecycleValidationCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const candidateBytes = 235_513_345;
@@ -14,8 +15,8 @@ const hostPersistedLastWriteTimeUtc = "2026-08-26T08:04:35.1300993Z";
 const maxAttestationBytes = 32_768;
 const maxJsonDepth = 32;
 const maxJsonValues = 4_096;
-const installerName = `WhiteLily-${productVersion}-windows-x64-setup.exe`;
-const lifecycleName = `WhiteLily-${productVersion}-windows-x64-installer-lifecycle.json`;
+const installerName = `WhiteLily-${attestedVersion}-windows-x64-setup.exe`;
+const lifecycleName = `WhiteLily-${attestedVersion}-windows-x64-installer-lifecycle.json`;
 const canonicalLifecyclePath = `build/electron-installer/${lifecycleName}`;
 const canonicalCandidatePath = `build/electron-installer/${installerName}`;
 const attestationPath =
@@ -335,7 +336,7 @@ function checkAttestation(attestation, baseline) {
     "ATTESTATION_FIELDS_INVALID",
   );
   equal(value.attestationSchemaVersion, 1, "ATTESTATION_SCHEMA_INVALID");
-  equal(value.productVersion, productVersion, "ATTESTATION_VERSION_INVALID");
+  equal(value.productVersion, attestedVersion, "ATTESTATION_VERSION_INVALID");
   equal(value.packageSourceCommit, packageSourceCommit, "ATTESTATION_PACKAGE_COMMIT_INVALID");
   equal(
     value.lifecycleValidationCommit,
@@ -515,9 +516,14 @@ const runtimeManifest = await json(
   relative(repoRoot, "packaging/electron/runtime-manifest.json"),
   "RUNTIME_MANIFEST_REQUIRED",
 );
-equal(rootPackage.version, productVersion, "PRODUCT_VERSION_INVALID");
-equal(desktopPackage.version, productVersion, "PRODUCT_VERSION_INVALID");
-equal(runtimeManifest.productVersion, productVersion, "PRODUCT_VERSION_INVALID");
+// Validate the current package triplet separately from the archived evidence.
+const currentVersion = rootPackage.version;
+const semanticVersion =
+  /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:(?:0|[1-9][0-9]*)|(?:[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))(?:\.(?:(?:0|[1-9][0-9]*)|(?:[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/u;
+if (typeof currentVersion !== "string" || !semanticVersion.test(currentVersion))
+  fail("PRODUCT_VERSION_INVALID");
+equal(desktopPackage.version, currentVersion, "PRODUCT_VERSION_INVALID");
+equal(runtimeManifest.productVersion, currentVersion, "PRODUCT_VERSION_INVALID");
 const baselineContract = requiredObject(
   await json(
     relative(repoRoot, "packaging/electron/public-installer-baselines.json"),
@@ -534,4 +540,10 @@ const attestation = checkAttestation(
   baselines[0],
 );
 const localArtifactCheck = await verifyLocalArtifacts(repoRoot, attestation);
-process.stdout.write(`${JSON.stringify({ productVersion, localArtifactCheck })}\n`);
+const summary = {
+  currentVersion,
+  attestedVersion,
+  attestedCandidateSha256: attestation.candidate.sha256,
+  localArtifactCheck,
+};
+process.stdout.write(JSON.stringify(summary) + "\n");

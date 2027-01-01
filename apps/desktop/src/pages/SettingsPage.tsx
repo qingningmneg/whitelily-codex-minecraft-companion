@@ -10,6 +10,7 @@ import type {
 } from "../../src-main/minecraftComponents.js";
 import type { Locale, MessageKey } from "../i18n/messageKeys.js";
 import { translate } from "../i18n/translator.js";
+import { versionNotice } from "../components/LanCandidateCard.js";
 import { DocumentConflictNotice } from "../components/DocumentConflictNotice.js";
 import { AutoConnectSetting } from "../components/AutoConnectSetting.js";
 import { OrePreviewSetting } from "../components/OrePreviewSetting.js";
@@ -87,6 +88,7 @@ export function SettingsPage({
   const [closeConflict, setCloseConflict] = useState(false);
   const [pending, setPending] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
+  const [versions, setVersions] = useState<readonly string[]>([]);
   const [componentStatus, setComponentStatus] = useState<MinecraftComponentStatus | null>(null);
   const [componentLoading, setComponentLoading] = useState(true);
   const [componentPending, setComponentPending] = useState(false);
@@ -199,20 +201,25 @@ export function SettingsPage({
   const freshComponentCandidate = useCallback(async () => {
     const candidates = await api.detectLanCandidates();
     const now = Date.now();
-    return candidates.find(
-      (candidate) =>
-        candidate.version === "1.21.5" && candidate.observedAt <= now && now < candidate.expiresAt,
+    const current = candidates.filter(
+      (candidate) => candidate.observedAt <= now && now < candidate.expiresAt,
     );
+    return {
+      candidate: current.find((item) => item.version === "1.21.5"),
+      versions: [...new Set(current.map((item) => item.version))],
+    };
   }, [api]);
 
   const refreshComponents = useCallback(async (): Promise<void> => {
     const generation = ++componentGeneration.current;
     setComponentLoading(true);
     setComponentStatus(null);
+    setVersions([]);
     setComponentFailed(false);
     try {
-      const candidate = await freshComponentCandidate();
+      const { candidate, versions } = await freshComponentCandidate();
       if (generation !== componentGeneration.current) return;
+      setVersions(versions);
       if (!candidate) {
         setComponentStatus(null);
         return;
@@ -244,10 +251,12 @@ export function SettingsPage({
     const generation = ++componentGeneration.current;
     setComponentPending(true);
     setComponentStatus(null);
+    setVersions([]);
     setComponentFailed(false);
     try {
-      const candidate = await freshComponentCandidate();
+      const { candidate, versions } = await freshComponentCandidate();
       if (generation !== componentGeneration.current) return;
+      setVersions(versions);
       if (!candidate) throw new Error("candidate unavailable");
       const status = await (operation === "install"
         ? api.installMinecraftComponents(candidate.id, selection)
@@ -585,6 +594,17 @@ export function SettingsPage({
         <JourneySettings api={api} locale={locale} />
         <section className="settings-card minecraft-component-settings">
           <h2>{translate(locale, "minecraft.components.title")}</h2>
+          {versions.map((version) => {
+            const notice = versionNotice(locale, version);
+            return (
+              <p key={version}>
+                {version === "unknown"
+                  ? translate(locale, "onboarding.lan.versionUnknown")
+                  : translate(locale, "onboarding.lan.version", { version })}
+                {notice ? " · " + notice : null}
+              </p>
+            );
+          })}
           {componentSupported ? (
             <>
               <p>{translate(locale, "minecraft.components.verifiedInstance")}</p>
@@ -636,9 +656,9 @@ export function SettingsPage({
                 </>
               ) : null}
             </>
-          ) : (
+          ) : versions.length === 0 ? (
             <p role="status">{translate(locale, "minecraft.components.notDetected")}</p>
-          )}
+          ) : null}
           {componentFailed ? (
             <p role="alert">{translate(locale, "minecraft.components.operationFailed")}</p>
           ) : null}

@@ -437,6 +437,25 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toMatch(/[a-f0-9]{64}/u);
   });
 
+  it("explains basic compatibility without querying or installing full-version components", async () => {
+    const observedAt = Date.now();
+    const desktopApi = api({
+      detectLanCandidates: vi.fn(async () => [
+        {
+          id: "lan_candidate_1234",
+          port: 51321,
+          version: "1.20.1",
+          observedAt,
+          expiresAt: observedAt + 60000,
+        },
+      ]),
+    });
+    renderSettings(desktopApi);
+    expect(await screen.findByText(/Minecraft 1\.20\.1.*Basic compatibility mode/u)).toBeTruthy();
+    expect(desktopApi.getMinecraftComponentStatus).not.toHaveBeenCalled();
+    expect(desktopApi.installMinecraftComponents).not.toHaveBeenCalled();
+  });
+
   it("does not claim an instance is verified when fresh detection finds none", async () => {
     renderSettings(api());
 

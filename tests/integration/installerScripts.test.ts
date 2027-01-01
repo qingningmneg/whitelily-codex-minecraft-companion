@@ -2046,6 +2046,79 @@ describe("WhiteLily isolated installer lifecycle", () => {
     expect(source).toMatch(/\$report\.componentPreferencesKeepPreserved\s+-ne\s+\$true/u);
   });
 
+  it("runs the optional quickstart checks under the same candidate token before beta1", async () => {
+    const source = await readFile(lifecycleScript, "utf8");
+    expect(source).toContain("$PSBoundParameters.ContainsKey('QuickStartPath')");
+    expect(source).toContain("QUICKSTART_MUST_BE_ADJACENT");
+    expect(source).toContain("Invoke-Process $quickFile @('/new','/quiet')");
+    expect(source).toContain("Invoke-Process $quickFile @('/existing','/quiet',");
+    expect(source).toContain("VersionArgumentIndieV2:True");
+    expect(source).toContain("ComponentFileVerifier]::Verify($exportedPack,$packBytes,$packHash)");
+    expect(source).toContain("ComponentFileVerifier]::Verify($jarPath");
+    let offset = -1;
+    for (const stage of [
+      "clean_delete_data",
+      "quick_new_verified",
+      "quick_existing_verified",
+      "quick_uninstalled",
+      "beta1_installed",
+    ]) {
+      const at = source.indexOf("$result.stages.Add('" + stage + "')");
+      expect(at).toBeGreaterThan(offset);
+      offset = at;
+    }
+  });
+
+  it("checks optional quickstart report binding without launching Sandbox", async () => {
+    const source = await readFile(lifecycleScript, "utf8");
+    const first = source.indexOf("    $expectedStages = @(");
+    const end = source.indexOf("    $lifecycleOutput = $report", first);
+    expect(first).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(first);
+    const folder = await createTemporaryRoot("whitelily-quick-check-");
+    const harness = join(folder, "report-check.ps1");
+    await writeFile(
+      harness,
+      [
+        "$ErrorActionPreference = 'Stop'",
+        "Set-StrictMode -Version Latest",
+        "$version='fixture'",
+        "$quickHash='a'*64; $packHash='b'*64; $quickFile=$quickHash; $packFile=$packHash",
+        "function Get-Sha256Hex($inputPath) { return $inputPath }",
+        "function Check-Report {",
+        source.slice(first, end),
+        "}",
+        "$report=@{ quickStartSha256=$quickHash; quickPackSha256=$packHash; quickApplicationSha256=('c'*64); quickExistingJars=3; interactiveInstallation=$true; machineEntries=0; leftovers=@(); runningProcesses=0; candidateReportWriteDenied=$true; installedVersion=$version; managedWorkspaceResources=3; minecraftComponentResources=7; componentPreferencesFresh=$true; componentPreferencesUpgradePreserved=$true; componentPreferencesKeepPreserved=$true; success=$true; error='test' }",
+        "$report.stages='controller_identity_verified isolated_path hashes_verified candidate_write_denied clean_installed clean_workspace_verified clean_delete_data quick_new_verified quick_existing_verified quick_uninstalled beta1_installed beta1_data_root_prepared beta1_upgraded workspace_repaired keep_data reinstalled delete_data candidate_principal_removed'.Split(' ')",
+        "Check-Report",
+        "foreach ($field in @('quickStartSha256','quickPackSha256','quickExistingJars','stages','minecraftComponentResources','componentPreferencesKeepPreserved')) {",
+        "  $save=$report[$field]; $report[$field]=0; $failed=$false",
+        "  try { Check-Report } catch { $failed=$true }",
+        "  if (!$failed) { throw $field }; $report[$field]=$save",
+        "}",
+        "$quickHash=''; $report.stages=@($report.stages | Where-Object { $_ -notlike 'quick_*' })",
+        "Check-Report",
+      ].join("\n"),
+    );
+    const result = runPowerShell(harness, []);
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("requires a medium non-admin token, a GUI install and residue checks", async () => {
+    const source = await readFile(lifecycleScript, "utf8");
+    expect(source).toContain("$tokenGroups -notmatch '\\bS-1-16-8192\\b'");
+    expect(source).toContain("$tokenGroups -match '\\bS-1-5-32-544\\b'");
+    expect(source).toContain("$tokenGroups -notmatch '\\bS-1-5-32-545\\b'");
+    expect(source).toContain("throw 'ordinary user medium token required'");
+    expect(source).toContain("Invoke-CandidateProcess -Operation 'install_gui' -Target $installer");
+    expect(source).toContain("[WhiteLilyInstallerUi]::ReviewSetup([uint32]$setup.Id)");
+    expect(source).toContain("if (-not $sawOptions -or $setup.ExitCode -ne 0)");
+    expect(source).toContain("roaming folder remained after clean GUI removal");
+    expect(source).toContain(
+      "if ($machineEntries.Count -or $result.leftovers.Count -or $result.runningProcesses)",
+    );
+  });
+
   it("separates a SYSTEM-owned trusted controller from the standard candidate user", async () => {
     const source = await readFile(lifecycleScript, "utf8");
 

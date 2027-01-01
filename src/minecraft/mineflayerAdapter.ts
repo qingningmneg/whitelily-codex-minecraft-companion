@@ -1,3 +1,4 @@
+import { supportsJavaProtocol, supportsMinecraftVersion } from "./javaCompatibility.js";
 import { createBot, type Bot, type Furnace } from "mineflayer";
 import pathfinderPackage, { type goals as PathfinderGoals, type Move } from "mineflayer-pathfinder";
 import { Vec3 as PrismarineVec3 } from "vec3";
@@ -207,6 +208,7 @@ const HOE_ITEM_NAMES = new Set([
 ]);
 
 export interface MineflayerAdapterConfig {
+  readonly basicJavaVersion?: string;
   readonly lanSessionFingerprint?: string;
   readonly currentOwner?: () => OwnerIdentitySnapshot;
   host: "127.0.0.1";
@@ -1144,7 +1146,18 @@ export class MineflayerAdapter implements MinecraftPort {
   private teleportPending = false;
   private teleportPermit: ((bot: Bot, username: string) => boolean) | undefined;
 
+  private readonly basicJavaVersion?: string;
+  private basicConnected = false;
+
   constructor(config: MineflayerAdapterConfig) {
+    if (config.basicJavaVersion !== undefined) {
+      if (
+        !supportsMinecraftVersion(config.basicJavaVersion) ||
+        config.basicJavaVersion === "1.21.5"
+      )
+        throw new Error("MINECRAFT_VERSION_UNVERIFIED");
+      this.basicJavaVersion = config.basicJavaVersion;
+    }
     const { ownerUsername, lanSessionFingerprint } = config;
     this.teleportOwner =
       config.currentOwner ??
@@ -1345,9 +1358,11 @@ export class MineflayerAdapter implements MinecraftPort {
           callbacks.track(bot);
           this.inventoryMirror?.close();
           this.inventoryEvidence?.close();
-          renewEvidence();
-          client.on("respawn", onRespawn);
-          bot.on("spawn", onSpawn);
+          if (!this.basicJavaVersion) {
+            renewEvidence();
+            client.on("respawn", onRespawn);
+            bot.on("spawn", onSpawn);
+          }
           this.operationWriters.set(bot, writers);
         } catch (error) {
           try {
@@ -1360,7 +1375,8 @@ export class MineflayerAdapter implements MinecraftPort {
         return cleanup;
       },
       plugin: pathfinder,
-      retryDelaysMs: RETRY_DELAYS_MS,
+      // Without a save proof a replacement transport needs a fresh LAN confirmation.
+      retryDelaysMs: this.basicJavaVersion ? [] : RETRY_DELAYS_MS,
       setTimer: (callback, delay) => setTimeout(callback, delay),
       clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
     });
@@ -1368,7 +1384,22 @@ export class MineflayerAdapter implements MinecraftPort {
   }
 
   async connect(): Promise<void> {
-    await Promise.all([this.connection.connect(), this.ownerSighting.restore()]);
+    if (!this.basicJavaVersion) {
+      await Promise.all([this.connection.connect(), this.ownerSighting.restore()]);
+      return;
+    }
+    await this.connection.connect();
+    const session = this.connection.currentSession();
+    if (
+      !session ||
+      !supportsJavaProtocol(this.basicJavaVersion, session.bot.protocolVersion) ||
+      !supportsJavaProtocol(session.bot.version, session.bot.protocolVersion)
+    ) {
+      await this.disconnect();
+      throw new Error("MINECRAFT_VERSION_UNVERIFIED");
+    }
+    this.basicConnected = true;
+    this.emit({ kind: "connected" });
   }
 
   /** Private save authority handoff. Revalidating a save never resumes a task. */
@@ -1533,7 +1564,8 @@ export class MineflayerAdapter implements MinecraftPort {
       hostileEntityIds: this.hostileEntityIds,
       droppedItemEntityIds: this.droppedItemEntityIds,
     });
-    this.ownerSighting.observe(snapshot, ownerUsername, this.connection.currentWorldIdentity());
+    if (!this.basicJavaVersion)
+      this.ownerSighting.observe(snapshot, ownerUsername, this.connection.currentWorldIdentity());
     if (snapshot.nearbyEntities) {
       snapshot.nearbyEntities = snapshot.nearbyEntities.filter(
         (entity) => !hiddenFoodFishEntityIds.has(entity.id),
@@ -4368,9 +4400,10 @@ export class MineflayerAdapter implements MinecraftPort {
   }
 
   private handleConnectionEvent(event: MineflayerConnectionEvent): void {
+    if (this.basicJavaVersion && !this.basicConnected) return;
     switch (event.kind) {
       case "connected": {
-        if (this.reconnectGate === "blocked") return;
+        if (this.basicJavaVersion || this.reconnectGate === "blocked") return;
         const session = this.requireTransportSession();
         if (this.reconnectGate) void this.admitReconnect(session);
         else this.publishConnection(session);

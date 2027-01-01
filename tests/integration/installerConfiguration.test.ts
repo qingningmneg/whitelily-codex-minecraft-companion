@@ -128,7 +128,7 @@ describe("WhiteLily assisted Windows installer configuration", () => {
 
     expect(desktopPackage).toMatchObject({
       productName: "WhiteLily",
-      version: "0.2.0-beta.3",
+      version: "0.2.0-beta.4",
       main: "dist/main/main.js",
     });
     expect(build).toMatchObject({
@@ -325,6 +325,7 @@ describe("WhiteLily assisted Windows installer configuration", () => {
     expect(installer).toMatch(/Function\s+WhiteLilyMinecraftComponentsPageCreate/u);
     expect(installer).toContain("WhiteLily Bridge");
     expect(installer).toContain("WhiteLily Avatar");
+    expect(installer).not.toContain("GeckoLib");
     expect(installer.match(/\$\{NSD_Check\}/gu)).toHaveLength(2);
     expect(installer).toMatch(
       /!macro\s+customInit[\s\S]*?StrCpy\s+\$WhiteLilyBridgeEnabled\s+"true"[\s\S]*?StrCpy\s+\$WhiteLilyAvatarEnabled\s+"true"/u,
@@ -392,6 +393,23 @@ describe("WhiteLily uninstall data safety", () => {
       /!macro\s+customUnInstall[\s\S]*?\$WhiteLilyDataChoice\s+==\s+"delete_data"[\s\S]*?\$\{IfNot\}\s+\$\{Silent\}/u,
     );
     expect(uninstaller).not.toMatch(/--delete-app-data/iu);
+  });
+
+  it("checks the uninstall root and only removes an empty roaming folder on request", async () => {
+    const uninstaller = await readFile(uninstallerIncludePath, "utf8");
+    const section = uninstaller.slice(uninstaller.indexOf("!macro customUnInstall"));
+    expect(section).toMatch(/!macro customUnInstall\s+Call un\.WhiteLilyRequireProgramRoot/u);
+    expect(uninstaller).toContain('GetFullPathName $R1 "$LOCALAPPDATA\\Programs\\WhiteLily"');
+    expect(uninstaller).toContain("StrCmp $R0 $R1 0 invalid_program_root");
+    for (const target of ["$LOCALAPPDATA", "$LOCALAPPDATA\\Programs", "$INSTDIR"]) {
+      expect(uninstaller).toContain('GetFileAttributesW(w "' + target + '") i.R0');
+    }
+    expect(section).toContain('RMDir "$APPDATA\\WhiteLily"');
+    expect(section.indexOf('RMDir "$APPDATA')).toBeGreaterThan(
+      section.indexOf("Call un.WhiteLilyDeleteExactDataRoot"),
+    );
+    expect(section).not.toContain("RMDir /r");
+    expect(section).not.toContain('Delete "$APPDATA');
   });
 
   it("canonicalizes and compares the exact data root before the only recursive delete", async () => {

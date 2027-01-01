@@ -175,11 +175,16 @@ export const zhCN = {
     "确认后会绑定本次选择的世界并启动伙伴。保守模式不改变地形；标准模式允许有限的游戏动作。",
   "onboarding.lan.instructionsTitle": "请先在游戏中开放 LAN",
   "onboarding.lan.instructionsBody":
-    "请先用 PCL2 启动 Minecraft Java 1.21.5，进入目标世界并手动开放局域网。白百合会自动检测：先每秒检测，随后降低频率并持续检测；也可以随时手动刷新。",
+    "请先用 PCL2 启动 Minecraft Java，进入目标世界并手动开放局域网。白百合会自动检测，也可以手动刷新。1.21.5 支持完整功能。其他兼容版本需手动确认连接。",
   "onboarding.lan.candidate": "检测到本机 Minecraft 实例",
   "onboarding.lan.port": "端口 {port}",
   "onboarding.lan.version": "Minecraft {version}",
   "onboarding.lan.versionUnknown": "Minecraft 版本未知",
+  "onboarding.lan.basicVersions": "查看仅支持基础兼容模式的 Java 版本",
+  "onboarding.lan.basicMode":
+    "基础兼容模式仅支持手动连接和聊天，不安装组件，也不启用高权限动作。本机局域网世界需允许本地伙伴加入。要求身份验证的服务器需要匹配版本的 Bridge。",
+  "onboarding.lan.unsupportedVersion":
+    "暂不支持这个版本。请使用 Java 版 1.21.5，或连接客户端和协议库都支持的 1.19 及以上正式版。",
   "onboarding.lan.observed": "刚刚发现",
   "onboarding.lan.confirm": "确认并连接",
   "onboarding.lan.connecting": "正在连接",
@@ -230,7 +235,7 @@ export const zhCN = {
   "onboarding.error.LAN_CANDIDATE_EXPIRED":
     "候选已过期。请重新开放 LAN，白百合会继续自动检测；也可手动刷新。",
   "onboarding.error.MINECRAFT_VERSION_UNVERIFIED":
-    "无法确认 Minecraft 版本；请确认目标世界为 1.21.5。",
+    "无法确认 Minecraft 版本。启动实例缺少可靠的版本信息，或局域网协议未通过核对。请确认已开放目标世界，再刷新。",
   "onboarding.error.OFFLINE_UNAVAILABLE": "暂时无法确认伙伴已停止。请检查运行状态后重试。",
   "onboarding.error.MINECRAFT_CONNECT_FAILED": "无法连接 Minecraft，请确认世界仍开放 LAN 后重试。",
   "onboarding.error.WORKSPACE_RESOURCE_INVALID": "安装资源损坏，建议重新安装 WhiteLily；",

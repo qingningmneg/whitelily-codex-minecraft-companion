@@ -1,5 +1,9 @@
 import { createHash, randomBytes } from "node:crypto";
 import {
+  isJavaRelease,
+  supportsMinecraftVersion,
+} from "../../../../src/minecraft/javaCompatibility.js";
+import {
   FIXED_PROBE_TIMEOUT_MS,
   isValidListenerCreatedAt,
   runFixedJavaIdentityProbe,
@@ -10,6 +14,7 @@ import {
 } from "./fixedWindowsProbe.js";
 import {
   isSameLanObservation,
+  isSameListener,
   LanCandidateStore,
   type LanCandidate,
   type LanObservation,
@@ -43,6 +48,7 @@ type MonitorDiagnostic = (
 ) => void;
 
 export interface LanDetectorOptions {
+  readonly verifyProtocol?: (port: number, version: string) => Promise<boolean>;
   readonly identityProbe?: (timeoutMs: number) => Promise<FixedJavaListenerProbeResult>;
   readonly diagnostic?: MonitorDiagnostic;
   readonly probe?: () => Promise<FixedJavaListenerProbeResult>;
@@ -54,6 +60,7 @@ export interface LanDetectorOptions {
 const CONFIRMATION_PROOF_TTL_MS = 10_000;
 
 export class LanDetector {
+  readonly #verifyProtocol: LanDetectorOptions["verifyProtocol"];
   readonly #probe: () => Promise<FixedJavaListenerProbeResult>;
   readonly #identityProbe: (timeoutMs: number) => Promise<FixedJavaListenerProbeResult>;
   readonly #diagnostic: MonitorDiagnostic;
@@ -65,6 +72,10 @@ export class LanDetector {
   #stopped = false;
 
   constructor(options: LanDetectorOptions = {}) {
+    // The production probe always requires a LAN protocol verifier. A test
+    // double may supply its own preverified observations without network I/O.
+    this.#verifyProtocol =
+      options.verifyProtocol ?? (options.probe ? undefined : async () => false);
     this.#probe = options.probe ?? runFixedJavaListenerProbe;
     this.#identityProbe = options.identityProbe ?? options.probe ?? runFixedJavaIdentityProbe;
     this.#diagnostic = (...args) => {
@@ -103,6 +114,8 @@ export class LanDetector {
       this.#assertRunning();
       const candidate = this.#store.resolve(candidateId);
       if (!candidate) throw new Error("LAN_CANDIDATE_EXPIRED");
+      if (!supportsMinecraftVersion(candidate.version))
+        throw new Error("MINECRAFT_VERSION_UNVERIFIED");
       const observations = normalizeProbeRecords((await this.#probe()).records);
       this.#assertRunning();
       const current = observations.find((observation) =>
@@ -114,6 +127,16 @@ export class LanDetector {
       }
       const consumed = this.#store.consume(candidateId, current);
       if (!consumed) throw new Error("LAN_CANDIDATE_EXPIRED");
+      if (this.#verifyProtocol) {
+        let verified = false;
+        try {
+          verified = (await this.#verifyProtocol(consumed.port, consumed.version)) === true;
+        } catch {
+          // Never expose raw server text or transport details to the renderer.
+        }
+        this.#assertRunning();
+        if (!verified) throw new Error("MINECRAFT_VERSION_UNVERIFIED");
+      }
       const issuedAt = this.#safeNow();
       if (issuedAt < consumed.observedAt || issuedAt >= consumed.expiresAt) {
         throw new Error("LAN_CANDIDATE_EXPIRED");
@@ -176,8 +199,11 @@ export class LanDetector {
         result &&
         !result.diagnostic &&
         performance.now() < deadline &&
-        normalizeProbeRecords(result.records).some((observation) =>
-          isSameLanObservation(observation, confirmed),
+        normalizeProbeRecords(result.records).some(
+          (observation) =>
+            // The lightweight monitor deliberately omits launch metadata.
+            isSameListener(observation, confirmed) &&
+            (observation.version === "unknown" || observation.version === confirmed.version),
         )
       )
         return true;
@@ -217,9 +243,8 @@ export class LanDetector {
       this.#assertRunning();
       const candidate = this.#store.resolve(candidateId);
       if (!candidate) throw new Error("LAN_CANDIDATE_EXPIRED");
-      const current = normalizeProbeRecords((await this.#probe()).records).find(
-        (observation) =>
-          isSameLanObservation(observation, candidate) && observation.version === candidate.version,
+      const current = normalizeProbeRecords((await this.#probe()).records).find((observation) =>
+        isSameLanObservation(observation, candidate),
       );
       this.#assertRunning();
       if (!current) throw new Error("LAN_CANDIDATE_CHANGED");
@@ -241,7 +266,8 @@ export class LanDetector {
         isSameLanObservation(observation, retained),
       );
       this.#assertRunning();
-      if (!current || !isSameLanObservation(current, retained)) {
+      if (!current) {
+        this.#confirmedObservation = undefined;
         this.#store.clear();
         throw new Error("LAN_CONFIRMATION_FAILED");
       }
@@ -330,9 +356,20 @@ function normalizeProbeRecords(
         pid: record.pid,
         processStartedAt: record.processStartedAt,
         ...(listenerFingerprint ? { listenerFingerprint } : {}),
-        version: record.version === "1.21.5" ? record.version : "unknown",
+        version: record.version && isJavaRelease(record.version) ? record.version : "unknown",
       }),
     );
   }
-  return Object.freeze(observations);
+  // Conflicting rows for a dual-stack listener must not let address order select the version.
+  const versions = new Map<string, string>();
+  const key = (o: LanObservation) => o.pid + ":" + o.processStartedAt + ":" + o.port;
+  for (const row of observations) {
+    const previous = versions.get(key(row));
+    versions.set(key(row), previous && previous !== row.version ? "unknown" : row.version);
+  }
+  return Object.freeze(
+    observations.map((row) =>
+      versions.get(key(row)) === row.version ? row : Object.freeze({ ...row, version: "unknown" }),
+    ),
+  );
 }

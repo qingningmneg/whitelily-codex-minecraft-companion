@@ -5,7 +5,9 @@ param(
 
     [string]$BaselineInstallerPath,
 
-    [string]$ReportPath
+    [string]$ReportPath,
+
+    [string]$QuickStartPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -355,6 +357,30 @@ if (
 ) {
     throw 'BETA1_BASELINE_INSTALLER_REQUIRED'
 }
+$quickHash = ''
+$packHash = ''
+$packBytes = 0
+if ($PSBoundParameters.ContainsKey('QuickStartPath')) {
+    $quickName = 'WhiteLily-0.2.0-beta.4-windows-x64-quickstart.exe'
+    $packName = 'WhiteLily-0.2.0-beta.4-Minecraft-1.21.5-Fabric.mrpack'
+    if ($version -cne '0.2.0-beta.4' -or [string]::IsNullOrWhiteSpace($QuickStartPath)) {
+        throw 'QUICKSTART_VERSION_OR_PATH_INVALID'
+    }
+    $quickFile = Resolve-FullPath $QuickStartPath (Get-Location).Path
+    $packFile = Join-Path $installerDirectory $packName
+    if (-not [StringComparer]::OrdinalIgnoreCase.Equals($quickFile, (Join-Path $installerDirectory $quickName))) {
+        throw 'QUICKSTART_MUST_BE_ADJACENT'
+    }
+    foreach ($inputFile in @($quickFile, $packFile)) {
+        $item = Get-Item -LiteralPath $inputFile -Force -ErrorAction Stop
+        Assert-OrdinaryFileEntry -Entry $item -SandboxRoot $installerDirectory
+        if ($item.Length -lt 1) { throw 'QUICKSTART_EMPTY_INPUT' }
+    }
+    $quickHash = Get-Sha256Hex $quickFile
+    $packHash = Get-Sha256Hex $packFile
+    $packBytes = (Get-Item -LiteralPath $packFile).Length
+}
+
 $baselineInstallerHash = Get-Sha256Hex $resolvedBaselineInstaller
 if (
     (Get-Item -LiteralPath $resolvedBaselineInstaller).Length -ne [int64]$publicBaseline.bytes -or
@@ -476,6 +502,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$quickHash = '__QUICKSTART_HASH__'
+$packHash = '__QUICKSTART_PACK_HASH__'
+$packBytes = [int64]'__QUICKSTART_PACK_BYTES__'
+$quickFile = 'C:\WhiteLilyInstaller\WhiteLily-0.2.0-beta.4-windows-x64-quickstart.exe'
+$packName = 'WhiteLily-0.2.0-beta.4-Minecraft-1.21.5-Fabric.mrpack'
 $trustedControlRoot = 'C:\ProgramData\WhiteLilyLifecycle'
 $resultPath = Join-Path $trustedControlRoot 'sandbox-result.json'
 $brokerRequestPath = Join-Path $trustedControlRoot 'candidate-request.json'
@@ -1326,6 +1357,13 @@ try {
         $result.controllerObservedInstallerSha256 = $actualHash
         $result.controllerObservedBaselineInstallerSha256 = $actualBaselineHash
     }
+    if ($quickHash -and ($Mode -eq 'Controller' -or $CandidateOperation -in @('quick_new','quick_existing'))) {
+        if ($ExpectedVersion -cne '0.2.0-beta.4' -or
+            (Get-Sha256Hex $quickFile) -cne $quickHash -or
+            (Get-Sha256Hex (Join-Path 'C:\WhiteLilyInstaller' $packName)) -cne $packHash) {
+            throw 'mapped quickstart hash mismatch'
+        }
+    }
     $result.stages.Add('hashes_verified')
 
     $profileRoot = if ($Mode -eq 'Controller') {
@@ -1358,10 +1396,31 @@ public static class WhiteLilyInstallerUi {
         EnumWindows((hwnd, _) => {
             uint owner;
             GetWindowThreadProcessId(hwnd, out owner);
-            if (owner == pid) { found = hwnd; return false; }
+            if (owner == pid && IsWindowVisible(hwnd) && GetDlgItem(hwnd, 1) != IntPtr.Zero) { found = hwnd; return false; }
             return true;
         }, IntPtr.Zero);
         return found;
+    }
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    public static bool ReviewSetup(uint pid) {
+        var top = Top(pid);
+        bool sawOptions = false;
+        if (top == IntPtr.Zero) return false;
+        EnumChildWindows(top, (child, _) => {
+            if (!IsWindowVisible(child)) return true;
+            var text = new StringBuilder(512);
+            GetWindowText(child, text, text.Capacity);
+            string label = text.ToString();
+            if (label.Contains("WhiteLily Bridge")) sawOptions = true;
+            // Leave component defaults intact and clear the finish-page launch option.
+            if (label.Contains("WhiteLily") && !label.Contains("Bridge") &&
+                !label.Contains("Avatar") &&
+                SendMessage(child, 0x00F0, IntPtr.Zero, IntPtr.Zero).ToInt32() == 1) {
+                SendMessage(child, 0x00F1, IntPtr.Zero, IntPtr.Zero);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return sawOptions;
     }
     public static bool ClickId(uint pid, int id) {
         IntPtr top = Top(pid);
@@ -1463,6 +1522,9 @@ public static class WhiteLilyInstallerUi {
     }
 
     if ($Mode -eq 'Candidate') {
+        $tokenGroups = (& "$env:SystemRoot\System32\whoami.exe" /groups /fo csv /nh) -join ' '
+        if ($LASTEXITCODE -ne 0 -or $tokenGroups -notmatch '\bS-1-16-8192\b' -or $tokenGroups -match '\bS-1-5-32-544\b' -or $tokenGroups -notmatch '\bS-1-5-32-545\b') { throw 'ordinary user medium token required' }
+        if (([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'administrator token denied' }
         switch ($CandidateOperation) {
             'forge_report' {
                 try {
@@ -1475,6 +1537,36 @@ public static class WhiteLilyInstallerUi {
                 } catch [System.UnauthorizedAccessException] {
                     exit 73
                 }
+            }
+            'quick_new' {
+                if (-not $quickHash) { throw 'quickstart input missing' }
+                Invoke-Process $quickFile @('/new','/quiet')
+                exit 0
+            }
+            'quick_existing' {
+                if (-not $quickHash) { throw 'quickstart input missing' }
+                $sample = Join-Path $localAppDataRoot 'WL isolated\.minecraft\versions\WL Fabric'
+                if (Test-Path -LiteralPath $sample) { throw 'quickstart fixture exists' }
+                [void][IO.Directory]::CreateDirectory((Join-Path $sample 'PCL'))
+                [void][IO.Directory]::CreateDirectory((Join-Path $sample 'mods'))
+                $json = '{"id":"WL Fabric","clientVersion":"1.21.5","mainClass":"net.fabricmc.loader.impl.launch.knot.KnotClient","libraries":[{"name":"net.fabricmc:fabric-loader:0.16.14"},{"name":"net.fabricmc:intermediary:1.21.5"}]}'
+                [IO.File]::WriteAllText((Join-Path $sample 'WL Fabric.json'),$json)
+                [IO.File]::WriteAllText((Join-Path $sample 'PCL\Setup.ini'),'VersionArgumentIndieV2:True')
+                Invoke-Process $quickFile @('/existing','/quiet',('"' + $sample + '"'))
+                exit 0
+            }
+            'install_gui' {
+                $setup = Start-Process -FilePath $CandidateTarget -PassThru
+                $sawOptions = $false
+                $deadline = [DateTime]::UtcNow.AddSeconds(220)
+                while (-not $setup.HasExited -and [DateTime]::UtcNow -lt $deadline) {
+                    if ([WhiteLilyInstallerUi]::ReviewSetup([uint32]$setup.Id)) { $sawOptions = $true }
+                    [void][WhiteLilyInstallerUi]::ClickId([uint32]$setup.Id, 1)
+                    [void]$setup.WaitForExit(350)
+                }
+                if (-not $setup.HasExited) { exit 94 }
+                if (-not $sawOptions -or $setup.ExitCode -ne 0) { exit 95 }
+                exit 0
             }
             'install' {
                 Invoke-Process $CandidateTarget @('/S')
@@ -1509,7 +1601,8 @@ public static class WhiteLilyInstallerUi {
     $dataRoot = Join-Path $localAppDataRoot 'WhiteLily'
     $application = Join-Path $programRoot 'WhiteLily.exe'
 
-    Invoke-CandidateProcess -Operation 'install' -Target $installer
+    Invoke-CandidateProcess -Operation 'install_gui' -Target $installer
+    $result.interactiveInstallation = $true
     if (-not (Test-Path -LiteralPath $application -PathType Leaf)) {
         throw 'WhiteLily application was not installed'
     }
@@ -1521,6 +1614,7 @@ public static class WhiteLilyInstallerUi {
         -DataRoot $dataRoot `
         -ExpectedJson $freshPreferencesJson
     $result.componentPreferencesFresh = $true
+    if ($quickHash) { $cleanApplicationHash = Get-Sha256Hex $application }
     $result.stages.Add('clean_installed')
     Invoke-CandidateProcess -Operation 'smoke' -Target $application
     $result.managedWorkspaceResources = Assert-ManagedWorkspace `
@@ -1530,7 +1624,74 @@ public static class WhiteLilyInstallerUi {
 
     Invoke-CandidateProcess -Operation 'uninstall_delete'
     Assert-CandidateRemoval -ProgramRoot $programRoot -DataRoot $dataRoot -KeepData $false
+    if (Test-Path (Join-Path $profileRoot 'AppData\Roaming\WhiteLily')) {
+        throw 'roaming folder remained after clean GUI removal'
+    }
     $result.stages.Add('clean_delete_data')
+
+    if ($quickHash) {
+        $exportedPack = Join-Path $localAppDataRoot "WhiteLilyPacks\$packName"
+        $testGame = Join-Path $localAppDataRoot 'WL isolated\.minecraft'
+        $sample = Join-Path $testGame 'versions\WL Fabric'
+        $mods = Join-Path $sample 'mods'
+        if ((Test-Path -LiteralPath $exportedPack) -or (Test-Path -LiteralPath $testGame)) {
+            throw 'quickstart outputs existed before test'
+        }
+        foreach ($operation in @('quick_new','quick_existing')) {
+            Invoke-CandidateProcess -Operation $operation
+            Assert-CandidateProductEntry -Version $ExpectedVersion -ProgramRoot $programRoot
+            if ((Get-Sha256Hex $application) -cne $cleanApplicationHash -or
+                (Assert-ReviewedMinecraftComponentResources -ProgramRoot $programRoot -ReviewedFiles $reviewedMinecraftComponentFiles) -ne 7) {
+                throw 'quickstart desktop installation mismatch'
+            }
+            $chain = @((Split-Path -Parent $exportedPack))
+            if ($operation -eq 'quick_existing') {
+                $chain += @((Split-Path -Parent $testGame),$testGame,(Split-Path -Parent $sample),$sample,$mods)
+            }
+            foreach ($folder in $chain) {
+                $entry = Get-Item -LiteralPath $folder -Force
+                if (-not $entry.PSIsContainer -or (Test-WhiteLilyMinecraftComponentReparse $entry)) {
+                    throw 'unexpected quickstart redirect'
+                }
+            }
+            if (-not [WhiteLily.Installer.ComponentFileVerifier]::Verify($exportedPack,$packBytes,$packHash)) {
+                throw 'quickstart exported pack mismatch'
+            }
+            if ($operation -eq 'quick_new') {
+                if (Test-Path -LiteralPath $testGame) { throw 'unexpected game during export' }
+                $result.quickStartSha256 = Get-Sha256Hex $quickFile
+                $result.quickPackSha256 = Get-Sha256Hex $exportedPack
+                $result.quickApplicationSha256 = $cleanApplicationHash
+                $result.stages.Add('quick_new_verified')
+            } else {
+                $jars = @($reviewedMinecraftComponentFiles | Where-Object { $_.name -like '*.jar' })
+                if ($jars.Count -ne 3 -or @(Get-ChildItem -LiteralPath $mods -Force).Count -ne 3 -or
+                    (Test-Path -LiteralPath (Join-Path $testGame 'mods'))) {
+                    throw 'quickstart component inventory mismatch'
+                }
+                foreach ($jar in $jars) {
+                    $jarPath = Join-Path $mods $jar.name
+                    if (-not [WhiteLily.Installer.ComponentFileVerifier]::Verify($jarPath,[int64]$jar.bytes,[string]$jar.sha256)) {
+                        throw 'quickstart component content mismatch'
+                    }
+                }
+                $result.quickExistingJars = $jars.Count
+                $result.stages.Add('quick_existing_verified')
+            }
+        }
+        Invoke-CandidateProcess -Operation 'uninstall_delete'
+        Assert-CandidateRemoval -ProgramRoot $programRoot -DataRoot $dataRoot -KeepData $false
+        if (-not [WhiteLily.Installer.ComponentFileVerifier]::Verify($exportedPack,$packBytes,$packHash)) {
+            throw 'quickstart export removed by desktop uninstaller'
+        }
+        foreach ($jar in $jars) {
+            if (-not [WhiteLily.Installer.ComponentFileVerifier]::Verify((Join-Path $mods $jar.name),[int64]$jar.bytes,[string]$jar.sha256)) {
+                throw 'game contents modified by desktop uninstaller'
+            }
+        }
+        $result.stages.Add('quick_uninstalled')
+    }
+
 
     Invoke-CandidateProcess -Operation 'install' -Target $baselineInstaller
     Assert-CandidateProductEntry -Version $BaselineVersion -ProgramRoot $programRoot
@@ -1622,6 +1783,15 @@ public static class WhiteLilyInstallerUi {
     Invoke-CandidateProcess -Operation 'uninstall_delete'
     Assert-CandidateRemoval -ProgramRoot $programRoot -DataRoot $dataRoot -KeepData $false
     $result.stages.Add('delete_data')
+    $result.ordinaryUserToken = 'Users S-1-5-32-545, medium S-1-16-8192, no Administrators SID on every candidate operation'
+    $machineEntries = @(Get-WhiteLilyProductEntries -RegistryRoots @('HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall'))
+    $result.machineEntries = $machineEntries.Count
+    $leftovers = @(
+        "$profileRoot\Desktop\WhiteLily.lnk","$profileRoot\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\WhiteLily.lnk","$profileRoot\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\WhiteLily","$profileRoot\AppData\Roaming\WhiteLily","$env:PUBLIC\Desktop\WhiteLily.lnk","$env:ProgramFiles\WhiteLily","$env:ProgramData\Microsoft\Windows\Start Menu\Programs\WhiteLily.lnk","$env:ProgramData\WhiteLily"
+    ) | Where-Object {Test-Path -LiteralPath $_}
+    $result.leftovers = @($leftovers)
+    $result.runningProcesses = @(Get-Process WhiteLily -ErrorAction SilentlyContinue).Count
+    if ($machineEntries.Count -or $result.leftovers.Count -or $result.runningProcesses) { throw 'additional residue found' }
     $result.success = $true
 } catch {
     $result.error = $_.Exception.Message
@@ -1697,6 +1867,7 @@ $guestScript = $guestScript.Replace(
     '__WHITELILY_REVIEWED_COMPONENT_POLICY__',
     $componentPolicyBase64
 )
+$guestScript = $guestScript.Replace('__QUICKSTART_HASH__', $quickHash).Replace('__QUICKSTART_PACK_HASH__', $packHash).Replace('__QUICKSTART_PACK_BYTES__', [string]$packBytes)
 $utf8 = [System.Text.UTF8Encoding]::new($false)
 [System.IO.File]::WriteAllText($guestScriptPath, $guestScript, $utf8)
 
@@ -1711,7 +1882,7 @@ $guestCommand = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\Whi
     " -BaselineVersion `"$baselineVersion`"" +
     " -CandidateUsername `"$candidateUsername`" -CandidatePassword `"$candidatePassword`""
 $configuration = @"
-<Configuration>
+<Configuration><MemoryInMB>3328</MemoryInMB><VGpu>Disable</VGpu>
   <MappedFolders>
     <MappedFolder>
       <HostFolder>$(ConvertTo-XmlEscapedText $installerDirectory)</HostFolder>
@@ -1745,7 +1916,7 @@ try {
     try {
         $sandboxProcess = Start-Process `
             -FilePath $sandboxExecutable `
-            -ArgumentList @($sandboxConfigurationPath) `
+            -WindowStyle Hidden -ArgumentList @($sandboxConfigurationPath) `
             -PassThru
     } catch {
         throw 'WINDOWS_SANDBOX_REQUIRED'
@@ -1864,6 +2035,18 @@ try {
         'delete_data',
         'candidate_principal_removed'
     )
+    if ($quickHash) {
+        $expectedStages = @($expectedStages[0..6]) + @(
+            'quick_new_verified','quick_existing_verified','quick_uninstalled'
+        ) + @($expectedStages[7..($expectedStages.Count - 1)])
+        if ($report.quickStartSha256 -cne $quickHash -or $report.quickPackSha256 -cne $packHash -or
+            $report.quickApplicationSha256 -cnotmatch '^[0-9a-f]{64}$' -or [int]$report.quickExistingJars -ne 3 -or
+            $report.interactiveInstallation -ne $true -or [int]$report.machineEntries -ne 0 -or
+            @($report.leftovers).Count -ne 0 -or $report.runningProcesses -or
+            (Get-Sha256Hex $quickFile) -cne $quickHash -or (Get-Sha256Hex $packFile) -cne $packHash) {
+            throw 'QUICKSTART_LIFECYCLE_FAILED'
+        }
+    }
     $actualStages = @($report.stages | ForEach-Object { [string]$_ })
     if (
         $report.candidateReportWriteDenied -ne $true -or

@@ -23,6 +23,7 @@ const verifier = resolve(
 );
 const roots: string[] = [];
 const productVersion = "0.2.0-beta.3";
+const currentVersion = "0.2.0-beta.4";
 const packageSourceCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const lifecycleValidationCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const productionCandidateBytes = 235_513_345;
@@ -91,10 +92,10 @@ async function fixture(options: { localArtifacts?: boolean } = {}): Promise<{
     mkdir(join(root, "build", "electron-installer"), { recursive: true }),
   ]);
   await Promise.all([
-    writeJson(join(root, "package.json"), { version: productVersion }),
-    writeJson(join(root, "apps", "desktop", "package.json"), { version: productVersion }),
+    writeJson(join(root, "package.json"), { version: currentVersion }),
+    writeJson(join(root, "apps", "desktop", "package.json"), { version: currentVersion }),
     writeJson(join(root, "packaging", "electron", "runtime-manifest.json"), {
-      productVersion,
+      productVersion: currentVersion,
     }),
     writeJson(join(root, "packaging", "electron", "public-installer-baselines.json"), {
       schemaVersion: 1,
@@ -272,6 +273,35 @@ describe("installer lifecycle attestation verifier", () => {
     const clean = await fixture({ localArtifacts: false });
     const cleanResult = run(clean.root);
     expect(cleanResult.status, `${cleanResult.stdout}\n${cleanResult.stderr}`).toBe(0);
+  });
+
+  it("checks only historical artifacts even when a new installer is present", async () => {
+    const value = await fixture({ localArtifacts: false });
+    await writeFile(value.candidatePath.replace(productVersion, currentVersion), "unverified");
+    const result = run(value.root);
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({
+      currentVersion,
+      attestedVersion: productVersion,
+      attestedCandidateSha256: sha256("fixture-candidate"),
+      localArtifactCheck: "skipped",
+    });
+    await mutateAttestation(value.attestationPath, (record) => {
+      record.productVersion = currentVersion;
+    });
+    expect(run(value.root).stderr).toContain("ATTESTATION_VERSION_INVALID");
+  });
+
+  it("rejects a stale current package independently of historical evidence", async () => {
+    for (const [file, field] of [
+      ["package.json", "version"],
+      ["apps/desktop/package.json", "version"],
+      ["packaging/electron/runtime-manifest.json", "productVersion"],
+    ] as const) {
+      const value = await fixture();
+      await writeJson(join(value.root, file), { [field]: productVersion });
+      expect(run(value.root).stderr).toContain("PRODUCT_VERSION_INVALID");
+    }
   });
 
   it("rejects non-canonical lifecycle paths", async () => {

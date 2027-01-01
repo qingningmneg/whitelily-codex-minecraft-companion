@@ -1,3 +1,4 @@
+import { supportsMinecraftVersion } from "../minecraft/javaCompatibility.js";
 import type { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import {
@@ -2403,13 +2404,32 @@ export class DesktopChildServer {
       if (profile.instanceFingerprint !== fingerprint) {
         return { compatibilityVerified: false };
       }
+      const version = binding.javaSession.version;
+      if (version !== "1.21.5") {
+        const owner = this.#ownerIdentity.snapshot();
+        if (
+          !supportsMinecraftVersion(version) ||
+          !owner.configured ||
+          owner.ownerUsername !== binding.ownerUsername ||
+          binding.javaSession.port !== current.port
+        ) {
+          return { compatibilityVerified: false };
+        }
+        // No save identity or standard preset can be inherited by a chat-only session.
+        this.#activeSaveIdentity = undefined;
+        return {
+          compatibilityVerified: false,
+          requestedPreset: "conservative",
+          basicJavaVersion: version,
+        };
+      }
       const worlds = this.#requireWorldProfiles();
       const generation = this.#interruptGeneration;
       let installed: DocumentEnvelope<WorldProfile> | undefined;
       return {
         requestedPreset: profile.safetyPreset,
-        compatibilityVerified: binding.javaSession.version === "1.21.5",
-        ...(binding.javaSession.version === "1.21.5" ? { resourceWorldId: profile.id } : {}),
+        compatibilityVerified: true,
+        resourceWorldId: profile.id,
         ...(worlds.activateSaveIdentity
           ? {
               activateSaveIdentity: async (authority: SaveIdentityAuthority) => {

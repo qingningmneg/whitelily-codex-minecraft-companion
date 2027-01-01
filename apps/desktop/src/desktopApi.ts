@@ -1,3 +1,4 @@
+import { isJavaRelease } from "../../../src/minecraft/javaCompatibility.js";
 import {
   DESKTOP_PROTOCOL_VERSION,
   parseDesktopCommandResult,
@@ -1804,7 +1805,7 @@ function isTimestamp(value: unknown): value is number {
 }
 
 function isSafeVersion(value: unknown): value is string {
-  return value === "unknown" || value === "1.21.5";
+  return value === "unknown" || (typeof value === "string" && isJavaRelease(value));
 }
 
 declare global {

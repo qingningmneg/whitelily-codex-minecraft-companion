@@ -1,6 +1,11 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { realpath, stat } from "node:fs/promises";
 import { win32 } from "node:path";
+import {
+  isJavaRelease,
+  javaProtocol,
+  minecraftJavaVersions,
+} from "../../../../src/minecraft/javaCompatibility.js";
 
 export const PCL2_EXECUTABLE_NAME = "Plain Craft Launcher 2.exe";
 export const FIXED_PROBE_TIMEOUT_MS = 5_000;
@@ -183,10 +188,20 @@ foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe' 
 ${FIXED_JAVA_LISTENER_RESULTS}
 `.trim()}`;
 
+// Emit only validated numeric literals from the packaged compatibility table.
+const prismProtocols = minecraftJavaVersions
+  .map((release) => {
+    const protocol = javaProtocol(release);
+    if (!isJavaRelease(release) || !Number.isSafeInteger(protocol))
+      throw new Error("Invalid Java release");
+    return `'${release}'=${protocol}`;
+  })
+  .join(";");
+
 export const FIXED_JAVA_LISTENER_PROBE_SCRIPT = `${FIXED_UTF8_POWERSHELL_PREAMBLE}
 ${String.raw`
 $ErrorActionPreference = 'Stop'
-Add-Type -TypeDefinition @'
+Add-Type -ReferencedAssemblies System.IO.Compression -TypeDefinition @'
 using System;
 using System.ComponentModel;
 using System.IO;
@@ -320,6 +335,40 @@ public static class WhiteLilyWindowsCommandLine
             previousSignificant = current;
         }
         return -1;
+    }
+
+    // ConvertFrom-Json may silently merge duplicate keys, including escaped names
+    // inside components. Check every object before inspecting Prism metadata.
+    public static bool UniqueKeys(string json)
+    {
+        if (String.IsNullOrWhiteSpace(json) || !json.TrimStart().StartsWith("{")) return false;
+        var scopes = new System.Collections.Generic.Stack<System.Collections.Generic.Dictionary<string,bool>>();
+        for (int i = 0; i < json.Length; i++)
+        {
+            char c = json[i];
+            if (c == '{')
+            {
+                if (scopes.Count >= 32) return false;
+                scopes.Push(new System.Collections.Generic.Dictionary<string,bool>(StringComparer.OrdinalIgnoreCase));
+            }
+            if (c == '}')
+            {
+                if (scopes.Count == 0) return false;
+                scopes.Pop();
+                if (scopes.Count == 0) return json.Substring(i + 1).Trim().Length == 0;
+            }
+            if (c != '"') continue;
+            string key;
+            if (!TryReadJsonString(json, ref i, out key)) return false;
+            int j = i + 1;
+            while (j < json.Length && Char.IsWhiteSpace(json[j])) j++;
+            if (j < json.Length && json[j] == ':')
+            {
+                if (scopes.Count == 0 || scopes.Peek().ContainsKey(key)) return false;
+                scopes.Peek().Add(key, true);
+            }
+        }
+        return false;
     }
 
     internal static string ReadBoundedUtf8FromHandle(SafeFileHandle file, long maximumBytes)
@@ -537,6 +586,40 @@ public sealed class WhiteLilyVersionEvidence : IDisposable
             maximumMetadataBytes);
     }
 
+    // Read only the root descriptor from the same verified game handle. Never
+    // extract the archive, and bound actual output even for a false ZIP size.
+    public string ReadGameVersion()
+    {
+        using (var file = new FileStream(versionJar, FileAccess.Read))
+        {
+            if (file.Length > 67108864) return null;
+            using (var archive = new System.IO.Compression.ZipArchive(file))
+            {
+                System.IO.Compression.ZipArchiveEntry descriptor = null;
+                foreach (var entry in archive.Entries)
+                {
+                    if (!String.Equals(entry.FullName, "version.json", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (descriptor != null || entry.FullName != "version.json") return null;
+                    descriptor = entry;
+                }
+                if (descriptor == null || descriptor.Length < 1 || descriptor.Length > 65536) return null;
+                using (var input = descriptor.Open())
+                {
+                    byte[] bytes = new byte[descriptor.Length];
+                    int offset = 0;
+                    while (offset < bytes.Length)
+                    {
+                        int count = input.Read(bytes, offset, bytes.Length - offset);
+                        if (count == 0) return null;
+                        offset += count;
+                    }
+                    if (input.ReadByte() != -1) return null;
+                    return new UTF8Encoding(false, true).GetString(bytes);
+                }
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (disposed) return;
@@ -620,6 +703,64 @@ function Test-WhiteLilyGradleDaemon {
   return $hasLauncher
 }
 
+# Prism 12 LauncherPartLaunch sends game arguments over stdin. Match its JVM
+# tail and require independent agreement from the instance and game archive.
+function Get-WhiteLilyPrismVersion {
+  param([string[]] $Tokens)
+  if ($Tokens.Count -lt 5 -or $Tokens[-1] -cne 'org.prismlauncher.EntryPoint' -or
+      $Tokens[-3] -cne '-cp' -or -not $Tokens[-4].StartsWith('-Djava.library.path=', [StringComparison]::Ordinal)) { return $null }
+  for ($i = 1; $i -lt $Tokens.Count - 4; $i++) {
+    if ($Tokens[$i] -cnotmatch '\A-(?:D(?!java\.library\.path(?:=|\z))|X|ea\z|da\z|-add-(?:opens|exports|reads|modules)=)') { return $null }
+  }
+  $natives = $Tokens[-4].Substring(20).Replace('/', '\')
+  if (-not (Test-WhiteLilySafeDrivePath $natives) -or [IO.Path]::GetFileName($natives) -ine 'natives') { return $null }
+  $packPath = [IO.Path]::Combine([IO.Path]::GetDirectoryName($natives), 'mmc-pack.json')
+  $entries = $Tokens[-2].Replace('/', '\').Split(';')
+  if ($entries.Count -lt 2 -or [IO.Path]::GetFileName($entries[0]) -ine 'NewLaunch.jar') { return $null }
+  $gameJar = $null
+  foreach ($entry in $entries) {
+    if (-not (Test-WhiteLilySafeDrivePath $entry) -or $entry -notmatch '\.jar\z' -or
+        $entry -match '\\versions\\[^\\]+\\[^\\]+\.jar\z') { return $null }
+    if ($entry -imatch '\\libraries\\com\\mojang\\minecraft\\(?<release>1\.[1-9][0-9]{0,2}(?:\.[1-9][0-9]{0,2})?)\\minecraft-\k<release>-client\.jar\z') {
+      if ($gameJar) { return $null }
+      $gameJar = $entry
+      $release = $Matches.release
+    } elseif ($entry -imatch '\\com\\mojang\\minecraft\\|\\minecraft(?:-[0-9].*)?\.jar\z') { return $null }
+  }
+  $protocols = @{${prismProtocols}}
+  if (-not $gameJar -or !$protocols.ContainsKey($release)) { return $null }
+  $launcher = [WhiteLilyVersionEvidence]::Open($entries[0], $packPath, 1048576)
+  if (!$launcher) { return $null }
+  try {
+    $evidence = [WhiteLilyVersionEvidence]::Open($gameJar, $packPath, 1048576)
+    if (!$evidence) { return $null }
+    try {
+      $json = $evidence.ReadMetadataUtf8()
+      if (![WhiteLilyWindowsCommandLine]::UniqueKeys($json)) { return $null }
+      $pack = ConvertFrom-Json -InputObject $json -ErrorAction Stop
+      if ($pack.formatVersion -isnot [int] -and $pack.formatVersion -isnot [long]) { return $null }
+      if ($pack.formatVersion -ne 1 -or $pack.components -isnot [array]) { return $null }
+      $mc = @($pack.components | Where-Object { $_.uid -eq 'net.minecraft' })
+      if ($mc.Count -ne 1) { return $null }
+      $component = $mc[0]
+      if ($component.uid -isnot [string] -or $component.uid -cne 'net.minecraft' -or
+          $component.version -isnot [string] -or $component.version -cne $release -or
+          ($component.PSObject.Properties['disabled'] -and $component.disabled -isnot [bool]) -or
+          $component.disabled -or ($component.PSObject.Properties['cachedVersion'] -and
+          ($component.cachedVersion -isnot [string] -or $component.cachedVersion -cne $release))) { return $null }
+      $descriptor = $evidence.ReadGameVersion()
+      if (![WhiteLilyWindowsCommandLine]::UniqueKeys($descriptor)) { return $null }
+      $game = ConvertFrom-Json -InputObject $descriptor -ErrorAction Stop
+      if ($game.id -isnot [string] -or $game.id -cne $release -or
+          $game.name -isnot [string] -or $game.name -cne $release -or
+          $game.stable -isnot [bool] -or !$game.stable -or
+          ($game.protocol_version -isnot [int] -and $game.protocol_version -isnot [long]) -or
+          $game.protocol_version -ne $protocols[$release]) { return $null }
+      return $release
+    } finally { $evidence.Dispose() }
+  } finally { $launcher.Dispose() }
+}
+
 function Get-WhiteLilyMinecraftVersion {
   param([string[]] $Tokens)
   if ($null -eq $tokens -or $tokens.Count -eq 0) { return $null }
@@ -633,6 +774,9 @@ function Get-WhiteLilyMinecraftVersion {
     }
   }
 
+  if ($tokens -ccontains 'org.prismlauncher.EntryPoint') {
+    try { return Get-WhiteLilyPrismVersion $tokens } catch { return $null }
+  }
   if ($versionIndexes.Count -ne 1 -or $classPathIndexes.Count -ne 1) { return $null }
   $versionIndex = $versionIndexes[0]
   $classPathIndex = $classPathIndexes[0]
@@ -647,6 +791,8 @@ function Get-WhiteLilyMinecraftVersion {
     $fullEntry = [IO.Path]::GetFullPath($entry).Replace('/', '\')
     if ($fullEntry.EndsWith($expectedSuffix, [StringComparison]::OrdinalIgnoreCase)) {
       $matchingVersionJars.Add($fullEntry)
+    } elseif ($fullEntry -imatch '\\versions\\[^\\]+\\[^\\]+\.jar\z') {
+      return $null
     }
   }
   if ($matchingVersionJars.Count -ne 1) { return $null }
@@ -660,7 +806,8 @@ function Get-WhiteLilyMinecraftVersion {
     if ($null -eq $metadataJson) { return $null }
     if (
       [WhiteLilyWindowsCommandLine]::CountTopLevelProperty($metadataJson, 'id') -ne 1 -or
-      [WhiteLilyWindowsCommandLine]::CountTopLevelProperty($metadataJson, 'clientVersion') -gt 1
+      [WhiteLilyWindowsCommandLine]::CountTopLevelProperty($metadataJson, 'clientVersion') -gt 1 -or
+      [WhiteLilyWindowsCommandLine]::CountTopLevelProperty($metadataJson, 'inheritsFrom') -gt 1
     ) {
       return $null
     }
@@ -682,14 +829,20 @@ function Get-WhiteLilyMinecraftVersion {
   ) {
     return $null
   }
-  if ($clientVersionPropertyCount -eq 1) {
-    if (-not ($metadata.clientVersion -is [string]) -or $metadata.clientVersion -cne '1.21.5') {
-      return $null
-    }
-  } elseif ($instanceId -cne '1.21.5') {
-    return $null
+  # Never publish a launcher profile name. A numeric id, clientVersion and
+  # inherited vanilla release must agree whenever more than one is present.
+  $releasePattern = '\A1\.[1-9][0-9]{0,2}(?:\.[1-9][0-9]{0,2})?\z'
+  $release = $null
+  if ($instanceId -cmatch $releasePattern) { $release = $instanceId }
+  foreach ($field in @('clientVersion', 'inheritsFrom')) {
+    if ($metadataPropertyNames -notcontains $field) { continue }
+    if ($metadataPropertyNames -cnotcontains $field) { return $null }
+    $value = $metadata.$field
+    if (-not ($value -is [string]) -or $value -cnotmatch $releasePattern) { return $null }
+    if ($null -ne $release -and $release -cne $value) { return $null }
+    $release = $value
   }
-  return '1.21.5'
+  return $release
 }
 
 $records = [System.Collections.Generic.List[object]]::new()
@@ -1101,7 +1254,10 @@ function isJavaListenerProbeRecord(value: object): value is JavaListenerProbeRec
     !Number.isSafeInteger(record.processStartedAt) ||
     (record.processStartedAt as number) < 1 ||
     !(record.processName === "java.exe" || record.processName === "javaw.exe") ||
-    !(record.version === null || record.version === "1.21.5")
+    !(
+      record.version === null ||
+      (typeof record.version === "string" && isJavaRelease(record.version))
+    )
   ) {
     return false;
   }

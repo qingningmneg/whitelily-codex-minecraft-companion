@@ -239,11 +239,46 @@
       Return
   FunctionEnd
 
+  ; Reject a redirected per-user install before the generated file removal.
+  Function un.WhiteLilyRequireProgramRoot
+    SetShellVarContext current
+    GetFullPathName $R0 "$INSTDIR"
+    GetFullPathName $R1 "$LOCALAPPDATA\Programs\WhiteLily"
+    StrCmp $R0 "" invalid_program_root
+    StrCmp $R0 $R1 0 invalid_program_root
+    StrCpy $INSTDIR "$R1"
+    System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA") i.R0'
+    IntOp $R1 $R0 & 0x410
+    IntCmp $R1 16 0 invalid_program_root invalid_program_root
+    System::Call 'kernel32::GetFileAttributesW(w "$LOCALAPPDATA\Programs") i.R0'
+    IntOp $R1 $R0 & 0x410
+    IntCmp $R1 16 0 invalid_program_root invalid_program_root
+    System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR") i.R0'
+    IntOp $R1 $R0 & 0x410
+    IntCmp $R1 16 0 invalid_program_root invalid_program_root
+    Return
+    invalid_program_root:
+      SetErrorLevel 1
+      Abort
+  FunctionEnd
+
   !macro customUnInstall
+    Call un.WhiteLilyRequireProgramRoot
     ${If} $WhiteLilyDataChoice == "delete_data"
       ${IfNot} ${Silent}
         StrCpy $WhiteLilyDeleteTarget "$LOCALAPPDATA\WhiteLily"
         Call un.WhiteLilyDeleteExactDataRoot
+        ; Electron may create an empty roaming folder before userData is set.
+        ; Never recurse or remove files in roaming storage.
+        System::Call 'kernel32::GetFileAttributesW(w "$APPDATA") i.R0'
+        IntOp $R1 $R0 & 0x410
+        IntCmp $R1 16 0 skip_roaming_cleanup skip_roaming_cleanup
+        System::Call 'kernel32::GetFileAttributesW(w "$APPDATA\WhiteLily") i.R0'
+        IntOp $R1 $R0 & 0x410
+        IntCmp $R1 16 0 skip_roaming_cleanup skip_roaming_cleanup
+        RMDir "$APPDATA\WhiteLily"
+        ClearErrors
+        skip_roaming_cleanup:
       ${EndIf}
     ${EndIf}
   !macroend

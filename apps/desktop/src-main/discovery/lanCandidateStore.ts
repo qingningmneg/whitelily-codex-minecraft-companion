@@ -1,4 +1,5 @@
 import { randomBytes } from "node:crypto";
+import { isJavaRelease } from "../../../../src/minecraft/javaCompatibility.js";
 
 export const LAN_CANDIDATE_TTL_MS = 60_000;
 export const MAX_LAN_CANDIDATES = 32;
@@ -108,7 +109,7 @@ export class LanCandidateStore {
 
   consume(id: string, observation: LanObservation): StoredLanCandidate | undefined {
     const candidate = this.resolve(id);
-    if (!candidate || observationIdentity(candidate) !== observationIdentity(observation)) {
+    if (!candidate || !isSameLanObservation(candidate, observation)) {
       return undefined;
     }
     this.#candidates.delete(id);
@@ -206,6 +207,10 @@ export function isOpaqueLanId(value: unknown): value is string {
 }
 
 export function isSameLanObservation(left: LanObservation, right: LanObservation): boolean {
+  return left.version === right.version && isSameListener(left, right);
+}
+
+export function isSameListener(left: LanObservation, right: LanObservation): boolean {
   return observationIdentity(left) === observationIdentity(right);
 }
 
@@ -225,7 +230,7 @@ function isLanObservation(value: LanObservation): boolean {
     (value.listenerFingerprint === undefined ||
       (typeof value.listenerFingerprint === "string" &&
         /^[A-Za-z0-9_-]{43}$/u.test(value.listenerFingerprint))) &&
-    (value.version === "1.21.5" || value.version === "unknown")
+    (value.version === "unknown" || isJavaRelease(value.version))
   );
 }
 
