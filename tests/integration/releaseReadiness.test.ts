@@ -189,7 +189,7 @@ describe("public release readiness", () => {
       readFile("packaging/electron/runtime-manifest.json", "utf8"),
       readFile("packaging/electron/public-installer-baselines.json", "utf8"),
     ]);
-    const currentVersion = "0.2.0-beta.4";
+    const currentVersion = "0.2.0-beta.5";
     expect(record.productVersion).not.toBe(currentVersion);
     expect(JSON.parse(rootPackage).version).toBe(currentVersion);
     expect(JSON.parse(desktopPackage).version).toBe(currentVersion);

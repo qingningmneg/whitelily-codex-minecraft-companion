@@ -384,6 +384,41 @@ describe("Task 5 preload API", () => {
     expect(invoke).toHaveBeenCalledTimes(3);
   });
 
+  it("accepts only an optional literal true Prism flag on strict component statuses", async () => {
+    const ready = {
+      state: "ready",
+      bridgeInstalled: true,
+      bridgeActive: true,
+      avatarInstalled: true,
+      restartRequired: false,
+    };
+    const prism = { ...ready, managedByPrism: true };
+    const invoke = vi.fn();
+    const api = createWhiteLilyApi({ invoke, subscribe: vi.fn() });
+    const read = (status: unknown) => {
+      invoke.mockResolvedValueOnce(status);
+      return api.getMinecraftComponentStatus("lan_candidate_1234");
+    };
+    await expect(read(ready)).resolves.toStrictEqual(ready);
+    const parsed = await read(prism);
+    expect(parsed).toStrictEqual(prism);
+    expect(Object.isFrozen(parsed)).toBe(true);
+    const getter = vi.fn(() => true);
+    for (const invalid of [
+      ...[false, undefined, null, 1, "true"].map((managedByPrism) => ({
+        ...ready,
+        managedByPrism,
+      })),
+      { ...prism, restartRequired: true },
+      { ...prism, extra: true },
+      Object.defineProperty({ ...ready }, "managedByPrism", { enumerable: true, get: getter }),
+      Object.defineProperty({ ...ready }, "managedByPrism", { value: true }),
+    ]) {
+      await expect(read(invalid)).rejects.toThrow("invalid Minecraft component status");
+    }
+    expect(getter).not.toHaveBeenCalled();
+  });
+
   it("rejects malformed component results without exposing their extra authority", async () => {
     const valid = {
       state: "ready",

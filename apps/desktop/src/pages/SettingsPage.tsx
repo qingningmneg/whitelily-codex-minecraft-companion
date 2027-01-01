@@ -92,12 +92,14 @@ export function SettingsPage({
   const [componentStatus, setComponentStatus] = useState<MinecraftComponentStatus | null>(null);
   const [componentLoading, setComponentLoading] = useState(true);
   const [componentPending, setComponentPending] = useState(false);
-  const [componentFailed, setComponentFailed] = useState(false);
+  const [componentFailureKey, setComponentFailureKey] = useState<MessageKey | null>(null);
   const [ownerDraft, setOwnerDraft] = useState(ownerIdentity?.ownerUsername ?? "");
   const [ownerTouched, setOwnerTouched] = useState(false);
   const [ownerReview, setOwnerReview] = useState<OwnerReview | null>(null);
-  const componentSupported =
-    componentStatus !== null && !isUnsupportedComponentStatus(componentStatus);
+  const componentWritable =
+    componentStatus !== null &&
+    !componentStatus.managedByPrism &&
+    !isUnsupportedComponentStatus(componentStatus);
   const [ownerPending, setOwnerPending] = useState(false);
   const [ownerRefreshPending, setOwnerRefreshPending] = useState(false);
   const ownerPendingRef = useRef(false);
@@ -215,7 +217,7 @@ export function SettingsPage({
     setComponentLoading(true);
     setComponentStatus(null);
     setVersions([]);
-    setComponentFailed(false);
+    setComponentFailureKey(null);
     try {
       const { candidate, versions } = await freshComponentCandidate();
       if (generation !== componentGeneration.current) return;
@@ -227,10 +229,14 @@ export function SettingsPage({
       const status = await api.getMinecraftComponentStatus(candidate.id);
       if (generation !== componentGeneration.current) return;
       setComponentStatus(status);
-    } catch {
+    } catch (error) {
       if (generation !== componentGeneration.current) return;
       setComponentStatus(null);
-      setComponentFailed(true);
+      setComponentFailureKey(
+        error instanceof Error && error.message.includes("MINECRAFT_PRISM_INSTANCE_UNVERIFIED")
+          ? "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED"
+          : "minecraft.components.operationFailed",
+      );
     } finally {
       if (generation === componentGeneration.current) setComponentLoading(false);
     }
@@ -247,12 +253,12 @@ export function SettingsPage({
     operation: "install" | "remove",
     selection: readonly MinecraftComponentId[],
   ): Promise<void> => {
-    if (componentPending) return;
+    if (componentPending || !componentWritable) return;
     const generation = ++componentGeneration.current;
     setComponentPending(true);
     setComponentStatus(null);
     setVersions([]);
-    setComponentFailed(false);
+    setComponentFailureKey(null);
     try {
       const { candidate, versions } = await freshComponentCandidate();
       if (generation !== componentGeneration.current) return;
@@ -265,7 +271,7 @@ export function SettingsPage({
       setComponentStatus(status);
     } catch {
       if (generation !== componentGeneration.current) return;
-      setComponentFailed(true);
+      setComponentFailureKey("minecraft.components.operationFailed");
     } finally {
       if (generation === componentGeneration.current) setComponentPending(false);
     }
@@ -605,7 +611,9 @@ export function SettingsPage({
               </p>
             );
           })}
-          {componentSupported ? (
+          {componentStatus?.managedByPrism ? (
+            <p>{translate(locale, "minecraft.components.prismReadOnly")}</p>
+          ) : componentWritable ? (
             <>
               <p>{translate(locale, "minecraft.components.verifiedInstance")}</p>
               <p>{translate(locale, "minecraft.components.scope")}</p>
@@ -617,7 +625,7 @@ export function SettingsPage({
           ) : componentStatus ? (
             <>
               <p role="status">{translate(locale, componentStatusMessageKey(componentStatus))}</p>
-              {componentSupported ? (
+              {componentWritable ? (
                 <>
                   <ul>
                     <li>{translate(locale, "minecraft.components.bridge")}</li>
@@ -659,8 +667,8 @@ export function SettingsPage({
           ) : versions.length === 0 ? (
             <p role="status">{translate(locale, "minecraft.components.notDetected")}</p>
           ) : null}
-          {componentFailed ? (
-            <p role="alert">{translate(locale, "minecraft.components.operationFailed")}</p>
+          {componentFailureKey ? (
+            <p role="alert">{translate(locale, componentFailureKey)}</p>
           ) : null}
           <button
             className="secondary-button"
@@ -771,6 +779,7 @@ export function SettingsPage({
 
 function componentStatusMessageKey(status: MinecraftComponentStatus): MessageKey {
   if (isUnsupportedComponentStatus(status)) {
+    if (status.managedByPrism) return "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED";
     return "minecraft.components.state.instance_unsupported";
   }
   switch (status.state) {

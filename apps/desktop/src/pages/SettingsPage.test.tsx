@@ -437,6 +437,83 @@ describe("SettingsPage", () => {
     expect(document.body.textContent).not.toMatch(/[a-f0-9]{64}/u);
   });
 
+  it("clears stale controls and hides raw Prism errors on refresh", async () => {
+    const observedAt = Date.now();
+    const status = vi
+      .fn<WhiteLilyAppApi["getMinecraftComponentStatus"]>()
+      .mockResolvedValueOnce({
+        state: "ready",
+        bridgeInstalled: true,
+        bridgeActive: true,
+        avatarInstalled: true,
+        restartRequired: false,
+      })
+      .mockRejectedValue(
+        new Error("Remote error: MINECRAFT_PRISM_INSTANCE_UNVERIFIED private-path"),
+      );
+    renderSettings(
+      api({
+        detectLanCandidates: vi.fn(async () => [
+          {
+            id: "lan_candidate_1234",
+            port: 51_321,
+            version: "1.21.5",
+            observedAt,
+            expiresAt: observedAt + 60_000,
+          },
+        ]),
+        getMinecraftComponentStatus: status,
+      }),
+    );
+    expect(await screen.findByText("Ready")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Detect current instance" }));
+    expect(
+      await screen.findByText(/Check the Minecraft version and game directory in Prism/u),
+    ).toBeTruthy();
+    expect(document.body.textContent).not.toContain("private-path");
+    expect(document.body.textContent).not.toContain("MINECRAFT_PRISM_INSTANCE_UNVERIFIED");
+    expect(screen.queryByText("Ready")).toBeNull();
+    expect(
+      screen.queryAllByRole("button", { name: /Install or update|Remove Avatar|Remove Bridge/u }),
+    ).toHaveLength(0);
+  });
+
+  it.each(["bridge_file_conflict", "ready"] as const)(
+    "keeps Prism %s read-only in settings",
+    async (state) => {
+      const observedAt = Date.now();
+      const ready = state === "ready";
+      const status: MinecraftComponentStatus = {
+        state,
+        managedByPrism: true,
+        bridgeInstalled: ready,
+        bridgeActive: ready,
+        avatarInstalled: ready,
+        restartRequired: false,
+      };
+      const desktopApi = api({
+        detectLanCandidates: vi.fn(async () => [
+          {
+            id: "lan_candidate_1234",
+            port: 51_321,
+            version: "1.21.5",
+            observedAt,
+            expiresAt: observedAt + 60_000,
+          },
+        ]),
+        getMinecraftComponentStatus: vi.fn(async () => status),
+      });
+      renderSettings(desktopApi);
+      expect(await screen.findByText(/Managed by Prism/u)).toBeTruthy();
+      if (!ready) expect(screen.getByText(/check the modpack in Prism/u)).toBeTruthy();
+      expect(screen.queryByText("Current verified PCL2 Fabric 1.21.5 instance")).toBeNull();
+      expect(
+        screen.queryAllByRole("button", { name: /Install or update|Remove Avatar|Remove Bridge/u }),
+      ).toHaveLength(0);
+      expect(screen.getByRole("button", { name: "Detect current instance" })).toBeTruthy();
+    },
+  );
+
   it("explains basic compatibility without querying or installing full-version components", async () => {
     const observedAt = Date.now();
     const desktopApi = api({

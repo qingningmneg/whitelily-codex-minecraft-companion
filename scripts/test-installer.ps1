@@ -361,9 +361,9 @@ $quickHash = ''
 $packHash = ''
 $packBytes = 0
 if ($PSBoundParameters.ContainsKey('QuickStartPath')) {
-    $quickName = 'WhiteLily-0.2.0-beta.4-windows-x64-quickstart.exe'
-    $packName = 'WhiteLily-0.2.0-beta.4-Minecraft-1.21.5-Fabric.mrpack'
-    if ($version -cne '0.2.0-beta.4' -or [string]::IsNullOrWhiteSpace($QuickStartPath)) {
+    $quickName = 'WhiteLily-0.2.0-beta.5-windows-x64-quickstart.exe'
+    $packName = 'WhiteLily-0.2.0-beta.5-Minecraft-1.21.5-Fabric.mrpack'
+    if ($version -cne '0.2.0-beta.5' -or [string]::IsNullOrWhiteSpace($QuickStartPath)) {
         throw 'QUICKSTART_VERSION_OR_PATH_INVALID'
     }
     $quickFile = Resolve-FullPath $QuickStartPath (Get-Location).Path
@@ -505,8 +505,8 @@ Set-StrictMode -Version Latest
 $quickHash = '__QUICKSTART_HASH__'
 $packHash = '__QUICKSTART_PACK_HASH__'
 $packBytes = [int64]'__QUICKSTART_PACK_BYTES__'
-$quickFile = 'C:\WhiteLilyInstaller\WhiteLily-0.2.0-beta.4-windows-x64-quickstart.exe'
-$packName = 'WhiteLily-0.2.0-beta.4-Minecraft-1.21.5-Fabric.mrpack'
+$quickFile = 'C:\WhiteLilyInstaller\WhiteLily-0.2.0-beta.5-windows-x64-quickstart.exe'
+$packName = 'WhiteLily-0.2.0-beta.5-Minecraft-1.21.5-Fabric.mrpack'
 $trustedControlRoot = 'C:\ProgramData\WhiteLilyLifecycle'
 $resultPath = Join-Path $trustedControlRoot 'sandbox-result.json'
 $brokerRequestPath = Join-Path $trustedControlRoot 'candidate-request.json'
@@ -1358,7 +1358,7 @@ try {
         $result.controllerObservedBaselineInstallerSha256 = $actualBaselineHash
     }
     if ($quickHash -and ($Mode -eq 'Controller' -or $CandidateOperation -in @('quick_new','quick_existing'))) {
-        if ($ExpectedVersion -cne '0.2.0-beta.4' -or
+        if ($ExpectedVersion -cne '0.2.0-beta.5' -or
             (Get-Sha256Hex $quickFile) -cne $quickHash -or
             (Get-Sha256Hex (Join-Path 'C:\WhiteLilyInstaller' $packName)) -cne $packHash) {
             throw 'mapped quickstart hash mismatch'

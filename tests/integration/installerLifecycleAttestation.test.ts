@@ -23,7 +23,7 @@ const verifier = resolve(
 );
 const roots: string[] = [];
 const productVersion = "0.2.0-beta.3";
-const currentVersion = "0.2.0-beta.4";
+const currentVersion = "0.2.0-beta.5";
 const packageSourceCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const lifecycleValidationCommit = "a7e25430a2146d9a694c3e148a15d9cf4bb9d307";
 const productionCandidateBytes = 235_513_345;

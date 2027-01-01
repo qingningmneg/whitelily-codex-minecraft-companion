@@ -33,7 +33,7 @@ describe("desktop child diagnostic version composition", () => {
       readJson(join(repositoryRoot, "apps", "desktop", "package.json")),
       readJson(join(repositoryRoot, "packaging", "electron", "runtime-manifest.json")),
     ]);
-    expect(rootPackage.version).toBe("0.2.0-beta.4");
+    expect(rootPackage.version).toBe("0.2.0-beta.5");
     expect(desktopPackage.version).toBe(rootPackage.version);
     expect(runtimeManifest.productVersion).toBe(rootPackage.version);
 

@@ -10,7 +10,7 @@
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-**换电脑安装**　[查看 beta.4 快速安装指南](docs/quickstart.md)，可选已有 Fabric 实例或新建独立整合包。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
+**换电脑安装**　[快速安装指南](docs/quickstart.md)介绍已有 Fabric 实例补装和新建独立整合包。beta.4 在 Prism 12 中导入后可能无法连接。尚未发布的 beta.5 候选版新增 Prism 只读识别，游戏连接仍待验证。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
 
 **连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 
@@ -198,7 +198,7 @@ PCL2 始终由用户自行启动和操作。WhiteLily 不会启动、控制、�
 
 ### Windows 安装包（v0.2.0-beta.2 候选，未发布）
 
-> **发布状态：Public Beta 候选。** `v0.2.0-beta.2` 只提供一个 Windows x64 EXE，合并模型热切换与 Minecraft 动作工作区修复。该候选已通过安装包解包校验、Windows Sandbox 清洁安装、beta.1 原位升级、工作区修复、数据保留、卸载与重装验收；真实游戏动作仍必须在已确认可丢弃的 Minecraft Java 1.21.5 LAN 世界中验证。当前已公开发布的桌面版本仍是 [`v0.2.0-beta.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1)；beta.2 在完成剩余门禁前不会发布。
+> **发布状态：Public Beta 候选。** `v0.2.0-beta.2` 只提供一个 Windows x64 EXE，合并模型热切换与 Minecraft 动作工作区修复。该候选已通过安装包解包校验、Windows Sandbox 清洁安装、beta.1 原位升级、工作区修复、数据保留、卸载与重装验收；真实游戏动作仍必须在已确认可丢弃的 Minecraft Java 1.21.5 LAN 世界中验证。当时已公开发布的桌面版本是 [`v0.2.0-beta.1`](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases/tag/v0.2.0-beta.1)；beta.2 在完成剩余门禁前不会发布。
 
 先按[中文安装指南](docs/installation-windows.zh-CN.md)验证 SHA-256，再阅读[未签名与 SmartScreen 说明](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/blob/main/docs/smartscreen.zh-CN.md)。首个 Beta 是未签名构建，Windows SmartScreen 可能显示“未知发布者”；不要关闭系统保护，也不要运行哈希不匹配或来源不明的文件。
 
@@ -299,7 +299,7 @@ beta.2 同时内置固定哈希的 WhiteLily Bridge、可选 Avatar、Fabric API
 
 **R32.3 is a source preview.** WhiteLily joins a local Minecraft Java world as a companion. Ask her to guide you, mine, fish or plan a house in chat. Inspect her inventory and review building plans on the desktop.
 
-This branch supports DeepSeek, ChatGPT and local Qwen3 8B. See [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) for available builds. The beta.4 [Quick Start guide](docs/quickstart.md) covers installation into a verified Fabric instance and a separate Modrinth pack. Full components target Java 1.21.5. Other recognized Java versions offer experimental chat only when the world accepts this companion identity.
+This branch supports DeepSeek, ChatGPT and local Qwen3 8B. See [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) for available builds. The [Quick Start guide](docs/quickstart.md) covers existing Fabric instances and separate Modrinth packs. Prism 12 may import the beta.4 pack but fail to connect. The unreleased beta.5 candidate adds read-only Prism detection. In-game connection testing is pending. Full components target Java 1.21.5. Other recognized Java versions offer experimental chat only when the world accepts this companion identity.
 
 **Ongoing conversations**　In-game checks have verified that WhiteLily can receive and reply to messages over multiple turns. You can ask follow-up questions or correct earlier details. She can still mix up speakers or directions, so check the plan before approving construction.
 

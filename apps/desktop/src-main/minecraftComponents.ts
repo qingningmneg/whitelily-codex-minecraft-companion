@@ -22,6 +22,7 @@ import {
 import {
   assertFabricLoaderIdentity,
   verifyFabricLoader,
+  verifyPrismFabricLoader,
   type FabricLoaderIdentity,
 } from "./minecraftFabricLoaderAuthority.js";
 
@@ -42,6 +43,7 @@ export type MinecraftComponentState =
   | "ready";
 
 export interface MinecraftComponentStatus {
+  readonly managedByPrism?: true;
   readonly state: MinecraftComponentState;
   readonly bridgeInstalled: boolean;
   readonly bridgeActive: boolean;
@@ -77,6 +79,7 @@ const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true });
 const execFile = promisify(nodeExecFile);
 
 type ComponentFailureCode =
+  | "MINECRAFT_PRISM_INSTANCE_UNVERIFIED"
   | "MINECRAFT_COMPONENT_AUTHORITY_INVALID"
   | "MINECRAFT_COMPONENT_MANIFEST_INVALID"
   | "MINECRAFT_COMPONENT_OPERATION_FAILED";
@@ -169,7 +172,7 @@ class MainMinecraftComponentManager implements MinecraftComponentManager {
   }
 
   status(candidateId: string): Promise<MinecraftComponentStatus> {
-    return this.#serialize(async () => this.#status(candidateId));
+    return this.#serialize(async () => this.#status(candidateId, "read"));
   }
 
   install(
@@ -179,7 +182,7 @@ class MainMinecraftComponentManager implements MinecraftComponentManager {
     return this.#serialize(async () => {
       const selected = validateSelection(selection);
       if (selected.has("avatar")) selected.add("bridge");
-      const authorized = await this.#authorize(candidateId);
+      const authorized = await this.#authorize(candidateId, "write");
       if (!authorized.supported || authorized.inventory.drifted) {
         return this.#toStatus(authorized);
       }
@@ -211,7 +214,7 @@ class MainMinecraftComponentManager implements MinecraftComponentManager {
           .every(({ state }) => state === "current");
         return status("bridge_restart_required", true, false, avatarInstalled, true);
       }
-      return this.#status(candidateId);
+      return this.#status(candidateId, "write");
     });
   }
 
@@ -222,7 +225,7 @@ class MainMinecraftComponentManager implements MinecraftComponentManager {
     return this.#serialize(async () => {
       const selected = validateSelection(selection);
       if (selected.has("bridge")) selected.add("avatar");
-      const authorized = await this.#authorize(candidateId);
+      const authorized = await this.#authorize(candidateId, "write");
       if (!authorized.supported || authorized.inventory.drifted) {
         return this.#toStatus(authorized);
       }
@@ -243,24 +246,49 @@ class MainMinecraftComponentManager implements MinecraftComponentManager {
         if (error instanceof ComponentFailure) throw error;
         throw new ComponentFailure("MINECRAFT_COMPONENT_OPERATION_FAILED");
       }
-      return this.#status(candidateId);
+      return this.#status(candidateId, "write");
     });
   }
 
-  async #status(candidateId: string): Promise<MinecraftComponentStatus> {
-    return this.#toStatus(await this.#authorize(candidateId));
+  async #status(candidateId: string, access: "read" | "write"): Promise<MinecraftComponentStatus> {
+    const authorized = await this.#authorize(candidateId, access);
+    const result = await this.#toStatus(authorized);
+    return authorized.instance.prism === undefined
+      ? result
+      : Object.freeze({ ...result, managedByPrism: true as const });
   }
 
-  async #authorize(candidateId: string): Promise<AuthorizedInstance> {
+  async #authorize(candidateId: string, access: "read" | "write"): Promise<AuthorizedInstance> {
     let before: Readonly<LanObservation>;
     let instance: ResolvedJavaInstance;
     let loader: FabricLoaderIdentity;
     try {
       before = await this.#lanDetector.inspectCandidate(candidateId);
       instance = await this.#worldBindingAuthority.resolveJavaInstance(before);
-      loader = await verifyFabricLoader(instance.snapshot.commandLine);
-    } catch {
+    } catch (error) {
+      if (
+        access === "read" &&
+        error instanceof Error &&
+        error.message === "MINECRAFT_PRISM_INSTANCE_UNVERIFIED"
+      ) {
+        throw new ComponentFailure("MINECRAFT_PRISM_INSTANCE_UNVERIFIED");
+      }
       throw new ComponentFailure("MINECRAFT_COMPONENT_AUTHORITY_INVALID");
+    }
+    // Imported Prism components may be inspected but never modified here.
+    if (instance.prism !== undefined && access !== "read") {
+      throw new ComponentFailure("MINECRAFT_COMPONENT_AUTHORITY_INVALID");
+    }
+    try {
+      loader = instance.prism
+        ? await verifyPrismFabricLoader(instance.snapshot.commandLine, instance.prism)
+        : await verifyFabricLoader(instance.snapshot.commandLine);
+    } catch {
+      throw new ComponentFailure(
+        instance.prism
+          ? "MINECRAFT_PRISM_INSTANCE_UNVERIFIED"
+          : "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
     }
     const supported = before.version === this.#manifest.minecraftVersion;
     if (!supported) {

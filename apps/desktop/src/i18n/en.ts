@@ -214,6 +214,8 @@ export const en = {
   "onboarding.lan.connectingCandidate": "Connecting to this candidate",
   "minecraft.components.title": "Minecraft components",
   "minecraft.components.verifiedInstance": "Current verified PCL2 Fabric 1.21.5 instance",
+  "minecraft.components.prismReadOnly":
+    "Managed by Prism. Components are read-only here. For missing or conflicting files, check the modpack in Prism.",
   "minecraft.components.scope":
     "Changes apply only to this current verified instance and require a Minecraft restart.",
   "minecraft.components.worldsUnchanged":
@@ -262,6 +264,8 @@ export const en = {
     "No local LAN world was found. Open the world to LAN; WhiteLily keeps detecting automatically, and you can also refresh manually.",
   "onboarding.error.LAN_CANDIDATE_EXPIRED":
     "The candidate expired. Open the world to LAN again; WhiteLily keeps detecting automatically, and you can also refresh manually.",
+  "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED":
+    "WhiteLily could not verify this Prism instance. Check the Minecraft version and game directory in Prism, then restart Minecraft and try again.",
   "onboarding.error.MINECRAFT_VERSION_UNVERIFIED":
     "The Minecraft version could not be verified. The running instance lacks reliable version information or the LAN protocol check failed. Open the intended world to LAN and refresh.",
   "onboarding.error.OFFLINE_UNAVAILABLE":

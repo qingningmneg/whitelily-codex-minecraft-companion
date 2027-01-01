@@ -2033,7 +2033,7 @@ describe("deterministic Electron resources", () => {
 
     expect(manifest).toMatchObject({
       schemaVersion: 1,
-      productVersion: "0.2.0-beta.4",
+      productVersion: "0.2.0-beta.5",
       target: { platform: "win32", arch: "x64" },
       versions: {
         electron: "43.8.1",

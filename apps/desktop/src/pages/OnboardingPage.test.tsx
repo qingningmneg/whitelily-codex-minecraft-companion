@@ -3241,6 +3241,66 @@ describe("first-run onboarding", () => {
     expect(harness.start).not.toHaveBeenCalled();
   });
 
+  it("shows safe guidance when the initial Prism component check fails", async () => {
+    const harness = createApiHarness({
+      pcl2: [pcl2Candidate],
+      lan: [lanCandidate],
+      owner: { revision: 1, ownerUsername: "CurrentOwner", configured: true, presence: "unknown" },
+    });
+    harness.getMinecraftComponentStatus.mockRejectedValue(
+      new Error("Remote error: MINECRAFT_PRISM_INSTANCE_UNVERIFIED private-path"),
+    );
+    await resumeLanWithFakeTimers(harness);
+    await flushComponentUi();
+
+    expect(screen.getByText(/game directory in Prism/u)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("private-path");
+    expect(document.body.textContent).not.toContain("MINECRAFT_PRISM_INSTANCE_UNVERIFIED");
+    expect(screen.queryByRole("button", { name: "Install in this PCL2 instance" })).toBeNull();
+    const confirm = screen.getByRole("button", {
+      name: "Confirm and connect to this candidate",
+    }) as HTMLButtonElement;
+    expect(confirm.disabled).toBe(true);
+    expect(harness.confirmLanCandidate).not.toHaveBeenCalled();
+  });
+
+  it.each(["bridge_not_installed", "avatar_not_installed", "ready"] as const)(
+    "keeps Prism %s read-only and requires active Bridge for confirmation",
+    async (state) => {
+      const active = state !== "bridge_not_installed";
+      const harness = createApiHarness({
+        pcl2: [pcl2Candidate],
+        lan: [lanCandidate],
+        owner: {
+          revision: 1,
+          ownerUsername: "CurrentOwner",
+          configured: true,
+          presence: "unknown",
+        },
+        componentStatus: {
+          state,
+          managedByPrism: true,
+          bridgeInstalled: active,
+          bridgeActive: active,
+          avatarInstalled: state === "ready",
+          restartRequired: false,
+        },
+      });
+      await resumeLanWithFakeTimers(harness);
+      await flushComponentUi();
+      expect(screen.getByText(/Managed by Prism/u)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Install in this PCL2 instance" })).toBeNull();
+      expect(screen.queryByRole("checkbox", { name: "WhiteLily Bridge" })).toBeNull();
+      expect(screen.queryByRole("checkbox", { name: "WhiteLily Avatar" })).toBeNull();
+      const confirm = screen.getByRole("button", {
+        name: "Confirm and connect to this candidate",
+      }) as HTMLButtonElement;
+      expect(confirm.disabled).toBe(!active);
+      expect(harness.confirmLanCandidate).not.toHaveBeenCalled();
+      expect(harness.installMinecraftComponents).not.toHaveBeenCalled();
+    },
+  );
+
   it("defaults missing Bridge to checked Bridge and Avatar installation without confirming or starting", async () => {
     const harness = createApiHarness({
       pcl2: [pcl2Candidate],
@@ -4228,6 +4288,7 @@ describe("safe onboarding error mapping", () => {
     ["LAN_NOT_FOUND", "onboarding.error.LAN_NOT_FOUND"],
     ["LAN_CANDIDATE_EXPIRED", "onboarding.error.LAN_CANDIDATE_EXPIRED"],
     ["MINECRAFT_VERSION_UNVERIFIED", "onboarding.error.MINECRAFT_VERSION_UNVERIFIED"],
+    ["MINECRAFT_PRISM_INSTANCE_UNVERIFIED", "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED"],
     ["MINECRAFT_CONNECT_FAILED", "onboarding.error.MINECRAFT_CONNECT_FAILED"],
     ["WORKSPACE_RESOURCE_INVALID", "onboarding.error.WORKSPACE_RESOURCE_INVALID"],
     ["WORKSPACE_DEPLOY_FAILED", "onboarding.error.WORKSPACE_DEPLOY_FAILED"],

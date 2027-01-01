@@ -100,7 +100,7 @@ interface CandidateComponentEntry {
   readonly status: MinecraftComponentStatus | null;
   readonly loading: boolean;
   readonly pending: boolean;
-  readonly failed: boolean;
+  readonly failureKey: MessageKey | null;
   readonly bridgeSelected: boolean;
   readonly avatarSelected: boolean;
 }
@@ -795,7 +795,7 @@ export function OnboardingPage({
         status: null,
         loading: true,
         pending: false,
-        failed: false,
+        failureKey: null,
         bridgeSelected: true,
         avatarSelected: true,
       });
@@ -822,7 +822,7 @@ export function OnboardingPage({
             return next;
           });
         },
-        () => {
+        (error: unknown) => {
           if (
             !mounted.current ||
             generation !== componentGeneration.current ||
@@ -832,13 +832,19 @@ export function OnboardingPage({
             return;
           }
           setComponentEntries((current) => {
-            if (!current.has(candidate.id)) return current;
+            if (generation !== componentGeneration.current || !current.has(candidate.id)) {
+              return current;
+            }
             const next = new Map(current);
+            const key = safeOnboardingErrorKey(error);
             next.set(candidate.id, {
               status: null,
               loading: false,
               pending: false,
-              failed: true,
+              failureKey:
+                key === "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED"
+                  ? key
+                  : "minecraft.components.operationFailed",
               bridgeSelected: true,
               avatarSelected: true,
             });
@@ -883,7 +889,13 @@ export function OnboardingPage({
     if (candidate.version !== "1.21.5") return;
     const generation = componentGeneration.current;
     const entry = componentEntriesRef.current.get(candidate.id);
-    if (!entry || entry.pending || !entry.status || isUnsupportedComponentStatus(entry.status)) {
+    if (
+      !entry ||
+      entry.pending ||
+      !entry.status ||
+      entry.status.managedByPrism ||
+      isUnsupportedComponentStatus(entry.status)
+    ) {
       return;
     }
     const selection: MinecraftComponentId[] = [];
@@ -894,7 +906,7 @@ export function OnboardingPage({
       const currentEntry = current.get(candidate.id);
       if (!currentEntry) return current;
       const next = new Map(current);
-      next.set(candidate.id, { ...currentEntry, pending: true, failed: false });
+      next.set(candidate.id, { ...currentEntry, pending: true, failureKey: null });
       return next;
     });
     try {
@@ -928,7 +940,11 @@ export function OnboardingPage({
         const currentEntry = current.get(candidate.id);
         if (!currentEntry) return current;
         const next = new Map(current);
-        next.set(candidate.id, { ...currentEntry, pending: false, failed: true });
+        next.set(candidate.id, {
+          ...currentEntry,
+          pending: false,
+          failureKey: "minecraft.components.operationFailed",
+        });
         return next;
       });
     }
@@ -1014,6 +1030,7 @@ export function OnboardingPage({
         } else if (
           key === "onboarding.error.LAN_CANDIDATE_EXPIRED" ||
           key === "onboarding.error.MINECRAFT_VERSION_UNVERIFIED" ||
+          key === "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED" ||
           candidateConfirmed
         ) {
           restartLanDiscovery(key);
@@ -1712,16 +1729,20 @@ function CandidateComponentControls({
   if (!entry || entry.loading) {
     return <p role="status">{translate(locale, "minecraft.components.checking")}</p>;
   }
-  const supported = entry.status ? !isUnsupportedComponentStatus(entry.status) : false;
+  const writable = entry.status
+    ? !entry.status.managedByPrism && !isUnsupportedComponentStatus(entry.status)
+    : false;
   const installable =
-    supported &&
+    writable &&
     (entry.status?.state === "bridge_not_installed" ||
       (entry.status?.state === "bridge_version_unsupported" && entry.status.bridgeInstalled) ||
       entry.status?.state === "avatar_not_installed");
   return (
     <section className="minecraft-component-controls">
       <h3>{translate(locale, "minecraft.components.title")}</h3>
-      {supported ? (
+      {entry.status?.managedByPrism ? (
+        <p>{translate(locale, "minecraft.components.prismReadOnly")}</p>
+      ) : writable ? (
         <>
           <p>{translate(locale, "minecraft.components.verifiedInstance")}</p>
           <p>{translate(locale, "minecraft.components.scope")}</p>
@@ -1731,9 +1752,7 @@ function CandidateComponentControls({
       {entry.status ? (
         <p role="status">{translate(locale, componentStatusMessageKey(entry.status))}</p>
       ) : null}
-      {entry.failed ? (
-        <p role="alert">{translate(locale, "minecraft.components.operationFailed")}</p>
-      ) : null}
+      {entry.failureKey ? <p role="alert">{translate(locale, entry.failureKey)}</p> : null}
       {installable ? (
         <>
           <label>
@@ -1776,7 +1795,7 @@ function componentEntryFromStatus(status: MinecraftComponentStatus): CandidateCo
     status,
     loading: false,
     pending: false,
-    failed: false,
+    failureKey: null,
     bridgeSelected:
       !status.bridgeInstalled ||
       !status.avatarInstalled ||
@@ -1791,7 +1810,7 @@ function componentStatusAllowsConfirmation(entry: CandidateComponentEntry | unde
     entry?.status !== undefined &&
     !entry.loading &&
     !entry.pending &&
-    !entry.failed &&
+    !entry.failureKey &&
     !entry.status.restartRequired &&
     entry.status.bridgeActive &&
     (entry.status.state === "ready" || entry.status.state === "avatar_not_installed")
@@ -1800,6 +1819,7 @@ function componentStatusAllowsConfirmation(entry: CandidateComponentEntry | unde
 
 function componentStatusMessageKey(status: MinecraftComponentStatus): MessageKey {
   if (isUnsupportedComponentStatus(status)) {
+    if (status.managedByPrism) return "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED";
     return "minecraft.components.state.instance_unsupported";
   }
   switch (status.state) {
@@ -1850,6 +1870,7 @@ export function safeOnboardingErrorKey(error: unknown): MessageKey {
     ["LAN_CANDIDATE_EXPIRED", "onboarding.error.LAN_CANDIDATE_EXPIRED"],
     ["LAN_CANDIDATE_CHANGED", "onboarding.error.LAN_CANDIDATE_EXPIRED"],
     ["MINECRAFT_VERSION_UNVERIFIED", "onboarding.error.MINECRAFT_VERSION_UNVERIFIED"],
+    ["MINECRAFT_PRISM_INSTANCE_UNVERIFIED", "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED"],
     ["MINECRAFT_CONNECT_FAILED", "onboarding.error.MINECRAFT_CONNECT_FAILED"],
     ["WORKSPACE_RESOURCE_INVALID", "onboarding.error.WORKSPACE_RESOURCE_INVALID"],
     ["WORKSPACE_DEPLOY_FAILED", "onboarding.error.WORKSPACE_DEPLOY_FAILED"],

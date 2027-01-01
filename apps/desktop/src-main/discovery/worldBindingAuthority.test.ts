@@ -1,6 +1,15 @@
 import { execFile as nodeExecFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { copyFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  mkdir,
+  mkdtemp,
+  realpath,
+  rename,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -66,6 +75,107 @@ async function resolveWithRealPowerShellSnapshotCommand(
 }
 
 describe("WorldBindingAuthority", () => {
+  it.runIf(process.platform === "win32")(
+    "binds a unique, ordinary Prism game directory without exposing launcher evidence",
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), "wl 白百合 prism "));
+      const natives = join(root, "natives");
+      const mc = join(root, "minecraft");
+      const legacy = join(root, ".minecraft");
+      const launcher = {
+        ...snapshot,
+        commandLine:
+          'javaw.exe "-Djava.library.path=' +
+          natives +
+          '" -cp "NewLaunch.jar;game.jar" org.prismlauncher.EntryPoint',
+      };
+      const evidence = {
+        ...launcher,
+        natives,
+        version: session.version,
+        loaderPath: null,
+        loaderVersion: null,
+      };
+      const invalid = "MINECRAFT_PRISM_INSTANCE_UNVERIFIED";
+      const path = join(root, "config.toml");
+      const authority = (change: Record<string, unknown> = {}, between?: () => Promise<void>) => {
+        let reads = 0;
+        return new WorldBindingAuthority({
+          configPath: path,
+          lanDetector: { redeemConfirmedProof: async () => session },
+          readJavaProcessSnapshot: async () => {
+            if (++reads === 2) await between?.();
+            return launcher;
+          },
+          snapshotExecFile: async () => ({
+            stdout: Buffer.from(JSON.stringify({ ...evidence, ...change })),
+          }),
+        });
+      };
+      try {
+        await writeFile(path, config);
+        await mkdir(natives);
+        await writeFile(join(root, "mmc-pack.json"), "{}");
+        await expect(authority().resolveJavaInstance(session)).rejects.toThrow(invalid);
+        await mkdir(mc);
+        const binding = await authority().redeem(proof);
+        expect(binding).toEqual({
+          canonicalInstancePath: await realpath(mc),
+          javaSession: session,
+          ownerUsername: "TestOwner",
+          proof,
+        });
+        for (const changed of [
+          { pid: session.pid + 1 },
+          { processStartedAt: session.processStartedAt + 1 },
+          { commandLine: launcher.commandLine + " -Xmx1g" },
+          { executablePath: "C:/other/java.exe" },
+          { version: "1.21.4" },
+          { natives: root },
+          { natives: "C:relative\\natives" },
+          { natives: "\\\\server\\share\\natives" },
+          { loaderVersion: "0.16.14" },
+        ]) {
+          await expect(authority(changed).resolveJavaInstance(session)).rejects.toThrow(invalid);
+        }
+        await mkdir(legacy);
+        await expect(authority().resolveJavaInstance(session)).rejects.toThrow(invalid);
+        await rm(mc, { recursive: true });
+        const result = await authority().resolveJavaInstance(session);
+        expect(result.canonicalInstancePath).toBe(await realpath(legacy));
+        expect(result.prism).toEqual({ loaderPath: null, loaderVersion: null });
+        expect(Object.isFrozen(result.prism)).toBe(true);
+        await expect(
+          authority({}, async () => {
+            await rename(legacy, join(root, "previous"));
+            await mkdir(legacy);
+          }).resolveJavaInstance(session),
+        ).rejects.toThrow(invalid);
+        await rm(legacy, { recursive: true });
+        await symlink(join(root, "previous"), mc, "junction");
+        await expect(authority().resolveJavaInstance(session)).rejects.toThrow(invalid);
+      } finally {
+        await rm(root, { recursive: true, force: true, maxRetries: 5 });
+      }
+    },
+    20000,
+  );
+
+  it("does not fall back to --gameDir for a conflicting Prism invocation", async () => {
+    const authority = new WorldBindingAuthority({
+      configPath: "unused",
+      lanDetector: { redeemConfirmedProof: async () => session },
+      readJavaProcessSnapshot: async () => ({
+        ...snapshot,
+        commandLine: snapshot.commandLine + " org.prismlauncher.EntryPoint",
+      }),
+      resolveInstancePath: async () => "untrusted",
+    });
+    await expect(authority.resolveJavaInstance(session)).rejects.toThrow(
+      "MINECRAFT_PRISM_INSTANCE_UNVERIFIED",
+    );
+  });
+
   it.skipIf(process.platform !== "win32")(
     "rejects a real junction through the handle-bound Windows reparse attribute check",
     async () => {

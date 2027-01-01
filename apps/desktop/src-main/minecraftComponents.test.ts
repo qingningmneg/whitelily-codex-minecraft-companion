@@ -9,6 +9,7 @@ import {
   mkdtemp,
   open,
   readFile,
+  readdir,
   rename,
   rm,
   symlink,
@@ -77,6 +78,10 @@ interface Fixture {
 }
 
 interface FixtureOptions {
+  readonly prism?: (loaderPath: string) => {
+    loaderPath: string | null;
+    loaderVersion: string | null;
+  };
   readonly fabric?: boolean;
   readonly commandLineOverride?: (gameDir: string) => string;
   readonly version?: "1.21.5" | null;
@@ -303,19 +308,21 @@ async function createFixture(options: FixtureOptions = {}): Promise<Fixture> {
       options.commandLineOverride?.(selectedGameDir) ??
       `javaw.exe -cp "${loaderPath};minecraft.jar" ${mainClass} --version Fabric --gameDir "${selectedGameDir}"`,
   };
-  const authority = options.stubWorldBindingAuthority
-    ? {
-        resolveJavaInstance: async (javaSession: Readonly<LanObservation>) => ({
-          canonicalInstancePath: selectedGameDir,
-          javaSession,
-          snapshot,
-        }),
-      }
-    : new WorldBindingAuthority({
-        configPath: join(root, "unused.toml"),
-        lanDetector: detector,
-        readJavaProcessSnapshot: async () => snapshot,
-      });
+  const authority =
+    options.stubWorldBindingAuthority || options.prism
+      ? {
+          resolveJavaInstance: async (javaSession: Readonly<LanObservation>) => ({
+            canonicalInstancePath: selectedGameDir,
+            ...(options.prism ? { prism: options.prism(loaderPath) } : {}),
+            javaSession,
+            snapshot,
+          }),
+        }
+      : new WorldBindingAuthority({
+          configPath: join(root, "unused.toml"),
+          lanDetector: detector,
+          readJavaProcessSnapshot: async () => snapshot,
+        });
   let manager: ReturnType<typeof createMinecraftComponentManager>;
   try {
     manager = (options.managerFactory ?? createMinecraftComponentManager)(
@@ -371,6 +378,117 @@ async function writePresence(
 }
 
 describe("Minecraft component manager", () => {
+  const prismFixture = {
+    prism: (loaderPath: string) => ({ loaderPath, loaderVersion: "0.16.14" }),
+    commandLineOverride: (gameDir: string) =>
+      `javaw.exe "-Djava.library.path=${join(gameDir, "..", "natives")}" -cp "${join(gameDir, "..", "NewLaunch.jar")};${join(gameDir, "..", "libraries", FABRIC_LOADER_FILE)}" org.prismlauncher.EntryPoint`,
+  };
+
+  it("checks imported Prism components and live presence without granting install or removal", async () => {
+    const fixture = await createFixture(prismFixture);
+    try {
+      const { manager, candidateId, mods } = fixture;
+      await installFixtureFile(fixture, BRIDGE_FILE, fixture.bridge);
+      await installFixtureFile(fixture, FABRIC_API_FILE, fixture.fabricApi);
+      await expect(manager.status(candidateId)).resolves.toMatchObject({ bridgeActive: false });
+      await writePresence(fixture);
+      await expect(manager.status(candidateId)).resolves.toMatchObject({
+        state: "avatar_not_installed",
+        managedByPrism: true,
+        bridgeActive: true,
+      });
+      const before = await readdir(mods);
+      await expect(manager.install(candidateId, ["avatar"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      await expect(manager.remove(candidateId, ["bridge"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      expect(await readdir(mods)).toEqual(before);
+      await installFixtureFile(fixture, AVATAR_FILE, fixture.avatar);
+      await expect(manager.status(candidateId)).resolves.toMatchObject({
+        state: "ready",
+        managedByPrism: true,
+        bridgeActive: true,
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([
+    ["MINECRAFT_PRISM_INSTANCE_UNVERIFIED", "MINECRAFT_PRISM_INSTANCE_UNVERIFIED"],
+    ["MINECRAFT_PRISM_INSTANCE_UNVERIFIED private-path", "MINECRAFT_COMPONENT_AUTHORITY_INVALID"],
+  ])("sanitizes binding failure %s and preserves write rejection", async (message, expected) => {
+    const fixture = await createFixture({
+      managerFactory: (options) =>
+        createMinecraftComponentManager({
+          ...options,
+          worldBindingAuthority: {
+            resolveJavaInstance: async () => {
+              throw new Error(message);
+            },
+          },
+        }),
+    });
+    try {
+      const { manager, candidateId, mods } = fixture;
+      await expect(manager.status(candidateId)).rejects.toMatchObject({
+        code: expected,
+        message: expected,
+      });
+      await expect(manager.install(candidateId, ["bridge"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      await expect(manager.remove(candidateId, ["avatar"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      expect(await readdir(mods)).toEqual([]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it("never grants write authority to a Prism instance even with a KnotClient command", async () => {
+    const fixture = await createFixture({ prism: prismFixture.prism });
+    try {
+      const { manager, candidateId, mods } = fixture;
+      await expect(manager.install(candidateId, ["bridge"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      await expect(manager.remove(candidateId, ["avatar"])).rejects.toThrow(
+        "MINECRAFT_COMPONENT_AUTHORITY_INVALID",
+      );
+      expect(await readdir(mods)).toEqual([]);
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
+  it.each([
+    ["missing loader", { prism: () => ({ loaderPath: null, loaderVersion: null }) }],
+    ["wrong version", { prism: (loaderPath: string) => ({ loaderPath, loaderVersion: "0.17.0" }) }],
+    ["wrong path", { prism: (loaderPath: string) => prismFixture.prism(loaderPath + ".other") }],
+    ["wrong jar metadata", { loaderId: "othermod" }],
+    [
+      "duplicate loader",
+      {
+        commandLineOverride: (gameDir: string) =>
+          prismFixture.commandLineOverride(gameDir).replace(";", `;${FABRIC_LOADER_FILE};`),
+      },
+    ],
+  ] as const)("rejects Prism status with %s", async (_name, patch) => {
+    const fixture = await createFixture({ ...prismFixture, ...patch });
+    try {
+      await expect(fixture.manager.status(fixture.candidateId)).rejects.toMatchObject({
+        code: "MINECRAFT_PRISM_INSTANCE_UNVERIFIED",
+        message: "MINECRAFT_PRISM_INSTANCE_UNVERIFIED",
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it("evidence_bridge_preserves_exact_previous_distribution during an authorized update", async () => {
     const fixture = await createFixture();
     try {

@@ -198,7 +198,7 @@ const prismProtocols = minecraftJavaVersions
   })
   .join(";");
 
-export const FIXED_JAVA_LISTENER_PROBE_SCRIPT = `${FIXED_UTF8_POWERSHELL_PREAMBLE}
+const FIXED_JAVA_VERSION_EVIDENCE = `${FIXED_UTF8_POWERSHELL_PREAMBLE}
 ${String.raw`
 $ErrorActionPreference = 'Stop'
 Add-Type -ReferencedAssemblies System.IO.Compression -TypeDefinition @'
@@ -706,7 +706,7 @@ function Test-WhiteLilyGradleDaemon {
 # Prism 12 LauncherPartLaunch sends game arguments over stdin. Match its JVM
 # tail and require independent agreement from the instance and game archive.
 function Get-WhiteLilyPrismVersion {
-  param([string[]] $Tokens)
+  param([string[]] $Tokens, [switch] $IncludeEvidence)
   if ($Tokens.Count -lt 5 -or $Tokens[-1] -cne 'org.prismlauncher.EntryPoint' -or
       $Tokens[-3] -cne '-cp' -or -not $Tokens[-4].StartsWith('-Djava.library.path=', [StringComparison]::Ordinal)) { return $null }
   for ($i = 1; $i -lt $Tokens.Count - 4; $i++) {
@@ -729,6 +729,15 @@ function Get-WhiteLilyPrismVersion {
   }
   $protocols = @{${prismProtocols}}
   if (-not $gameJar -or !$protocols.ContainsKey($release)) { return $null }
+  if ($IncludeEvidence) {
+    # Prism may not extract any natives for modern LWJGL. Check the parent
+    # unconditionally and refuse any existing non-directory or linked leaf.
+    $instance = [IO.Path]::GetDirectoryName($natives)
+    Assert-WhiteLilyDirectory $instance
+    if ([IO.Directory]::GetFileSystemEntries($instance,'natives').Length) { Assert-WhiteLilyDirectory $natives }
+    Assert-WhiteLilyDirectory ([IO.Path]::GetDirectoryName($entries[0]))
+    Assert-WhiteLilyDirectory ([IO.Path]::GetDirectoryName($gameJar))
+  }
   $launcher = [WhiteLilyVersionEvidence]::Open($entries[0], $packPath, 1048576)
   if (!$launcher) { return $null }
   try {
@@ -756,11 +765,15 @@ function Get-WhiteLilyPrismVersion {
           $game.stable -isnot [bool] -or !$game.stable -or
           ($game.protocol_version -isnot [int] -and $game.protocol_version -isnot [long]) -or
           $game.protocol_version -ne $protocols[$release]) { return $null }
+      if ($IncludeEvidence) { return Get-WhiteLilyPrismEvidence $release $natives $pack $entries }
       return $release
     } finally { $evidence.Dispose() }
   } finally { $launcher.Dispose() }
 }
+`.trim()}`;
 
+export const FIXED_JAVA_LISTENER_PROBE_SCRIPT = `${FIXED_JAVA_VERSION_EVIDENCE}
+${String.raw`
 function Get-WhiteLilyMinecraftVersion {
   param([string[]] $Tokens)
   if ($null -eq $tokens -or $tokens.Count -eq 0) { return $null }
@@ -869,6 +882,69 @@ foreach ($process in @(Get-CimInstance Win32_Process -Filter "Name = 'java.exe' 
 }
 ${FIXED_JAVA_LISTENER_RESULTS}
 `.trim()}`;
+
+// The listener never opts in to these private, process-specific fields. The
+// caller must compare the complete snapshot again before using any path.
+export function prismEvidenceScript(pid: number): string {
+  if (!Number.isSafeInteger(pid) || pid < 1 || pid > 0xffffffff) {
+    throw new Error("Invalid Prism process id");
+  }
+  return String.raw`${FIXED_JAVA_VERSION_EVIDENCE}
+
+function Assert-WhiteLilyDirectory([string] $PathValue) {
+  if (!(Test-WhiteLilySafeDrivePath $PathValue) -or $PathValue.Substring(2) -match '[:*?"<>|;]|[. ](?:\\|\z)') { throw 'path' }
+  $current = $PathValue.Substring(0,3)
+  if ([IO.DriveInfo]::new($current).DriveType -ne [IO.DriveType]::Fixed) { throw 'drive' }
+  foreach ($part in $PathValue.Substring(3).Split('\')) {
+    if (!$part) { throw 'part' }
+    $current = [IO.Path]::Combine($current,$part)
+    $attributes = [IO.File]::GetAttributes($current)
+    if (!($attributes -band [IO.FileAttributes]::Directory) -or ($attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'directory' }
+  }
+}
+
+function Get-WhiteLilyPrismEvidence($Release,$Natives,$Pack,[string[]] $Entries) {
+  $loader = @($Pack.components | Where-Object { $_.uid -eq 'net.fabricmc.fabric-loader' })
+  $paths = @($Entries | Where-Object { $_ -match '\\fabric-loader(?:\\|[^\\]*\.jar\z)' })
+  $loaderPath = $null
+  $loaderVersion = $null
+  if ($loader.Count -or $paths.Count) {
+    if ($loader.Count -ne 1 -or $paths.Count -ne 1) { throw 'loader' }
+    $item = $loader[0]
+    $loaderVersion = $item.version
+    $loaderPath = $paths[0]
+    if ($item.uid -isnot [string] -or $item.uid -cne 'net.fabricmc.fabric-loader' -or
+        $loaderVersion -isnot [string] -or $loaderVersion -cnotmatch '\A[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}\z' -or
+        ($item.PSObject.Properties['disabled'] -and $item.disabled -isnot [bool]) -or $item.disabled -or
+        ($item.PSObject.Properties['cachedVersion'] -and ($item.cachedVersion -isnot [string] -or $item.cachedVersion -cne $loaderVersion)) -or
+        !$loaderPath.EndsWith("\libraries\net\fabricmc\fabric-loader\$loaderVersion\fabric-loader-$loaderVersion.jar",[StringComparison]::OrdinalIgnoreCase)) { throw 'loader' }
+    Assert-WhiteLilyDirectory ([IO.Path]::GetDirectoryName($loaderPath))
+    $handle = [WhiteLilyVersionEvidence]::Open($loaderPath,[IO.Path]::Combine([IO.Path]::GetDirectoryName($Natives),'mmc-pack.json'),1048576)
+    if (!$handle) { throw 'file' }
+    $handle.Dispose()
+  }
+  return [pscustomobject]@{version=$Release;natives=$Natives;loaderPath=$loaderPath;loaderVersion=$loaderVersion}
+}
+
+try {
+  $p = Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}'
+  if (!$p -or $p.ProcessId -ne ${pid} -or [IO.Path]::GetFileName($p.ExecutablePath) -notin @('java.exe','javaw.exe') -or
+      [string]::IsNullOrWhiteSpace($p.CommandLine) -or $p.CommandLine.Length -gt 32767) { throw 'process' }
+  $started = [DateTimeOffset](Get-Process -Id $p.ProcessId).StartTime.ToUniversalTime()
+  $argv = [WhiteLilyWindowsCommandLine]::Split($p.CommandLine)
+  if ($argv.Count -lt 5 -or !$argv[-4].StartsWith('-Djava.library.path=',[StringComparison]::Ordinal) -or
+      $argv -match '--gameDir|--modsDir|--version(?:=|\z)|\A(?:-D(?:java\.(?:class\.path|system\.class\.loader|home)|user\.dir|fabric\.(?:modsFolder|addMods|gameJarPath|gameVersion|classPathGroups))|-Xbootclasspath|-Xrun|-Xdebug)') { throw 'args' }
+  $result = Get-WhiteLilyPrismVersion $argv -IncludeEvidence
+  if (!$result) { throw 'version' }
+  [pscustomobject]@{
+    pid=$p.ProcessId;processStartedAt=$started.ToUnixTimeMilliseconds()
+    executablePath=$p.ExecutablePath;commandLine=$p.CommandLine
+    version=$result.version;natives=$result.natives
+    loaderPath=$result.loaderPath;loaderVersion=$result.loaderVersion
+  } | ConvertTo-Json -Compress
+} catch { exit 3 }
+`;
+}
 
 function fixedPowerShellArgs(script: string): readonly string[] {
   return Object.freeze([

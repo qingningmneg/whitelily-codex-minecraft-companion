@@ -1599,9 +1599,16 @@ export function parseMinecraftComponentStatus(value: unknown): MinecraftComponen
     "avatarInstalled",
     "restartRequired",
   ] as const;
-  const record = readExactDataRecord(value, fields, "invalid Minecraft component status");
+  const record = readExactDataRecord(
+    value,
+    fields,
+    "invalid Minecraft component status",
+    "managedByPrism",
+  );
+  const prism = Object.hasOwn(record, "managedByPrism");
   const state = record.state;
   if (
+    (prism && record.managedByPrism !== true) ||
     !isMinecraftComponentState(state) ||
     typeof record.bridgeInstalled !== "boolean" ||
     typeof record.bridgeActive !== "boolean" ||
@@ -1616,6 +1623,7 @@ export function parseMinecraftComponentStatus(value: unknown): MinecraftComponen
     bridgeActive: record.bridgeActive,
     avatarInstalled: record.avatarInstalled,
     restartRequired: record.restartRequired,
+    ...(prism ? { managedByPrism: true as const } : {}),
   } satisfies MinecraftComponentStatus;
   if (!isConsistentMinecraftComponentStatus(status)) {
     throw new Error("invalid Minecraft component status");
@@ -1686,11 +1694,12 @@ function parseMinecraftComponentSelection(value: unknown): readonly MinecraftCom
   return Object.freeze(result);
 }
 
-function readExactDataRecord<const K extends readonly string[]>(
+function readExactDataRecord<const K extends readonly string[], O extends string>(
   value: unknown,
-  fields: K,
+  required: K,
   message: string,
-): { [P in K[number]]: unknown } {
+  optional: O,
+): Record<K[number], unknown> & Partial<Record<O, unknown>> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
     throw new Error(message);
   }
@@ -1702,6 +1711,9 @@ function readExactDataRecord<const K extends readonly string[]>(
   } catch {
     throw new Error(message);
   }
+  const fields: readonly string[] = Object.hasOwn(descriptors, optional)
+    ? [...required, optional]
+    : required;
   const keys = Reflect.ownKeys(descriptors);
   if (
     prototype !== Object.prototype ||
@@ -1719,7 +1731,7 @@ function readExactDataRecord<const K extends readonly string[]>(
     }
     result[field] = descriptor.value;
   }
-  return result as { [P in K[number]]: unknown };
+  return result as Record<K[number], unknown> & Partial<Record<O, unknown>>;
 }
 
 function readExactDataArray(value: unknown, maximum: number, message: string): readonly unknown[] {

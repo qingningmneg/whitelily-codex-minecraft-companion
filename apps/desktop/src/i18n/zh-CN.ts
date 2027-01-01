@@ -192,6 +192,8 @@ export const zhCN = {
   "onboarding.lan.connectingCandidate": "正在连接这个候选项",
   "minecraft.components.title": "Minecraft 组件",
   "minecraft.components.verifiedInstance": "当前已验证的 PCL2 Fabric 1.21.5 实例",
+  "minecraft.components.prismReadOnly":
+    "组件由 Prism 管理，此处只读。若组件缺失或文件冲突，请在 Prism 中核对整合包。",
   "minecraft.components.scope": "更改只应用于这个当前已验证实例，并且需要重启 Minecraft。",
   "minecraft.components.worldsUnchanged":
     "既有世界不会被修改。安装不会确认 LAN 世界，也不会启动 PCL2 或 Minecraft。",
@@ -234,6 +236,8 @@ export const zhCN = {
     "尚未发现本机 LAN 世界。请开放 LAN，白百合会继续自动检测；也可手动刷新。",
   "onboarding.error.LAN_CANDIDATE_EXPIRED":
     "候选已过期。请重新开放 LAN，白百合会继续自动检测；也可手动刷新。",
+  "onboarding.error.MINECRAFT_PRISM_INSTANCE_UNVERIFIED":
+    "无法核实这个 Prism 实例。请在 Prism 中核对 Minecraft 版本和游戏目录，重启 Minecraft 后重试。",
   "onboarding.error.MINECRAFT_VERSION_UNVERIFIED":
     "无法确认 Minecraft 版本。启动实例缺少可靠的版本信息，或局域网协议未通过核对。请确认已开放目标世界，再刷新。",
   "onboarding.error.OFFLINE_UNAVAILABLE": "暂时无法确认伙伴已停止。请检查运行状态后重试。",

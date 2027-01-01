@@ -1,11 +1,13 @@
 import type { BigIntStats } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
+import { assertWindowsPathsAreOrdinary } from "./discovery/windowsReparseProbe.js";
 import { readFabricMetadata } from "./minecraftComponentManifest.js";
 
 const MAX_LOADER_BYTES = 4 * 1024 * 1024;
 const MAX_CLASSPATH_ENTRIES = 4_096;
 const FABRIC_CLIENT_CLASS = "net.fabricmc.loader.impl.launch.knot.KnotClient";
+const PRISM_ENTRY_POINT = "org.prismlauncher.EntryPoint";
 const FABRIC_LOADER_FILE_PATTERN = /^fabric-loader-([0-9]+\.[0-9]+\.[0-9]+)\.jar$/u;
 
 export interface FabricLoaderIdentity {
@@ -22,9 +24,39 @@ interface FileIdentity {
 
 export async function verifyFabricLoader(commandLine: string): Promise<FabricLoaderIdentity> {
   const argv = parseWindowsCommandLine(commandLine);
-  if (argv.filter((argument) => argument === FABRIC_CLIENT_CLASS).length !== 1) {
+  if (
+    argv.includes(PRISM_ENTRY_POINT) ||
+    argv.filter((argument) => argument === FABRIC_CLIENT_CLASS).length !== 1
+  ) {
     throw new Error("invalid");
   }
+  return verifyFabricLoaderFromPath(uniqueLoaderPath(argv));
+}
+
+export async function verifyPrismFabricLoader(
+  commandLine: string,
+  prism: Readonly<{ loaderPath: string | null; loaderVersion: string | null }>,
+): Promise<FabricLoaderIdentity> {
+  const argv = parseWindowsCommandLine(commandLine);
+  if (
+    argv.at(-1) !== PRISM_ENTRY_POINT ||
+    argv.at(-3) !== "-cp" ||
+    argv.includes(FABRIC_CLIENT_CLASS) ||
+    !prism.loaderPath ||
+    !prism.loaderVersion
+  )
+    throw new Error("invalid");
+  const path = uniqueLoaderPath(argv);
+  if (!isAbsolute(prism.loaderPath) || !samePath(resolve(path), resolve(prism.loaderPath))) {
+    throw new Error("invalid");
+  }
+  await assertWindowsPathsAreOrdinary([path]);
+  const loader = await verifyFabricLoaderFromPath(path);
+  if (loader.version !== prism.loaderVersion) throw new Error("invalid");
+  return loader;
+}
+
+function uniqueLoaderPath(argv: readonly string[]): string {
   const classpaths: string[] = [];
   for (let index = 0; index < argv.length; index += 1) {
     if (argv[index] !== "-cp" && argv[index] !== "-classpath") continue;
@@ -40,7 +72,7 @@ export async function verifyFabricLoader(commandLine: string): Promise<FabricLoa
   if (loaderEntries.length !== 1) throw new Error("invalid");
   const path = loaderEntries[0]!;
   if (!isAbsolute(path)) throw new Error("invalid");
-  return verifyFabricLoaderFromPath(path);
+  return path;
 }
 
 export async function assertFabricLoaderIdentity(expected: FabricLoaderIdentity): Promise<void> {

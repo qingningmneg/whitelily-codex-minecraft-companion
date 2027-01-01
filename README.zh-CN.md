@@ -8,7 +8,7 @@
 
 本分支支持 DeepSeek、ChatGPT 和本机 Qwen3 8B。想先看看界面，可以在首屏选择「先进入软件，稍后配置」。
 
-**换电脑安装**　[查看 beta.4 快速安装指南](docs/quickstart.md)，可选已有 Fabric 实例或新建独立整合包。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
+**换电脑安装**　[快速安装指南](docs/quickstart.md)介绍已有 Fabric 实例补装和新建独立整合包。beta.4 在 Prism 12 中导入后可能无法连接。尚未发布的 beta.5 候选版新增 Prism 只读识别，游戏连接仍待验证。完整组件适配 Minecraft Java 1.21.5，另有按协议核验的实验性基础聊天。下载前请确认 [Releases](https://github.com/qingningmneg/whitelily-codex-minecraft-companion/releases) 中的实际版本。旧版 beta.3 仅提供桌面向导。
 
 **连续聊天**　实机中已验证多轮消息的收发。你可以接着上文追问或更正细节。白百合有时仍会弄错说话人或方位，涉及施工时请核对图纸。
 
@@ -127,7 +127,7 @@ node .\scripts\prepare-local-qwen.mjs "$target" "$source"
 
 **反馈问题**　在“日志与诊断”中选择现象，预览脱敏内容后把诊断包保存在本机。分享前请检查压缩包，不要附上原始日志、游戏聊天或密钥。
 
-## Windows 公测安装包（v0.2.0-beta.1）
+## 历史记录 · Windows 公测安装包（v0.2.0-beta.1）
 
 > `v0.2.0-beta.1` Public Beta 已通过 Windows Sandbox 七阶段安装生命周期和 Minecraft Java 1.21.5 同机 LAN 连接验收，并以 GitHub 预发布版提供。
 

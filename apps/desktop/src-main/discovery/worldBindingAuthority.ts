@@ -1,11 +1,12 @@
 import { execFile as nodeExecFile } from "node:child_process";
 import { lstat, realpath } from "node:fs/promises";
-import { basename, isAbsolute, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, win32 } from "node:path";
 import { promisify } from "node:util";
 import { loadConfig } from "../../../../src/config/loadConfig.js";
 import type { ConfirmedWorldBinding } from "../../../../src/world/worldProfileStore.js";
 import type { ConfirmedConnectionProof, LanDetector } from "./lanDetector.js";
 import type { LanObservation } from "./lanCandidateStore.js";
+import { prismEvidenceScript, resolveTrustedWindowsPowerShell } from "./fixedWindowsProbe.js";
 import { assertWindowsPathsAreOrdinary } from "./windowsReparseProbe.js";
 
 export { assertWindowsPathsAreOrdinary } from "./windowsReparseProbe.js";
@@ -47,6 +48,8 @@ export interface ResolvedJavaInstance {
   readonly canonicalInstancePath: string;
   readonly javaSession: Readonly<LanObservation>;
   readonly snapshot: Readonly<JavaProcessSnapshot>;
+  /** Private, read-only component evidence. Never passed to the renderer or the child. */
+  readonly prism?: Readonly<{ loaderPath: string | null; loaderVersion: string | null }>;
 }
 
 /** Main-process-only authority derivation. Neither path nor owner enters IPC input. */
@@ -55,11 +58,13 @@ export class WorldBindingAuthority {
   readonly #lanDetector: Pick<LanDetector, "redeemConfirmedProof">;
   readonly #readJavaProcessSnapshot: (pid: number) => Promise<JavaProcessSnapshot>;
   readonly #resolveInstancePath: (snapshot: JavaProcessSnapshot) => Promise<string>;
+  readonly #snapshotExecFile: JavaProcessSnapshotExecFile;
 
   constructor(options: WorldBindingAuthorityOptions) {
     this.#configPath = options.configPath;
     this.#lanDetector = options.lanDetector;
     const snapshotExecFile: JavaProcessSnapshotExecFile = options.snapshotExecFile ?? execFile;
+    this.#snapshotExecFile = snapshotExecFile;
     this.#readJavaProcessSnapshot =
       options.readJavaProcessSnapshot ?? ((pid) => readJavaProcessSnapshot(pid, snapshotExecFile));
     this.#resolveInstancePath = options.resolveInstancePath ?? resolveJavaGameDirectory;
@@ -83,7 +88,10 @@ export class WorldBindingAuthority {
   async resolveJavaInstance(observation: LanObservation): Promise<ResolvedJavaInstance> {
     const snapshot = await this.#readJavaProcessSnapshot(observation.pid);
     assertExactJavaSession(snapshot, observation);
-    const canonicalInstancePath = await this.#resolveInstancePath(snapshot);
+    const prism = snapshot.commandLine.includes("org.prismlauncher.EntryPoint")
+      ? await inspectPrismInstance(snapshot, observation.version, this.#snapshotExecFile)
+      : undefined;
+    const canonicalInstancePath = prism?.path ?? (await this.#resolveInstancePath(snapshot));
     // A process can exit and its PID be reused while resolving a filesystem path.
     // Re-read the complete process identity before derived authority leaves main.
     const revalidated = await this.#readJavaProcessSnapshot(observation.pid);
@@ -91,8 +99,10 @@ export class WorldBindingAuthority {
     if (!sameJavaSnapshot(snapshot, revalidated)) {
       throw new Error("Java process identity changed while resolving the Minecraft instance path");
     }
+    await prism?.revalidate();
     return Object.freeze({
       canonicalInstancePath,
+      ...(prism && { prism: prism.loader }),
       javaSession: Object.freeze({ ...observation }),
       snapshot: Object.freeze({ ...snapshot }),
     });
@@ -162,6 +172,16 @@ async function readJavaProcessSnapshot(
 }
 
 export function parseJavaProcessSnapshotOutput(output: Uint8Array): JavaProcessSnapshot {
+  const parsed = parseSnapshotRecord(output);
+  return Object.freeze({
+    pid: parsed.pid,
+    processStartedAt: parsed.processStartedAt,
+    executablePath: parsed.executablePath,
+    commandLine: parsed.commandLine,
+  });
+}
+
+function parseSnapshotRecord(output: Uint8Array): JavaProcessSnapshot & Record<string, unknown> {
   if (output.byteLength < 1 || output.byteLength > MAX_JAVA_PROCESS_SNAPSHOT_BYTES) {
     throw new Error("invalid Java process snapshot");
   }
@@ -190,12 +210,113 @@ export function parseJavaProcessSnapshotOutput(output: Uint8Array): JavaProcessS
   ) {
     throw new Error("invalid Java process snapshot");
   }
-  return Object.freeze({
-    pid: (parsed as { pid: number }).pid,
-    processStartedAt: (parsed as { processStartedAt: number }).processStartedAt,
-    executablePath: (parsed as { executablePath: string }).executablePath,
-    commandLine: (parsed as { commandLine: string }).commandLine,
-  });
+  return parsed as JavaProcessSnapshot & Record<string, unknown>;
+}
+
+// Prism supplies game arguments over stdin. Only a second, independently verified
+// view of the same live JVM can identify the instance; never accept a renderer path.
+async function inspectPrismInstance(
+  snapshot: JavaProcessSnapshot,
+  version: string,
+  run: JavaProcessSnapshotExecFile,
+) {
+  const invalid = () => new Error("MINECRAFT_PRISM_INSTANCE_UNVERIFIED");
+  try {
+    const powershell = await resolveTrustedWindowsPowerShell();
+    if (!powershell || process.platform !== "win32" || snapshot.commandLine.includes("--gameDir")) {
+      throw invalid();
+    }
+    const { stdout } = await run(
+      powershell,
+      ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", prismEvidenceScript(snapshot.pid)],
+      {
+        encoding: "buffer",
+        maxBuffer: MAX_JAVA_PROCESS_SNAPSHOT_BYTES,
+        shell: false,
+        timeout: JAVA_PROCESS_SNAPSHOT_TIMEOUT_MS,
+        windowsHide: true,
+      },
+    );
+    const evidence = parseSnapshotRecord(stdout);
+    const { natives, loaderPath, loaderVersion } = evidence;
+    if (
+      !sameJavaSnapshot(snapshot, evidence) ||
+      evidence.version !== version ||
+      !ordinaryDrivePath(natives) ||
+      basename(natives).toLowerCase() !== "natives" ||
+      (loaderPath !== null && !ordinaryDrivePath(loaderPath)) ||
+      (loaderVersion !== null &&
+        (typeof loaderVersion !== "string" || !/^\d+\.\d+\.\d+$/u.test(loaderVersion))) ||
+      (loaderPath === null) !== (loaderVersion === null)
+    ) {
+      throw invalid();
+    }
+    const root = dirname(natives);
+    const before = await prismLayout(root);
+    return {
+      path: before.path,
+      loader: Object.freeze({ loaderPath, loaderVersion }),
+      async revalidate() {
+        try {
+          const after = await prismLayout(root);
+          if (before.path !== after.path || before.identity !== after.identity) throw invalid();
+        } catch {
+          throw invalid();
+        }
+      },
+    };
+  } catch {
+    // PowerShell errors or filesystem failures can contain account names and private paths.
+    throw invalid();
+  }
+}
+
+function ordinaryDrivePath(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length <= 1024 &&
+    /^[a-z]:\\/iu.test(value) &&
+    win32.normalize(value) === value &&
+    !/[:*?"<>|\u0000-\u001f\u007f]/u.test(value.slice(2)) &&
+    !value.split("\\").some((part) => /[. ]$/u.test(part))
+  );
+}
+
+async function prismLayout(root: string) {
+  // Old instances may use .minecraft. Never guess when both names are present.
+  const pack = join(root, "mmc-pack.json");
+  await assertWindowsPathsAreOrdinary([root, pack]);
+  const candidates: string[] = [];
+  const identities: string[] = [];
+  for (const path of [
+    root,
+    pack,
+    join(root, "natives"),
+    join(root, "minecraft"),
+    join(root, ".minecraft"),
+  ]) {
+    const info = await lstat(path, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" && path !== root && path !== pack) return undefined;
+      throw error;
+    });
+    // Recent game libraries can leave the native directory uncreated.
+    if (!info) continue;
+    if (
+      info.isSymbolicLink() ||
+      !info.ino ||
+      (path === pack ? !info.isFile() || info.nlink !== 1n : !info.isDirectory())
+    ) {
+      throw new Error("Invalid Prism instance");
+    }
+    identities.push(
+      [info.dev, info.ino, info.birthtimeNs, path === pack ? info.mtimeNs : 0n].join(":"),
+    );
+    if (path !== root && path !== pack && basename(path) !== "natives") candidates.push(path);
+    await assertWindowsPathsAreOrdinary([path]);
+    if (!samePath(await realpath(path), path)) throw new Error("Invalid Prism path");
+  }
+  if (candidates.length !== 1) throw new Error("Ambiguous Prism game directory");
+  return { path: candidates[0]!, identity: identities.join("|") };
 }
 
 async function resolveJavaGameDirectory(snapshot: JavaProcessSnapshot): Promise<string> {
