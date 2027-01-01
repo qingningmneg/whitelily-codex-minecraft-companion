@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { designDiscussion } from "../../src/companion/designEvidence.js";
 import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
-import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
+import { buildLocalFollowUp, designModifier } from "../../src/companion/localDialogue.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
 
 const offset = "On the long edge six blocks behind the door.";
@@ -13,6 +13,23 @@ const plan = [
 ];
 const withView = [...plan, [view, "指朝您那边吗？"]];
 const guide = "只确认方案中的位置比原先更靠近门";
+
+it.each([
+  ["From this angle the red block is to the left of the blue platform.", true],
+  ["From that angle, the red block is to the left of the blue platform.", true],
+  ["From the same angle the red block is to the left of the blue platform.", true],
+  ["The red block is to the left of the blue platform.", false],
+  ["From this angle the blue platform is to the left of the red block.", false],
+  ["From this angle the red block is to the right of the blue platform.", false],
+  ["From this angle it is not true that the red block is to the left of the blue platform.", false],
+] as const)("checks the viewing angle and both landmarks in %s", (reply, expected) => {
+  const view = designModifier(
+    "Face this so that the red block is left of the blue platform.",
+    "",
+    true,
+  )!;
+  expect(view.keeps(reply)).toBe(expected);
+});
 
 it("retains an unnamed part of an outline without assigning it a shape or position", () => {
   const base = "That looks like a blue T";

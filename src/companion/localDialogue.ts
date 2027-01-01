@@ -21,6 +21,7 @@ import {
   multipleDesignColours,
   ownerNounReference,
   placementReference,
+  withoutRequestedWalker,
   recalledColour,
   remainingBlocks,
   sameDesignColours,
@@ -3311,7 +3312,7 @@ function reportsTravel(text: string) {
       plain,
     ) ||
     /(?:我|白百合)[^。!?，,]{0,10}(?:移动了|走了|走到|退了|前进了|后退了|挪了|转了|到达了|已经到|现在(?:就)?在你|站在你)/u.test(
-      plain,
+      withoutRequestedWalker(plain),
     ) ||
     /\b(?:i|we)(?:['’]ve| have| just| already)? (?:moved|walked|stepped|turned|arrived|reached)\b|\bi(?:['’]m| am) (?:now |standing )?(?:at|behind|beside|in front of|on your|to your)\b/u.test(
       plain,
@@ -5407,7 +5408,7 @@ export function designModifier(source: string, previous: string, en: boolean) {
       const line = s.toLowerCase().replaceAll("基础", "底座").replaceAll("基座", "底座");
       return (
         // A restatement of the relative position alone misses the requested view.
-        /视角|面向|朝向|地标|视野|\b(?:view|viewpoint|face|facing|landmark|look toward)\b/iu.test(
+        /视角|面向|朝向|地标|视野|\b(?:view|viewpoint|face|facing|landmark|look toward|from (?:this|that|the same) angle)\b/iu.test(
           line,
         ) &&
         !(left ? /右|\bright\b/iu : /左|\bleft\b/iu).test(line) &&

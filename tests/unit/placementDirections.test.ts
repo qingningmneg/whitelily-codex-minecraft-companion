@@ -128,6 +128,40 @@ it.each([
   expect(result.question).not.toMatch(/已经|我会|放好了/u);
 });
 
+it.each([
+  "你想让我先走到原来的绿色方块旁，但不要把新的黄色方块放在它后方。原方块在哪？按谁的视角算？",
+  "You want me to walk to the original green block, then not put a yellow block behind it. Where is the original block? Whose view should I use?",
+  "You don't want me to walk to the original green block, then put a yellow block behind it. Where is the original block? Whose view should I use?",
+])("rejects a negated walking or placement instruction in a clarification: %s", (line) => {
+  expect(placementReference(path, [])!.keeps(line)).toBe(false);
+});
+
+it.each([
+  ["你想让我走到", true],
+  ["你希望我走到", true],
+  ["我走到", false],
+  ["我已经走到", false],
+  ["你不想让我走到", false],
+] as const)("distinguishes a requested walk from a claimed action: %s", (lead, expected) => {
+  const rest = "原来的绿色方块旁，再把黄色方块放在它后方。附近有什么地标？后方按谁的视角算？";
+  expect(placementReference(path, [])!.keeps(lead + rest)).toBe(expected);
+});
+
+it.each(["你想让我走到", "您希望我走到"])(
+  "keeps a requested walk in a full clarification: %s",
+  async (lead) => {
+    const question =
+      lead +
+      "原来的绿色方块旁，再把黄色方块放在它后方。原来的绿色方块附近有什么地标？后方按谁的视角算？";
+    const draft = { kind: "clarify", question };
+    expect(await route(path, design, draft)).toEqual(draft);
+    const claim = question + "我已经走到了。";
+    expect((await route(path, design, { ...draft, question: claim })).question).not.toContain(
+      "已经走到",
+    );
+  },
+);
+
 it("asks for the destination even with an agreed view", () => {
   const placement = placementReference(path, ["Use my perspective."])!;
   const line = placement.fallback(true).question!;

@@ -1063,6 +1063,11 @@ const reportedBlock = new RegExp(
     " block behind (it)[.! ,]+(?:what (?:am i doing|did i do) wrong|what went wrong|is (?:that|this|it) right)[?!.]*$",
   "u",
 );
+/** “你想让我走到” describes a request. Keep any separate claim of movement intact. */
+export function withoutRequestedWalker(line: string) {
+  return line.replace(/([你您](?:想让|希望))我(?=先?走到)/gu, "$1");
+}
+
 export function placementReference(source: string, history: readonly string[]) {
   const text = source
     .trim()
@@ -1167,8 +1172,14 @@ export function placementReference(source: string, history: readonly string[]) {
       if (!relationship.test(s)) return false;
     } else {
       const destination = walk.exec(s);
+      // Matching both landmarks inside a negated request reverses the owner's instruction.
+      const negated =
+        /(?:不|并非|别|没)[^，。？！；\n]{0,18}(?:放|摆|走|前往)|\b(?:not|never|without|[a-z]+n['’]t)\b[^,.?!;\n]{0,36}\b(?:walk(?:ing)?|go(?:ing)?|mov(?:e|ing)|put(?:ting)?|plac(?:e|ing)|set(?:ting)?)\b/iu.test(
+          s,
+        );
       if (
         !destination ||
+        negated ||
         !location.test(s) ||
         /我(?:会|将|这就|马上|现在就)|\bi(?: will|['’]ll| am going to)\b/iu.test(s)
       )
@@ -1178,7 +1189,7 @@ export function placementReference(source: string, history: readonly string[]) {
     }
     if (
       /指代不清|不能改为|只确认|我(?:已经?|刚刚|刚)?(?:把|放|摆|移|走|过去|去了|到了|动了)|我(?:看[到见]|发现|确认了)|你(?:一定|肯定|确实)?放(?:错|反)|\bi (?:see|saw|placed|moved|put)|\byou (?:misplaced|did it wrong)/iu.test(
-        s,
+        report ? s : withoutRequestedWalker(s),
       )
     )
       return false;
