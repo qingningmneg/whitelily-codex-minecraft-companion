@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { roofRidge, reachable, keepRoofFace } from "../../src/companion/houseConstruction.js";
+import {
+  approach,
+  roofRidge,
+  reachable,
+  keepRoofFace,
+} from "../../src/companion/houseConstruction.js";
+import type { Terrain } from "../../src/companion/journeyRoute.js";
 import type { Vec3 } from "../../src/domain/types.js";
 
 const point = (x: number, z: number, y = 8): Vec3 => ({ x, y, z });
@@ -110,4 +116,68 @@ it("keeps the original order for closure, missing terrain or another material", 
   expect(keepRoofFace((p) => (p.y === 9 ? undefined : read(p)), body, [near, corner], near)).toBe(
     near,
   );
+});
+
+const rimJob = (z: number) => ({ target: tile(0, z).target, support: point(1, z) });
+const cap = tile(1, 0);
+const nearRim = rimJob(1);
+const farRim = rimJob(2);
+const rim = [cap, nearRim, farRim];
+function eaves(p: Vec3) {
+  if (p.y === 7 && p.x === 1) return board;
+  if (p.y !== 8 || p.z < -2 || p.z > 2) return air;
+  if (p.x === 0 && p.z <= 0) return board;
+  return p.x === 1 && p.z !== 0 ? board : air;
+}
+const capped = (p: Vec3) => (key(p) === key(cap.target.position) ? board : eaves(p));
+const from = point(0, -2, 9);
+const midway = point(0, -1, 9);
+const landing = point(0, 0, 9);
+const away = point(20, 20, 9);
+
+it("finishes a short run of side-supported eaves from one straight walk", () => {
+  expect(approach(eaves, from, rim, away, new Set(), () => true, undefined, true, 0, true)).toEqual(
+    [from, midway, landing],
+  );
+});
+
+it("keeps the far side face clear when a short landing would hide it behind the near board", () => {
+  const body = point(0.5, 0.3, 9);
+  const nearFirst = (p: Vec3) => (key(p) === key(nearRim.target.position) ? board : capped(p));
+  expect(reachable(capped, body, farRim)).toBe(true);
+  expect(reachable(nearFirst, body, farRim)).toBe(false);
+  expect(keepRoofFace(capped, body, [nearRim, farRim], nearRim, 2)).toBe(farRim);
+});
+
+it("checks the side supports and remaining rays again after each placement", () => {
+  const body = point(0.5, 0.5, 9);
+  const choose = (read: Terrain, work: Parameters<typeof keepRoofFace>[2] = [nearRim, farRim]) =>
+    keepRoofFace(read, body, work, work[0]!, 2);
+  expect(choose(eaves, [nearRim, cap, farRim])).toBe(cap);
+  expect(choose(capped)).toBe(farRim);
+  expect(choose((p) => (key(p) === key(farRim.support) ? air : capped(p)))).toBe(nearRim);
+  expect(choose((p) => (key(p) === key(point(0, 1, 9)) ? board : capped(p)))).toBe(nearRim);
+  expect(
+    choose(capped, [nearRim, { ...farRim, target: { ...farRim.target, closeFrom: away } }]),
+  ).toBe(nearRim);
+  expect(
+    choose(capped, [nearRim, { ...farRim, target: { ...farRim.target, block: "oak_log" } }]),
+  ).toBe(nearRim);
+});
+
+it("never extends the roof walk over an occupied, visited, unverified or over-budget landing", () => {
+  const route = (owner = away, seen = new Set<string>(), max = 8, read: Terrain = eaves) =>
+    approach(read, from, rim, owner, seen, (path) => path.length <= max, undefined, true, 0, true);
+  expect(route(point(0.5, 0.5, 9))).toEqual([from, midway]);
+  expect(route(away, new Set([key(landing)]))).toEqual([from, midway]);
+  expect(route(away, new Set(), 2)).toEqual([from, midway]);
+  for (const cell of [board, undefined]) {
+    const detour = route(away, new Set(), 8, (p) => (key(p) === key(landing) ? cell : eaves(p)));
+    expect(detour).toBeDefined();
+    expect(detour).not.toContainEqual(landing);
+  }
+  expect(approach(eaves, from, rim, away, new Set(), () => true, undefined, true, 0)).toEqual([
+    from,
+    midway,
+  ]);
 });

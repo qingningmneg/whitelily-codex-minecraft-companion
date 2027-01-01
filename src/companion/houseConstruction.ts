@@ -489,9 +489,55 @@ function floorWork(read: Terrain, body: Vec3, work: Work[], floor: number, last?
   return best;
 }
 
+// Test a short overhang in placement order. A side face can be visible
+// from the cell centre but disappear if the walk lands a little short.
+// The forecast is local to one decision. Never carry it across actions.
+function eaveOrder(read: Terrain, stand: Vec3, work: Work[]) {
+  if (work.length < 2 || work.length > 3 || !dryStand(read, stand)) return;
+  const sides = work.filter((w) => w.support.y === w.target.position.y);
+  if (sides.length !== 2) return;
+  const deck = work.filter((w) => !sides.includes(w));
+  if (deck.some((w) => !sameCell(w.support, up(w.target.position, -1)))) return;
+  sides.sort((a, b) => horizontal(stand, b.target.position) - horizontal(stand, a.target.position));
+  const order = [...deck, ...sides];
+  const placed = new Set<string>();
+  const view: Terrain = (p) =>
+    placed.has(key(p)) ? { name: "oak_planks", ground: true, clear: false, sky: 0 } : read(p);
+  for (const job of order) {
+    const { target, support } = job;
+    const p = target.position;
+    if (
+      target.closeFrom ||
+      target.block !== "oak_planks" ||
+      p.y !== stand.y - 1 ||
+      !view(p)?.clear ||
+      view(support)?.name !== "oak_planks"
+    )
+      return;
+    const ref = supportFor(view, target);
+    if (!ref || !sameCell(ref, support)) return;
+    for (const dx of [0.3, 0.5, 0.7])
+      for (const dz of [0.3, 0.5, 0.7])
+        if (!reachable(view, { x: stand.x + dx, y: stand.y, z: stand.z + dz }, job)) return;
+    placed.add(key(p));
+  }
+  return order;
+}
+
 // If placing the first board hides a more distant top face, try that board
 // now. It must leave every other current click and support available.
-export function keepRoofFace(read: Terrain, body: Vec3, work: Work[], first: Work): Work {
+export function keepRoofFace(
+  read: Terrain,
+  body: Vec3,
+  work: Work[],
+  first: Work,
+  belowRidge = 1,
+): Work {
+  if (belowRidge === 2) {
+    const stand = { x: Math.floor(body.x), y: body.y, z: Math.floor(body.z) };
+    const next = eaveOrder(read, stand, work)?.[0];
+    return next && reachable(read, body, next) ? next : first;
+  }
   const plain = (w: Work) =>
     !w.target.closeFrom &&
     w.target.block === "oak_planks" &&
@@ -596,6 +642,7 @@ export function approach(
   stand?: Vec3,
   ordinary = true,
   floorY = start.y,
+  eaves = false,
 ): Vec3[] | undefined {
   const cached = new Map<string, ReturnType<Terrain>>();
   const read: Terrain = (p) => {
@@ -709,6 +756,16 @@ export function approach(
   if (!seen.has(key(next)) || visited.has(key(next)) || sameCell(start, next)) return best;
   const longer = [...best, next];
   if (constructionLeg(longer).length !== longer.length || !fitsWalk(longer)) return best;
+  // Spend the extra block of walking only if the next landing can
+  // finish this entire edge and the old landing cannot do so reliably.
+  if (
+    ordinary &&
+    eaves &&
+    !intersects(next, owner) &&
+    eaveOrder(read, next, work) &&
+    !eaveOrder(read, end, work)
+  )
+    return longer;
   for (const job of work) {
     if (!reachable(read, feet(end, 0), job)) continue;
     if (
@@ -1254,9 +1311,10 @@ export async function runHouseConstruction(
         (!path &&
           (!stand || sameCell(start, stand)) &&
           floorWork(read, current.bot, work, origin.y, lastFloor));
+      const eaves = !!descent && !stand && layer === top - 2;
       const job =
-        selected && !preferred && !stand && descent && layer === top - 1
-          ? keepRoofFace(read, current.bot, work, selected)
+        selected && !preferred && !stand && descent && (layer === top - 1 || eaves)
+          ? keepRoofFace(read, current.bot, work, selected, top - layer)
           : selected;
       if (!job) {
         // A checked cell centre can have a clear ray while the bot settles a few
@@ -1265,7 +1323,18 @@ export async function runHouseConstruction(
         visited.add(key(start));
         const route =
           path ??
-          approach(read, start, work, current.owner, visited, fitsWalk, stand, true, origin.y);
+          approach(
+            read,
+            start,
+            work,
+            current.owner,
+            visited,
+            fitsWalk,
+            stand,
+            true,
+            origin.y,
+            eaves,
+          );
         if (!route || ++movesWithoutProgress > 32)
           throw new Pause(
             "够不到第 " + (layer - origin.y + 1) + " 层，请在外侧留出通道或搭一段安全台阶再继续。",
