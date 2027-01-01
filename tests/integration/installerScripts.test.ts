@@ -2450,8 +2450,10 @@ public static class SmokeWindowFixture {
             ShowInTaskbar = true
         };
         Form error = null;
-        if (StringComparer.Ordinal.Equals(mode, "both")) {
+        if (StringComparer.Ordinal.Equals(mode, "both") || StringComparer.Ordinal.Equals(mode, "late")) {
             main.Shown += (sender, eventArgs) => {
+                // Reproduce a slow runner where two main-window polls precede the dialog.
+                if (StringComparer.Ordinal.Equals(mode, "late")) System.Threading.Thread.Sleep(600);
                 error = new Form { Text = "Error", Width = 240, Height = 120 };
                 error.Show(main);
             };
@@ -2515,6 +2517,19 @@ public static class SmokeWindowFixture {
         "    param([string]$Mode, [int]$TimeoutMilliseconds)",
         "    $process = Start-Process -FilePath $FixturePath -ArgumentList @($Mode) -PassThru",
         "    try {",
+        "        if ($Mode -eq 'both') {",
+        "            # Test simultaneous windows only once the fixture has actually shown both.",
+        "            $timer = [Diagnostics.Stopwatch]::StartNew()",
+        "            while ($true) {",
+        "                if ($process.HasExited) { throw 'Dual-window fixture exited before showing both windows' }",
+        "                $titles = [WhiteLilySmokeWindows]::Titles([uint32]$process.Id)",
+        "                if ($titles -ccontains 'WhiteLily' -and $titles -ccontains 'Error') { break }",
+        "                if ($timer.ElapsedMilliseconds -ge $TimeoutMilliseconds) {",
+        '                    throw "Dual-window fixture did not show both windows. Visible titles: $titles"',
+        "                }",
+        "                Start-Sleep -Milliseconds 25",
+        "            }",
+        "        }",
         "        Wait-WhiteLilyMainWindow $process -TimeoutMilliseconds $TimeoutMilliseconds",
         "        return 'success'",
         "    } catch {",
@@ -2528,6 +2543,7 @@ public static class SmokeWindowFixture {
         "    white = Invoke-WindowCase 'white' 3000",
         "    error = Invoke-WindowCase 'error' 3000",
         "    both = Invoke-WindowCase 'both' 3000",
+        "    late = Invoke-WindowCase 'late' 3000",
         "    exit = Invoke-WindowCase 'exit' 3000",
         "    blank = Invoke-WindowCase 'blank' 500",
         "}",
@@ -2548,6 +2564,7 @@ public static class SmokeWindowFixture {
       white: "success",
       error: "installer smoke application displayed an error window",
       both: "installer smoke application displayed an error window",
+      late: "installer smoke application displayed an error window",
       exit: "installer smoke application exited before opening its main window: 0",
       blank: "installer smoke application did not open the WhiteLily main window",
     });

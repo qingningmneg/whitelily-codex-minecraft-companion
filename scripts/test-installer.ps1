@@ -640,7 +640,9 @@ function Wait-WhiteLilyMainWindow {
         [int]$TimeoutMilliseconds = 30000
     )
     $deadline = [DateTime]::UtcNow.AddMilliseconds($TimeoutMilliseconds)
-    $stableWhiteLilyObservations = 0
+    # A startup error can appear after the main window. Require a full
+    # second of consecutive observations and check every visible title.
+    $stableWindow = [Diagnostics.Stopwatch]::new()
     while ([DateTime]::UtcNow -lt $deadline) {
         $Process.Refresh()
         if ($Process.HasExited) {
@@ -656,10 +658,10 @@ function Wait-WhiteLilyMainWindow {
             }
         }
         if ($hasWhiteLilyWindow) {
-            $stableWhiteLilyObservations += 1
-            if ($stableWhiteLilyObservations -ge 2) { return }
+            if (-not $stableWindow.IsRunning) { $stableWindow.Start() }
+            if ($stableWindow.ElapsedMilliseconds -ge 1000) { return }
         } else {
-            $stableWhiteLilyObservations = 0
+            $stableWindow.Reset()
         }
         if ($Process.WaitForExit(250)) {
             throw "installer smoke application exited before opening its main window: $($Process.ExitCode)"
