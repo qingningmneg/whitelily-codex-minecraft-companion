@@ -70,6 +70,7 @@ type StopFixture = {
   columnOnly?: boolean;
   landingSample?: "behind" | "crossing";
   inReach?: boolean;
+  postEdge?: Vec3;
   collectOnFourth?: "same" | "other";
 };
 function scenario(
@@ -100,6 +101,7 @@ function scenario(
   // Use a level landing beyond the north-east corner for the back route.
   if (stop?.backStrip) Object.assign(at, { x: -45.15, y: 66, z: 46.44 });
   if (stop?.inReach) Object.assign(at, { x: -46.35, y: 67, z: 47.5 });
+  if (stop?.postEdge) Object.assign(at, stop.postEdge);
   const installed = new Map(cuts.map((p) => [key(p), p] as const));
   const terrain = new Set(installed.keys());
   const recovered = new Set([801, 802, 803]);
@@ -524,6 +526,70 @@ it.each(["missing", "cancel", "approve"] as const)(
     expect(consent.waiting).toBe(false);
   },
 );
+
+// Mirror the measured west post across the centre. The item extends 0.019
+// past the top edge but its collision box still rests on the standing log.
+const overhang = { x: east.x + 1.019157, y: east.y + 1, z: east.z + 0.857408 };
+it.each(["allowed", "denied", "timeout"] as const)(
+  "asks before approaching a post-top overhang and returns before the next cut (%s)",
+  async (decision) => {
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      postEdge: overhang,
+      change: () => {},
+    });
+    const ask = vi.fn(async (at: Vec3, current: () => boolean) => {
+      expect(current()).toBe(true);
+      expect(at).toEqual(corner);
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(s.probes).toEqual([]);
+      return decision;
+    });
+    expect(await s.run(ask)).toBe(decision === "allowed");
+    expect(ask).toHaveBeenCalledOnce();
+    if (decision === "allowed") {
+      expect(s.actions).toEqual([...roundTrip, ...cuts.slice(1).map(dig)]);
+    } else {
+      expect(s.probes).toEqual([]);
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(s.terrain.has(key(east))).toBe(true);
+    }
+  },
+);
+it.each(["shifted", "merged", "no return", "wrong receipt", "short budget", "foreign"] as const)(
+  "does not cut the base when the post-top detour is unsafe (%s)",
+  async (fault) => {
+    const s = scenario(fault, "flat", {
+      columnOnly: true,
+      postEdge: overhang,
+      change: () => {},
+    });
+    const ask = vi.fn(async () => "allowed" as const);
+    expect(await s.run(ask)).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(fault === "short budget" || fault === "foreign" ? 0 : 1);
+    expect(s.terrain.has(key(east))).toBe(true);
+    if (fault !== "wrong receipt") expect(s.actions).toEqual([dig(upper)]);
+  },
+);
+
+it("invalidates the overhang request when the corner closes while waiting", async () => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    postEdge: overhang,
+    change: () => {},
+  });
+  const ask = vi.fn(async (_at: Vec3, current: () => boolean) => {
+    s.terrain.add(key(corner));
+    expect(current()).toBe(false);
+    return "allowed" as const;
+  });
+  expect(await s.run(ask)).toBe(false);
+  expect(ask).toHaveBeenCalledOnce();
+  expect(s.reason()).toContain("许可已失效");
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.probes).toEqual([]);
+  expect(s.terrain.has(key(east))).toBe(true);
+});
 
 it("asks about the drop cell even when the corner is within pickup range", async () => {
   const s = scenario(undefined, "flat", {

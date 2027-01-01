@@ -122,7 +122,7 @@ export class LoggingConsent {
   // An additional owner decision, never implied by any workshop approval.
   askDetour(signal: AbortSignal, current: () => boolean, say: (line: string) => Promise<void>) {
     const question =
-      "有根原木掉到柱子后面了，我在这儿够不到。要我绕过去捡吗？位置标在桌面图纸上了。" +
+      "有根原木卡在柱子那边，我在这儿够不到。要我绕过去捡吗？拾取时的站位标在桌面图纸上了。" +
       "我只收回这 1 根原木，沿同一条干路往返，单程不超过 4 格，不改地形。回到原位再继续拆，未核实就停止。" +
       "请在游戏里回复“" +
       workshopPhrase.detour +

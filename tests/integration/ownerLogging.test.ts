@@ -1003,8 +1003,14 @@ describe("construction timber selection before approval", () => {
       const audit = f.ctx.taskController.budgetSnapshot();
       expect(audit).toMatchObject({ horizontalTravel: steps, blockChanges: 0 });
       expect(audit.toolCalls).toBeLessThanOrEqual(maxToolCalls);
-      if (steps) expect(result.reply).toMatch(/本段.*还没有动树.*继续建造/u);
-      else expect(result.reply).toContain(withdrawn ? "已关闭" : "额度不足");
+      if (steps) {
+        expect(result).toMatchObject({ approachStaged: true });
+        expect(result.reply).toMatch(/本段.*还没有动树.*继续建造/u);
+        expect(result.reply).not.toContain("本段只走了");
+      } else {
+        expect(result).not.toHaveProperty("approachStaged");
+        expect(result.reply).toContain(withdrawn ? "已关闭" : "额度不足");
+      }
     },
   );
 

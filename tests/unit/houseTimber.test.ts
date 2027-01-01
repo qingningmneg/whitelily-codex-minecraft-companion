@@ -516,6 +516,7 @@ it("never asks again on a terminal nine-log failure without a recovery checkpoin
 it.each([
   "table",
   "shelter",
+  "walked after shelter",
   "unfinished",
   "stale",
   "already ready",
@@ -610,6 +611,13 @@ it.each([
           }
         : { status: "stopped", reply: "本段剩余移动额度不足。", approachLimited: true },
   );
+  const walked = mode === "walked after shelter";
+  if (walked)
+    log.mockResolvedValue({
+      status: "stopped",
+      reply: "本段已沿安全路线走向橡树，还没有动树。说“继续建造”可复查地形和树木后接着备料。",
+      approachStaged: true,
+    } as const);
   const manual = mode === "deny" || mode === "timeout" || mode === "two prompts";
   const asking = manual || mode === "auto";
   if (asking) {
@@ -655,8 +663,13 @@ it.each([
       expect(notes.join("")).not.toContain(completed);
     expect(result?.includes("已收回临时工作台")).toBe(mode === "table");
     expect(result?.includes("临时屋已搭好")).toBe(
-      mode === "shelter" || mode === "mixed" || mode === "auto",
+      walked || mode === "shelter" || mode === "mixed" || mode === "auto",
     );
+    if (walked) {
+      expect(result).toMatch(/^临时屋已搭好，木门已关好。.*还没有动树.*背包现有 2 根/);
+      expect(result?.match(/继续建造/g)).toHaveLength(1);
+      expect(confirm).not.toHaveBeenCalled();
+    }
     if (mode === "mixed") {
       expect(result).toMatch(/^临时屋已搭好，木门已关好。本段剩余移动额度不足。 背包现有 2 根/);
       expect(result).not.toContain("继续建造");
@@ -664,7 +677,7 @@ it.each([
     expect(craft).toHaveBeenCalledTimes(Number(mode === "table"));
     expect(build).toHaveBeenCalledTimes(Number(!["table", "already ready"].includes(mode)));
     expect(log).toHaveBeenCalledTimes(
-      Number(asking || ["shelter", "already ready", "hazard", "mixed"].includes(mode)),
+      Number(walked || asking || ["shelter", "already ready", "hazard", "mixed"].includes(mode)),
     );
     if (mode === "table") expect(result).toMatch(/5 把木斧.*背包现有 2 根.*继续建造/);
     if (mode === "shelter") expect(result).toMatch(/木门.*移动额度不足.*背包现有 2 根.*继续建造/);

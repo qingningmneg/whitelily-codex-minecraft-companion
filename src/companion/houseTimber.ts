@@ -652,7 +652,7 @@ export async function prepareHouseTimber(
           }
           const shortage = after.plan.gatherOakLogs + extra;
           return (
-            (result.approachLimited || result.approachLimitedWithHazard
+            (result.approachStaged || result.approachLimited || result.approachLimitedWithHazard
               ? workshopUpdate + shelterNotice
               : "") +
             result.reply +

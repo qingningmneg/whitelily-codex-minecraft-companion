@@ -294,6 +294,7 @@ export function timberUsesNeeded(
 }
 
 class Stop extends Error {}
+class StagedApproach extends Stop {}
 const insufficient = "这次的操作次数、方块或移动额度不够，我先停下了。";
 const stale = "这次伐木任务已停止。";
 const changed = "树干或周围情况变了，我先停下了。";
@@ -346,6 +347,8 @@ export async function runOwnerLogging(
   /** Set only after a house timber search has run out of suitable stems. */
   timberExhausted?: true;
   reportedShortage?: number;
+  /** A safe segment ended before the next tree. The reply already explains how to resume. */
+  approachStaged?: true;
   approachLimited?: true;
   /** A rejected candidate must not trigger ordinary resume advice. */
   approachLimitedWithHazard?: true;
@@ -1071,7 +1074,9 @@ export async function runOwnerLogging(
           legs: legs.length,
           total,
         });
-        throw new Stop("本段只走了安全路线，还没有动树。说“继续建造”可复查地形和树木后接着备料。");
+        throw new StagedApproach(
+          "本段已沿安全路线走向橡树，还没有动树。说“继续建造”可复查地形和树木后接着备料。",
+        );
       }
       return world;
     }
@@ -1984,7 +1989,8 @@ export async function runOwnerLogging(
     const result = stopped(
       progress + (error instanceof Stop ? error.message : "没能核实树干或背包的状态，我先停下了。"),
     );
-    return pending ? { ...result, pickupPending: true } : result;
+    if (pending) return { ...result, pickupPending: true };
+    return error instanceof StagedApproach ? { ...result, approachStaged: true } : result;
   } finally {
     for (const watch of dropWatches) watch.dispose();
     unsubscribe();

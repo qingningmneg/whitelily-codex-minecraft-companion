@@ -35,6 +35,8 @@ it("discloses a single bounded return trip to this drop and accepts only its own
   expect(consent.waitingForWorkshop).toBe("detour");
   expect(publicModelSpeech(question)).toBe(question);
   expect(claimsItemHandoff(question)).toBe(false);
+  expect(question).not.toContain("掉到柱子后面");
+  expect(question).toContain("绕过去捡吗");
   expect(question.length).toBeLessThan(240);
   for (const part of [
     "桌面",

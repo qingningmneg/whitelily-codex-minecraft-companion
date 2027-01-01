@@ -1830,20 +1830,27 @@ export class TimberCamp {
         const clear = (s: WorldSnapshot) => failure(s) === undefined;
         const blocked = failure(w);
         // The original permit never grants a detour. Bind an additional
-        // decision to this stationary, single, ground-level drop and strip.
+        // decision to this single drop and a level strip. A log resting on
+        // the edge of the post can be picked up from the clear corner below.
         // No lower cut, alternative exit, persistent flag or extra budget.
         const target = cells[steps]!;
+        const postTop =
+          !!near &&
+          target.y === c.y &&
+          overlapsPostTop(side, previousSample) &&
+          overlapsPostTop(side, at) &&
+          (Math.abs(at.x - w.botPosition.x) >= 1.425 || Math.abs(at.z - w.botPosition.z) >= 1.425);
+        const pickupPosition = (p: Vec3) =>
+          postTop
+            ? overlapsPostTop(side, p) && horizontal(center(target), p) <= 1
+            : Math.abs(p.y - c.y) <= 0.02 &&
+              Math.floor(p.x) === target.x &&
+              Math.floor(p.z) === target.z;
+        const canRequest = postTop || sameCell(behind, target);
         const witnessed = (s: WorldSnapshot) => {
           const item = watch.liveDrop?.();
           return (
-            !!item &&
-            same(s) &&
-            Math.abs(item.position.y - c.y) <= 0.02 &&
-            Math.floor(item.position.x) === target.x &&
-            Math.floor(item.position.z) === target.z &&
-            clear(s) &&
-            intact() &&
-            centred()
+            !!item && same(s) && pickupPosition(item.position) && clear(s) && intact() && centred()
           );
         };
         const current = () => {
@@ -1861,7 +1868,7 @@ export class TimberCamp {
           this.pickupScope === "cleared-column" &&
           steps <= 4 &&
           cells.every(flat) &&
-          sameCell(behind, target) &&
+          canRequest &&
           witnessed(w) &&
           fits(w, true) &&
           current()
@@ -1890,7 +1897,7 @@ export class TimberCamp {
           const pillar = side.x < c.x ? "西" : side.x > c.x ? "东" : side.z < c.z ? "北" : "南";
           if (blocked) {
             this.interruption = where + descriptions[blocked.reason] + "，已保留下层";
-          } else if (askDetour && sameCell(behind, target) && !fits(w, true)) {
+          } else if (askDetour && canRequest && !fits(w, true)) {
             this.interruption =
               "没有足够的时间或额度绕行拾取并返回中心，已保留柱脚，还有 " +
               this.installed.size +
@@ -1931,12 +1938,7 @@ export class TimberCamp {
           if (!request) return true;
           if (!enoughTime(2 * steps - reached)) return false;
           const item = watch.liveDrop?.();
-          return (
-            !!item &&
-            Math.floor(item.position.x) === target.x &&
-            Math.floor(item.position.z) === target.z &&
-            Math.abs(item.position.y - target.y) <= 0.02
-          );
+          return !!item && pickupPosition(item.position);
         };
         const returning = (s: WorldSnapshot) => clear(s) && received(s);
         guard(outward(w), "上层原木探路期间发生了变化，保留下层");
