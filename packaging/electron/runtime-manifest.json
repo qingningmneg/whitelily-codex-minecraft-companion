@@ -60,7 +60,7 @@
         "source": "package-lock.json",
         "target": null,
         "bytes": 329860,
-        "sha256": "8d7dc81faac1f5e88494d1edd8ab2e0259d7a32d17ddc8990e188f2f2ea921c9"
+        "sha256": "89b43f3698a2bbd5fbe74f2bfbaad3345068bdf879b08b738d5f664d59047a5c"
       },
       {
         "source": "apps/desktop/resources/avatar/builtin/whitelily/skin/base.png",
