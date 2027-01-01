@@ -1454,6 +1454,33 @@ export function ownerNounReference(message: string, history: readonly string[]) 
   } as const;
 }
 
+// A fronted support and a single new block can be checked separately.
+// The qualifier comes from layoutReference, never from a failed draft.
+function supportCheck(source: string, landmark: string, side: string, base: string) {
+  if (side !== "leftmost" && side !== "rightmost") return;
+  const line = source.toLowerCase().trim();
+  const prefix = "on top of the " + landmark + " block,";
+  if (!line.startsWith(prefix)) return;
+  const tail = line.slice(prefix.length).trim().replace(/[.!]$/u, "");
+  // Resolve the noun substitute only inside this question. Keep the
+  // original owner text for all citations and for the action router.
+  const clause = tail
+    .replace(/ one$/u, " block")
+    .replace(/\ban (?=orange\b)/u, "a ")
+    .replace(/\bgrey\b/u, "gray");
+  const item = singleDesignBlock(clause);
+  if (!item || item.relation || item.colour.en === base) return;
+  const edge = side === "leftmost" ? "最左侧的" : "最右侧的";
+  return (en: boolean) =>
+    en
+      ? "In the design, does one " +
+        item.colour.en +
+        " block go on top of the " +
+        landmark +
+        " block?"
+      : "方案里，一块" + item.colour.zh + "方块放在" + edge + colours[base] + "色方块上方吗？";
+}
+
 // Only constrain public wording. Keep a qualified colour in a clarification
 // and offer, rather than silently choose, the owner's last named block.
 export function layoutReference(message: string, history: readonly string[]) {
@@ -1473,6 +1500,7 @@ export function layoutReference(message: string, history: readonly string[]) {
   if (modifier && named?.[2] && Object.hasOwn(colours, named[2])) {
     const name = named[2];
     return {
+      supportCheck: supportCheck(message, named[0], modifier, name),
       note: "保留主人限定的完整对象 " + named[0] + "。澄清时也保留限定词和颜色。",
       change: modifier === "other",
       clarification:
@@ -1508,6 +1536,7 @@ export function layoutReference(message: string, history: readonly string[]) {
   const name = colorWords.find(([key]) => previous.has(key))?.[0];
   if (!name) return;
   return {
+    supportCheck: undefined,
     note:
       "主人最近明确说过 " +
       prior.en +

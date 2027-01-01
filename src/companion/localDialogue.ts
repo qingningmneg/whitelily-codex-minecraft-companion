@@ -1055,17 +1055,35 @@ function conflictingDirection(source: string, recent: readonly RecentDialogueLin
 }
 
 // "Closer" is a change from a previous position, never the remaining gap.
-// Use only an adjacent, unqualified owner statement. Do not infer the mover.
-function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
-  const match =
-    /^(?:and )?([1-9]\d?|one|two|three|four|five|six|seven|eight|nine|ten) blocks? (?:closer|nearer) to the (left|right) side of the ([a-z]+)( shape)?[.!]?$/u.exec(
-      previous.trim().toLowerCase(),
-    );
-  if (!match || !canQuote(previous)) return;
+// Only ask the player to check the earlier change. "And" does not establish
+// a common starting point, completion, or a combined distance.
+function earlierOffset(recent: readonly RecentDialogueLine[], colour: string) {
+  const latest = recent.at(-2);
+  if (latest?.role !== "owner" || !/^and /iu.test(latest.text.trim())) return;
+  const prior = recent.at(-4);
+  if (prior?.role !== "owner") return;
+  const apology = /^(?:(?:whoops|oops)[!, .]+)?(?:sorry|my bad)[.! ]*$/iu.test(prior.text.trim());
+  const first = apology ? recent.at(-6) : prior;
+  if (
+    first?.role !== "owner" ||
+    recent.at(-3)?.role !== "companion" ||
+    (apology && recent.at(-5)?.role !== "companion") ||
+    !canQuote(first.text) ||
+    !/\b(?:shape|figure|object)[.!]?$/iu.test(first.text.trim())
+  )
+    return;
+  const step = designFigureOffset(first.text);
+  if (step && !step.side && step.colour === colour) return step.distance;
+}
+
+function pointedOffsetCheck(recent: readonly RecentDialogueLine[], en: boolean, question?: string) {
+  const previous = recent.at(-2)!.text;
+  const step = designFigureOffset(previous);
+  if (!step?.side || !canQuote(previous)) return;
   const [colour] = blockColours(previous);
-  const [distance] = designValues(match[1]!);
-  if (!distance || !colour || colour.en !== match[3]!.replace("grey", "gray")) return;
-  const side = match[2]!;
+  if (!colour || colour.en !== step.colour) return;
+  const distance = String(step.distance);
+  const side = step.side;
   // A prior question may echo the same single shift, never resolve a choice.
   // Only the owner's words supply facts for the self-check.
   if (question) {
@@ -1081,7 +1099,7 @@ function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
         question,
       );
     const english =
-      /^do you mean ((?:[a-z]+ ){0,4})(\d{1,2}|[a-z]+) blocks? (?:closer|nearer) to the (left|right) side of the ([a-z]+)(?: shape| part)?\?$/iu.exec(
+      /^do you mean ((?:[a-z]+ ){0,4})(\d{1,2}|[a-z]+) blocks? (?:closer|nearer) to the (left|right) side of the ((?:light )?[a-z]+)(?: shape| part| figure| object)?\?$/iu.exec(
         question,
       );
     if (
@@ -1106,7 +1124,34 @@ function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
     )
       return;
   }
-  const noun = match[4] ? (en ? "shape" : "形状") : en ? "part" : "部分";
+  const namedShape = /\b(?:shape|figure|object)[.!]?$/iu.test(previous.trim());
+  const noun = namedShape ? (en ? "shape" : "形状") : en ? "part" : "部分";
+  const first = earlierOffset(recent, colour.en);
+  if (first) {
+    const edge = side === "left" ? "左侧" : "右侧";
+    const amount = (n: number) => n + (n === 1 ? " block" : " blocks");
+    return en
+      ? "I can't see that spot. Check if moving " +
+          amount(first) +
+          " toward the " +
+          colour.en +
+          " shape still applies. Verify the starting position for moving " +
+          amount(step.distance) +
+          " toward its " +
+          side +
+          " side."
+      : "我看不到你指的位置。请核对向" +
+          colour.zh +
+          "图形靠近" +
+          first +
+          "格这一步是否仍适用，再检查向" +
+          colour.zh +
+          "图形的" +
+          edge +
+          "靠近" +
+          distance +
+          "格的起点。";
+  }
   return en
     ? "I can't see that spot. Compare it with the previous position. Check for a shift of " +
         distance +
@@ -5592,7 +5637,7 @@ function englishFollowUp(
         .trim()
         .toLowerCase()
         .replace(
-          /^(?:我的意思是[，,]\s*|i mean[ ,]+)?(?:方案里|设计中|设计里|按设计|按方案|in the (?:design|plan))[，, ]*/iu,
+          /^(?:(?:我的意思是|明白了?|好的)[，,。.]\s*|i mean[ ,]+)?(?:方案里|设计中|设计里|按设计|按方案|in the (?:design|plan))[，, ]*/iu,
           "",
         )
         .replace(/\s+/gu, " ");
@@ -7308,11 +7353,7 @@ function englishFollowUp(
       recent.at(-2)?.role === "owner" &&
       recent.at(-1)?.role === "companion"
     ) {
-      const line = pointedOffsetCheck(
-        recent.at(-2)!.text,
-        input.profile.language === "en",
-        lastQuestion,
-      );
+      const line = pointedOffsetCheck(recent, input.profile.language === "en", lastQuestion);
       if (
         line &&
         publicSpeech.safeParse(line).success &&
@@ -9790,6 +9831,29 @@ function englishFollowUp(
                 : "我没能把这次更正和前面的设计对上。请把要改的部件和改动放在同一句里说。",
             );
           }
+          // A linked question carries no citations. When the owner supplied
+          // both roles, check the relation directly after failed cited drafts.
+          const support =
+            linked &&
+            freeConversation &&
+            context.speaker === "owner" &&
+            evidence &&
+            !frame &&
+            !checkedSupplies &&
+            !glossary.correction &&
+            !glossary.restatement &&
+            !glossary.statementOnly &&
+            !sightClaim &&
+            !unsupported &&
+            !seeksAdvice &&
+            focus?.supportCheck?.(input.profile.language === "en");
+          if (
+            support &&
+            canQuote(support, "companion") &&
+            publicSpeech.safeParse(support).success &&
+            safeRevision(support, true, "linkedQuestion")
+          )
+            return JSON.stringify({ kind: "clarify", question: support });
           // Other linked turns can only ask for the missing detail.
           if (repairSpeech && performance.now() - started < 10_000) {
             const clarification = z
