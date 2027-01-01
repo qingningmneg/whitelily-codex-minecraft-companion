@@ -176,6 +176,7 @@ export async function runReleasePackage(version: string): Promise<ReleasePackage
       join(repositoryRoot, "scripts", "release-path-safety.ps1"),
       join(fixture, "scripts", "release-path-safety.ps1"),
     );
+    await cp(join(repositoryRoot, "docs", "quickstart.md"), join(fixture, "docs", "quickstart.md"));
     await cp(
       join(repositoryRoot, "docs", "windows-smoke-test.md"),
       join(fixture, "docs", "windows-smoke-test.md"),

@@ -509,6 +509,8 @@ describe("public release readiness", () => {
     expect(artifact.hasChecksum).toBe(true);
     expect(artifact.stagingRemoved).toBe(true);
     expect(artifact.entries).toContain("docs/windows-smoke-test.md");
+    expect(artifact.entries).toContain("docs/quickstart.md");
+    expect(artifact.readmeLocalLinks).toContain("docs/quickstart.md");
     expect(artifact.entries).toContain("docs/installation-windows.zh-CN.md");
     expect(artifact.entries).toContain("docs/runtime-architecture.md");
     expect(artifact.readmeLocalLinks).toContain("docs/installation-windows.zh-CN.md");
