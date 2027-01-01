@@ -4192,7 +4192,12 @@ function placementContrast(message: string) {
   const [en, zh, first] = axes[index]!,
     [other, opposite, second] = axes[index ^ 1]!;
   const name = colours[colour] + "色方块";
+  // Even without 了 or a trailing 的, a 把/将 clause assigns the
+  // placement to someone. A question mark does not undo that claim.
   const creditsAction = (s: string) =>
+    /(?:我|你|您|主人|白百合)(?:刚才|刚刚|已经|之前|却)?(?:把|将)[^，。；！？,!?]{1,16}(?:放置?|摆放?|搭)在/u.test(
+      s,
+    ) ||
     /(?:我|你|您|主人|白百合)(?:刚才|刚刚|已经|之前|却)?(?:把|将)?[^，。；！？,!?]{0,16}?(?:放|放置|摆|摆放|搭)(?:错|到|了|的|好|在了|在[^，。；！？,!?]{0,12}的)|\b(?:you|i|we|whitelily)(?:['’]ve| have| has)? (?:just |already )?(?:placed|put|laid|built)\b/iu.test(
       s,
     );

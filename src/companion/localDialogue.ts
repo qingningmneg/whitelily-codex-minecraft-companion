@@ -942,6 +942,8 @@ function outwardAtOffset(owner: string, recent: readonly RecentDialogueLine[], e
   if (!spot || !piece) return;
   const edge = spot.isLong ? (en ? "long edge" : "长边") : en ? "short edge" : "短边";
   return {
+    edge,
+    piece,
     landmark: spot.landmark,
     guide:
       "前一句给出了边上的起点。这次的数量描述从那里向外增加的方块。保留新增的位置关系，区分伸出与方块自身的朝向。不要把沿边的距离当成外伸长度。",
@@ -966,6 +968,12 @@ function outwardAtOffset(owner: string, recent: readonly RecentDialogueLine[], e
   };
 }
 
+const directionQuestion = /^towards? (me|you)\s*\?$/iu;
+const towardOwner =
+  /(?:朝|往|向|靠近)(?:着|向)?(?:你|您|主人|玩家)|[你您]这(?:一)?(?:边|侧)|\btowards? you\b/iu;
+const towardCompanion =
+  /(?:面朝|面向|朝向?|往|靠近|向着?|对着?)(?:白百合|我(?!面向|的朝向|的方向所指))|我这(?:一)?(?:边|侧)|\btowards? me\b/iu;
+
 // An intervening viewpoint question supplies no axis or speaker identity.
 // Require the same named anchor and an uninterrupted design exchange.
 // A bare comparative gives neither an absolute offset nor a block count.
@@ -975,7 +983,7 @@ function nearerPosition(source: string, recent: readonly RecentDialogueLine[], e
   const prior = recent.at(-2);
   const answer = recent.at(-1);
   if (prior?.role !== "owner" || answer?.role !== "companion") return;
-  const view = /^towards? (?:me|you)\s*\?$/iu.test(prior.text.trim());
+  const view = directionQuestion.test(prior.text.trim());
   const exchange = view ? recent.slice(0, -2) : recent;
   const piece = exchange.at(-2);
   const reply = exchange.at(-1);
@@ -1007,6 +1015,43 @@ function nearerPosition(source: string, recent: readonly RecentDialogueLine[], e
         : "方案里，位置要更靠近" + zh + "。",
     ),
   };
+}
+
+// A positive answer can disagree with the target of a still-open question.
+// Compare only owner turns. The companion must have asked about that same
+// person, and only a verified adjustment along the edge may intervene.
+function conflictingDirection(source: string, recent: readonly RecentDialogueLine[], en: boolean) {
+  const target = /^(?:but )?(?:yes|yeah|yep|yup),? towards? (me|you)[.!]?$/iu
+    .exec(source.trim())?.[1]
+    ?.toLowerCase();
+  if (!target) return;
+  const latest = recent.at(-2);
+  const answer = recent.at(-1);
+  if (latest?.role !== "owner" || answer?.role !== "companion") return;
+  const shift = nearerPosition(latest.text, recent.slice(0, -2), en);
+  if (shift && !shift.keeps(answer.text)) return;
+  const exchange = shift ? recent.slice(0, -2) : recent;
+  const prior = exchange.at(-2);
+  const question = exchange.at(-1);
+  if (prior?.role !== "owner" || question?.role !== "companion") return;
+  const proposed = directionQuestion.exec(prior.text.trim())?.[1]?.toLowerCase();
+  if (!proposed || proposed === target || !/[?？]$/u.test(question.text.trim())) return;
+  const owner = proposed === "me";
+  const expected = owner ? towardOwner : towardCompanion;
+  const other = owner ? towardCompanion : towardOwner;
+  if (!expected.test(question.text) || other.test(question.text)) return;
+  const detail = exchange.at(-4);
+  const reply = exchange.at(-3);
+  if (detail?.role !== "owner" || reply?.role !== "companion" || /[?？]/u.test(reply.text)) return;
+  const outward = outwardAtOffset(detail.text, exchange.slice(0, -4), en);
+  if (!outward) return;
+  const { edge, piece } = outward;
+  if (en) {
+    const choice = owner ? "you or toward me" : "me or toward you";
+    return `From the ${edge}, should the ${piece.en} extend toward ${choice}?`;
+  }
+  const choice = owner ? "您这边还是朝我这边" : "我这边还是朝您这边";
+  return `从${edge}向外伸出的${piece.zh}，是朝${choice}？`;
 }
 
 // "Closer" is a change from a previous position, never the remaining gap.
@@ -2388,16 +2433,8 @@ function designGlossary(
       /(?:离|距|距离|靠近)(?:我|白百合)(?:的)?(?:最近|最接近)|最(?:靠近|接近)(?:我|白百合)|(?:closest|nearest) to me/iu,
     ],
     [/\bzig[ -]?zag\b/iu, "之字形的折线图案", /之字|锯齿|曲折|折线|zig[ -]?zag/iu],
-    [
-      /\btowards? me\b/iu,
-      "向你（玩家）所在的一侧，方向从物体指向玩家本人",
-      /(?:朝|往|向|靠近)(?:着|向)?(?:你|您|主人|玩家)|[你您]这(?:一)?(?:边|侧)|\btowards? you\b/iu,
-    ],
-    [
-      /\btowards? you\b/iu,
-      "朝我这边（白百合是参照目标，不是起点或我的朝向）",
-      /(?:面朝|面向|朝向?|往|靠近|向着?|对着?)(?:白百合|我(?!面向|的朝向|的方向所指))|我这(?:一)?(?:边|侧)|\btowards? me\b/iu,
-    ],
+    [/\btowards? me\b/iu, "向你（玩家）所在的一侧，方向从物体指向玩家本人", towardOwner],
+    [/\btowards? you\b/iu, "朝我这边（白百合是参照目标，不是起点或我的朝向）", towardCompanion],
     [
       /\baway from me\b/iu,
       "朝远离你（玩家）的方向",
@@ -5652,11 +5689,27 @@ function englishFollowUp(
     /参照|基准|\breference\b/iu.test(lastReply);
   const component = previousComponent(input, keepsReference);
   const namedReference = component?.reply;
+  // A correction to a stair extension supplies its origin. "Last step"
+  // alone can also refer to a procedure or to a past action.
+  const stepOrigin =
+    !keepsReference &&
+    component?.part === "step" &&
+    /\b(?:another|one more|one additional) step\b/iu.test(component.prior) &&
+    /\b(?:back(?:wards?)?|away from|down(?:wards?)?)\b/iu.test(component.prior) &&
+    !/[?？]|\b(?:move|take|go|run|not|never|instead|if|or)\b/iu.test(component.prior);
   const losesReference = (text: string) => {
     if (!component) return false;
     if (/哪(?:一)?(?:步|块|排|个|级)|\bwhich (?:one|step|block|column|layer)\b/iu.test(text))
       return true;
     if (component.part !== "step" || pendingChoice || proposalText) return false;
+    if (
+      stepOrigin &&
+      (/[?？]|(?:上|前|最后)一步/u.test(text) ||
+        !/参照|基准|起点|从(?:方案里|设计中)?(?:上|前|最后)一(?:级|阶)|\b(?:reference|starting point|from (?:the )?(?:last|previous) step)\b/iu.test(
+          text,
+        ))
+    )
+      return true;
     // A correction names the starting step. Only the adjacent owner instruction
     // can supply a direction, even if an earlier flight went another way.
     if (
@@ -8747,6 +8800,14 @@ function englishFollowUp(
           glossary.restatement && !question && input.profile.language !== "en"
             ? (statedDesignDetail(draft) ?? draft)
             : draft;
+        if (
+          stepOrigin &&
+          namedReference &&
+          freeConversation &&
+          !proposalText &&
+          (question || losesReference(original))
+        )
+          return namedReference;
         const encode = (s: string) =>
           question ? JSON.stringify({ kind: "clarify", question: s }) : chat(s);
         // An acknowledgement contains no claims about quantities. Only after
@@ -10415,6 +10476,11 @@ function englishFollowUp(
       .safeParse(parse(result));
     if (!draft.success) return result;
     const line = draft.data.kind === "chat" ? draft.data.reply : draft.data.question;
+    if (canClarifyDesign && designContext) {
+      const question = conflictingDirection(utterance, recent, input.profile.language === "en");
+      if (question && publicSpeech.safeParse(question).success && canQuote(question, "companion"))
+        return JSON.stringify({ kind: "clarify", question });
+    }
     if (
       designClarification &&
       (draft.data.kind !== "clarify" ||
