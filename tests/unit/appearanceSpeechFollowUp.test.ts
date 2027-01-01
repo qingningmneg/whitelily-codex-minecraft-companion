@@ -313,3 +313,60 @@ it("never restores an unsupported draft when repairs are malformed", async () =>
   expect(line).not.toContain("贝壳");
   expect(calls).toEqual(["complete", "complete", "repair"]);
 });
+
+it("preserves a design removal verb while dropping a different suggested target", async () => {
+  const { result, calls } = await converse(
+    "Delete the white blocks.",
+    "en",
+    { kind: "clarify", question: "Remove the white blocks or remove the black blocks?" },
+    undefined,
+    undefined,
+    ["The design is a square frame with white blocks above black blocks.", "OK."],
+  );
+  expect(result).toStrictEqual({
+    kind: "clarify",
+    question: "Which white blocks do you want to remove?",
+  });
+  expect(calls).toEqual(["complete"]);
+});
+
+it("asks for a silhouette when a resemblance clarification merely echoes appearance", async () => {
+  const { line } = await converse("Does this look like anything?", "en", {
+    kind: "clarify",
+    question: "Do you mean its appearance?",
+  });
+  expect(line).toMatch(/can't see.*outline/iu);
+});
+
+it("keeps a useful request for details", async () => {
+  const question = "Can you describe the outline?";
+  const { line } = await converse("Does that look like anything?", "en", {
+    kind: "clarify",
+    question,
+  });
+  expect(line).toBe(question);
+});
+
+it("asks for orientation when a view request is answered with position alone", async () => {
+  const { line } = await converse(
+    "Face the structure so the blue block is to the left of the yellow platform.",
+    "zh-CN",
+    { kind: "clarify", question: "蓝色方块在黄色平台的左侧吗？" },
+    undefined,
+    undefined,
+    ["Place a blue block near the edge.", "方案里，蓝色方块在边缘附近。"],
+  );
+  expect(line).toMatch(/蓝色方块.*黄色平台.*左侧.*地标/u);
+});
+
+it("does not turn a position statement into a request to face a landmark", async () => {
+  const { line } = await converse(
+    "The blue block is to the left of the yellow platform.",
+    "zh-CN",
+    { kind: "clarify", question: "蓝色方块在黄色平台的左侧吗？" },
+    undefined,
+    undefined,
+    ["Place a blue block near the edge.", "方案里，蓝色方块在边缘附近。"],
+  );
+  expect(line).not.toMatch(/地标/u);
+});

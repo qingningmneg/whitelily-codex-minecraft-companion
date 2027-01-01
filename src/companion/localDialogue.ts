@@ -1065,7 +1065,13 @@ function pointedOffsetCheck(previous: string, en: boolean, question?: string) {
 // A polite removal question gives no permission to act. Only a direct
 // owner statement can establish separate groups. Inventory "left" and
 // unanswered placement questions cannot supply a partition.
-function removalLocation(owner: string, history: readonly string[], line: string, en: boolean) {
+function removalLocation(
+  owner: string,
+  history: readonly string[],
+  line: string,
+  en: boolean,
+  preserveRemoval = false,
+) {
   const request = owner.trim().toLowerCase().replaceAll("grey", "gray");
   const direct =
     /^(?:(?:now|please) )?(?:delete|remove) (?:the |these |those )?([a-z]+(?: [a-z]+)?) blocks\s*[.!?？]?$/u.exec(
@@ -1099,6 +1105,11 @@ function removalLocation(owner: string, history: readonly string[], line: string
       !alternatives.some((noun) => noun && multipleDesignColours(owner + " " + noun))
     )
       return;
+    // A design clarification must preserve the action as well as its target.
+    if (preserveRemoval)
+      return en
+        ? "Which " + colour.en + " blocks do you want to remove?"
+        : "需要移除哪些" + colour.zh + "方块？";
     return en
       ? "Which " + colour.en + " blocks do you mean?"
       : "你指的是哪些" + colour.zh + "方块？";
@@ -5360,6 +5371,10 @@ export function designModifier(source: string, previous: string, en: boolean) {
     keeps: (s: string) => {
       const line = s.toLowerCase().replaceAll("基础", "底座").replaceAll("基座", "底座");
       return (
+        // A restatement of the relative position alone misses the requested view.
+        /视角|面向|朝向|地标|视野|\b(?:view|viewpoint|face|facing|landmark|look toward)\b/iu.test(
+          line,
+        ) &&
         !(left ? /右|\bright\b/iu : /左|\bleft\b/iu).test(line) &&
         !/不是|不在|并非|白百合|(?:我|你|您)的?[左右]|\b(?:my|your|lily's|not|never)\b/iu.test(
           line,
@@ -8672,6 +8687,7 @@ function englishFollowUp(
               designHistory,
               s,
               input.profile.language === "en",
+              discussion?.removalRequested,
             );
             if (location && publicSpeech.safeParse(location).success) s = location;
           }
@@ -9216,6 +9232,26 @@ function englishFollowUp(
         if (designClarification && !question && !rejectedLayout && acceptable(original, true))
           return JSON.stringify({ kind: "clarify", question: original });
         if (!rejectedLayout && acceptable(original)) return encode(original);
+        // An unqualified plural request cannot identify one corner. Keep this
+        // a question about the plan, without selecting blocks in the world.
+        if (
+          freeConversation &&
+          !proposalText &&
+          question &&
+          !linked &&
+          !checkedSupplies &&
+          !frame &&
+          discussion?.cornerScope &&
+          discussion.conflicts(original)
+        ) {
+          const scope = discussion.cornerScope(input.profile.language === "en");
+          if (
+            publicSpeech.safeParse(scope).success &&
+            canQuote(scope, "companion") &&
+            acceptable(scope, true)
+          )
+            return JSON.stringify({ kind: "clarify", question: scope });
+        }
         // The owner supplied every element of this relation in one turn.
         // Keep valid speech as-is. Never grant an action or reconstruct
         // missing links, pending choices or missing inventory from a draft.
@@ -10154,7 +10190,13 @@ function englishFollowUp(
         relation && (value.kind !== "clarify" || !relation.keeps(draft))
           ? relation.question(input.profile.language === "en")
           : !relation && freeConversation && value.kind === "clarify"
-            ? removalLocation(utterance, designHistory, draft, input.profile.language === "en")
+            ? removalLocation(
+                utterance,
+                designHistory,
+                draft,
+                input.profile.language === "en",
+                discussion?.removalRequested,
+              )
             : undefined;
       const publicLine = confirmation ?? draft;
       if (
@@ -10341,6 +10383,24 @@ function englishFollowUp(
         unsupportedAppearance(line))
     ) {
       const question = designClarification.question;
+      if (publicSpeech.safeParse(question).success && canQuote(question, "companion"))
+        return JSON.stringify({ kind: "clarify", question });
+    }
+    // A question about resemblance does not supply an image. When the
+    // clarification itself only asks about appearance, ask for usable details.
+    if (
+      freeConversation &&
+      draft.data.kind === "clarify" &&
+      /^(?:does (?:it|this|that)|do (?:they|these|those)) look like anything(?: in particular)?[?!.]*$/iu.test(
+        utterance.trim(),
+      ) &&
+      /外观|长相|appearance|looks? like/iu.test(line) &&
+      !/轮廓|细节|描述|看不到|outline|details?|describe|cannot see|can't see/iu.test(line)
+    ) {
+      const question =
+        input.profile.language === "en"
+          ? "I can't see it from here. Can you describe the outline so I can tell what it resembles?"
+          : "我这边看不到它。能描述一下轮廓吗？这样我才好判断它像什么。";
       if (publicSpeech.safeParse(question).success && canQuote(question, "companion"))
         return JSON.stringify({ kind: "clarify", question });
     }

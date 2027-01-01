@@ -45,6 +45,120 @@ async function respond(ownerMessage: string, previous: string, reply: string, dr
   return result;
 }
 
+const relation = "Should it go into that line or run parallel to it?";
+const arrow = "This shape is an arrow.";
+
+it("asks about contact instead of turning an ambiguous approach into an intersection", async () => {
+  const turn = designDiscussion(relation, [arrow, "It is hovering."])!;
+  for (const en of [false, true]) {
+    const question = turn.choiceSummary(en)!;
+    expect(question).toMatch(
+      en ? /arrow.*toward.*parallel.*touch.*\?$/iu : /箭头.*朝.*平行.*接触.*？$/u,
+    );
+    expect(turn.conflicts(question)).toBe(false);
+  }
+  expect(turn.conflicts("可以和那条线相交，也可以与它平行，目前还没定。")).toBe(true);
+  expect(turn.conflicts("Do you want the arrow to cross the line or run parallel to it?")).toBe(
+    true,
+  );
+  const response = await respond(relation, arrow, "箭头的形状记下了。", [
+    { kind: "chat", reply: "箭头要和那条线相交。" },
+    { kind: "chat", basis: "owner", topic: relation, reply: "箭头和那条线平行。" },
+    { reply: "箭头指向右边。" },
+  ]);
+  expect(response.kind).toBe("clarify");
+  expect(response.question).toBe(turn.choiceSummary(false));
+});
+
+it("keeps a stated subject and discards an arrow from a different topic", () => {
+  for (const [message, previous] of [
+    ["Should the row go into the diagonal or parallel to it?", [arrow]],
+    [relation, [arrow, "Next shape."]],
+  ] as const) {
+    const turn = designDiscussion(message, previous)!;
+    const question = turn.choiceSummary(true)!;
+    expect(question).not.toMatch(/arrow/iu);
+    expect(question).toMatch(/parallel.*touch.*\?$/iu);
+    expect(turn.conflicts(question)).toBe(false);
+  }
+});
+
+it.each(["cross", "intersect", "go through"])("keeps an explicit %s choice open", (verb) => {
+  const turn = designDiscussion("Should it " + verb + " the line or go parallel?", [arrow])!;
+  expect(turn.choiceSummary(true)).toMatch(/crossing.*parallel.*open/iu);
+  expect(turn.conflicts(turn.choiceSummary(false)!)).toBe(false);
+});
+
+it("takes the next offset independently of the approach question", () => {
+  const turn = designDiscussion("Down two blocks, three blocks from the blue shape.", [
+    arrow,
+    relation,
+  ])!;
+  expect(turn.choiceSummary(false)).toBe("方案里，向下2格，距蓝色图形3格。");
+  expect(turn.conflicts(turn.choiceSummary(true)!)).toBe(false);
+});
+
+it("restates only the stair outline when the model added a direction", async () => {
+  const response = await respond(
+    "It looks like a stairway.",
+    "We are discussing a design for the blocks.",
+    "这个造型大概是什么样的？",
+    [{ kind: "layout", subject: "楼梯", description: "楼梯朝旁边延伸。" }],
+  );
+  expect(response.reply).toBe("方案里的台阶排成楼梯状。");
+});
+
+it.each(["请问要拆哪角的方块？", "Which corner do you want removed?"])(
+  "keeps the full scope open after a singular corner guess (%s)",
+  async (question) => {
+    const request = "Please remove the blocks at the corners.";
+    const prior = "The pattern is a rectangular frame.";
+    const turn = designDiscussion(request, [prior])!;
+    expect(turn.conflicts(question)).toBe(true);
+    for (const en of [false, true]) {
+      const scope = turn.choiceSummary(en)!;
+      expect(scope).toMatch(en ? /every corner.*or.*certain corners/iu : /所有角.*还是.*指定/u);
+      expect(scope).toMatch(en ? /haven't verified/iu : /还没核实/u);
+      expect(turn.conflicts(scope)).toBe(false);
+    }
+    const result = await respond(request, prior, "明白，长方形框架。", [
+      { kind: "clarify", question },
+    ]);
+    expect(result).toStrictEqual({ kind: "clarify", question: turn.choiceSummary(false) });
+  },
+);
+
+it("does not generalize an explicitly selected corner or a prior selection", () => {
+  const broad = "Remove the corners.";
+  const prior = "The frame is square.";
+  expect(
+    designDiscussion("Remove the top right corner.", [prior])?.choiceSummary(true) ?? "",
+  ).not.toMatch(/every corner/u);
+  expect(
+    designDiscussion(broad, [prior, "Only the top corners."])?.choiceSummary(true) ?? "",
+  ).not.toMatch(/every corner/u);
+});
+
+it("keeps the requested colour and action when a second target leaked in from the design", async () => {
+  const answer = await respond(
+    "Remove the blue blocks.",
+    "The design is a square of yellow blocks with blue blocks at the ends.",
+    "两端有蓝色方块。",
+    [{ kind: "clarify", question: "要移除蓝色方块，还是移除旁边的黄色方块？" }],
+  );
+  expect(answer.kind).toBe("clarify");
+  expect(answer.question).toMatch(/移除哪些蓝色方块/u);
+  expect(answer.question).not.toContain("黄色");
+});
+
+it("keeps an explicit arrow when its previous shape was different", () => {
+  const turn = designDiscussion("Should the arrow go into the line or parallel to it?", [
+    "It is a square.",
+    "New shape.",
+  ])!;
+  expect(turn.choiceSummary(true)).toMatch(/arrow.*parallel.*touch/iu);
+});
+
 const size = "How much space?";
 const shape = "It reminds me of a wooden bridge.";
 const invite = "什么地方让你想到了桥？";

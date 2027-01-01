@@ -453,8 +453,8 @@ function unspecifiedCorners(message: string, history: readonly string[]) {
     note: "主人说移除角上的方块，没有指定只移除其中几个。不要在问句里预设数量。先核对范围，不能声称已拆。",
     summary: (en: boolean) =>
       en
-        ? "Do you want to remove the blocks at every corner of the design, or only at certain corners?"
-        : "你想从方案里去掉所有角上的方块，还是只去掉指定角上的方块？",
+        ? "I haven't verified the blocks in the world. Should we remove the blocks at every corner of the design, or only at certain corners?"
+        : "我还没核实现场的角块。方案里要去掉所有角上的方块，还是只去掉指定角上的方块？",
     conflicts(reply: string) {
       if (!/角|\bcorners?\b/iu.test(reply)) return true;
       const cn =
@@ -463,7 +463,8 @@ function unspecifiedCorners(message: string, history: readonly string[]) {
         /\b(?:both|a pair of|(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+) (?:of (?:the |these |those )?|(?:[a-z]+ )?)(?:corners?|blocks?))\b/iu;
       const subset =
         /\b(?:which|these|those|only|just|remove|delete|break) (?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)\b/iu;
-      return cn.test(reply) || en.test(reply) || subset.test(reply);
+      const singular = /哪一?(?:个|处|边的)?角|\b(?:which|what) corner\b/iu;
+      return cn.test(reply) || en.test(reply) || subset.test(reply) || singular.test(reply);
     },
   };
 }
@@ -3109,6 +3110,8 @@ function stairRelation(message: string, history: readonly string[], explicitStep
     )
   )
     return;
+  const lateralRun =
+    /(?:朝|向|往)(?:侧面|侧边|旁边|一侧)|\b(?:sideways|laterally|to (?:the |one )?side)\b/iu;
   const unsupported =
     /[?？左右]|向内|往内|内缩|缩进|退进|[一二两三四五六七八九十\d]\s*(?:格|块)|\b(?:left|right|inset|inwards?|set back|north|south|east|west|blocks?|tiles?|spaces?)\b/iu;
   if (
@@ -3116,16 +3119,28 @@ function stairRelation(message: string, history: readonly string[], explicitStep
     !/\b(?:one|two|three|four|five|back|down|diagonal|straight|curved|center|centre)\b|\d/iu.test(
       message,
     )
-  )
+  ) {
+    const sideways = lateralRun.test(message);
     return {
-      note: "只说明轮廓像楼梯，未给出每一级的偏移量或方向。",
+      shapeOnly: !sideways,
+      note: sideways
+        ? "楼梯轮廓向侧面延伸。不要补充间距或左右方向。"
+        : "只说明轮廓像楼梯，未给出每一级的偏移量或方向。",
       summary: (en: boolean) =>
-        en ? "The design has a staircase shape." : "方案里的台阶排成楼梯状。",
+        sideways
+          ? en
+            ? "The staircase extends sideways."
+            : "台阶排成楼梯状，向侧面延伸。"
+          : en
+            ? "The design has a staircase shape."
+            : "方案里的台阶排成楼梯状。",
       conflicts: (s: string) =>
         unsupported.test(s) ||
         !/(?:台阶|楼梯|阶梯)|\b(?:stairs?|staircases?|stairway|steps)\b/iu.test(s) ||
+        (lateralRun.test(s) && !sideways) ||
         /升高|下降|向后|往后|向前|往前|\b(?:rise|descend|forward|back)\b/iu.test(s),
     };
+  }
   if (
     !/\b(?:another|one more|one additional) (?:stair|step)\b/iu.test(message) ||
     !(
@@ -3383,7 +3398,7 @@ function strokeEvidence(
 }
 
 const crossingChoice =
-  /^(?:should (?:it|the (?:arrow|shape|pattern|row)) )?(?:go |run )?(?:into|through|across|cross|intersect) (?:the |that )?(strike[ -]?through|diagonal(?: line)?|line|slash),? or (?:run |go )?parallel(?: to(?: it)?)?\s*\?$/iu;
+  /^(?:should (?:it|the (arrow|shape|pattern|row)) )?(?:go |run )?(into|through|across|cross|intersect) (?:the |that )?(strike[ -]?through|diagonal(?: line)?|line|slash),? or (?:run |go )?parallel(?: to(?: it)?)?\s*\?$/iu;
 function crossingEvidence(message: string, history: readonly string[]) {
   // A proposed relation names a line, but chooses neither an axis nor an endpoint.
   const choice = crossingChoice;
@@ -3398,8 +3413,35 @@ function crossingEvidence(message: string, history: readonly string[]) {
       )
   )
     return;
-  const line = ref[1]!.toLowerCase();
+  const line = ref[3]!.toLowerCase();
   const plain = line === "line";
+  if (current && current[2]!.toLowerCase() === "into") {
+    // Approaching a line doesn't establish contact. Only carry an arrow
+    // through a continuous description by the owner, never across topics.
+    const subject = current[1]?.toLowerCase();
+    const last = history.findLastIndex((s) => !!designFigureName(s));
+    const arrow = subject
+      ? subject === "arrow"
+      : last >= 0 &&
+        designFigureName(history[last]!) === "arrow" &&
+        history.slice(last + 1).every(continuesFigure);
+    const target = plain || line.startsWith("strike") ? "那条线" : "那条斜线";
+    const zh =
+      (arrow ? "箭头要朝向" : "要朝着") +
+      target +
+      (arrow ? "" : "延伸") +
+      "，还是与它平行？需要和线接触吗？";
+    const en =
+      (arrow ? "Should the arrow point toward the " : "Should it extend toward the ") +
+      line +
+      " or run parallel to it? Should they touch?";
+    return {
+      pendingOrientation: true,
+      note: "主人在询问朝向和平行两种可能。接触与否未定，先问清楚，不能把靠近当成相交。",
+      summary: (english: boolean) => (english ? en : zh),
+      conflicts: (s: string) => s !== zh && s !== en,
+    };
+  }
   const mark = plain ? "那条线" : line.startsWith("strike") ? "删除线" : "斜线";
   const unsupported =
     /尾部|箭尾|尖端|箭尖|朝向|指向|斜上|斜下|我|已经|看见|看到|授权|同意|确认|完成|放好|摆好|\b(?:tip|tail|pointing|facing|I|already)\b/iu;
@@ -5704,7 +5746,11 @@ export function designDiscussion(
     siteQuestion: floatingSite,
     // A complete relation can be re-stated without trusting a bad draft.
     explicitRelation:
-      rings?.summary ?? (connection && "singleLine" in connection ? connection.summary : undefined),
+      rings?.summary ??
+      (connection && "singleLine" in connection ? connection.summary : undefined) ??
+      (chosenOrientation && "shapeOnly" in chosenOrientation && chosenOrientation.shapeOnly
+        ? chosenOrientation.summary
+        : undefined),
     outlineAnswer: outline?.forecast
       ? outline.summary
       : centre?.confirmedOutline
@@ -5713,7 +5759,7 @@ export function designDiscussion(
     figureFollowUp: !!figure,
     symbolExample: stroke?.example === true,
     acknowledgedSource: shortAck ? previousDetail : undefined,
-    pendingOrientation: sizeAxis && axisOpen,
+    pendingOrientation: (sizeAxis && axisOpen) || !!crossing?.pendingOrientation,
     rank,
     freeDirection,
     facingMiddle,
@@ -6038,6 +6084,7 @@ export function designDiscussion(
     },
     removalRequested,
     asksMiddleSelection: middle?.asksSelection,
+    cornerScope: corners?.summary,
     bottomRemoval,
     // The model can propose a spatial relation in the player's design.
     // Bind the source to the owner turn captured above. A model-written
