@@ -1082,9 +1082,13 @@ export function placementReference(source: string, history: readonly string[]) {
   const same = subject === reference;
   // A convention about an unrelated object, a question, or an earlier
   // instruction withdrawn in a later turn cannot settle the current view.
+  const lastOwner = history.at(-1)?.trim() ?? "";
   const sideKnown =
     /^(?:please )?(?:use (?:my|your|the same) (?:view|perspective|orientation|point of view)|from (?:my|your|the same) (?:perspective|point of view|view)|(?:let's )?(?:both )?face (?:north|south|west|east))[.!]*$/iu.test(
-      history.at(-1)?.trim() ?? "",
+      lastOwner,
+    ) ||
+    /^(?:请)?(?:用|按|按照|从|以)(?:你|您|我|同一)(?:的|个)?(?:视角|朝向)(?:看|来算|为准)?[。！!]*$/u.test(
+      lastOwner,
     );
   const originZh = "(?:原(?:来|先|有|本|始)?(?:的)?(?:那块|那一块)?|第一块|首块|最初的|之前的)";
   const originEn = "(?:original |first |existing )";
@@ -1108,6 +1112,21 @@ export function placementReference(source: string, history: readonly string[]) {
   );
   const perspective =
     /视角|朝向|面朝|面向|观察方向|站位|\b(?:perspective|viewpoint|facing|orientation|direction|view)\b/iu;
+  // A location question can mention the agreed view without asking to choose it again.
+  const asksPerspective = (line: string) =>
+    (line.match(/[^。.!！?？]+[?？]/gu) ?? []).some((question) => {
+      const clauses = question.split(/[,，;；]|\band\b/iu);
+      return clauses.some((part, index) => {
+        if (!perspective.test(part)) return false;
+        const tag = clauses[index + 1]?.trim() ?? "";
+        if (/^(?:对吗|是吗|可以吗|right|correct)[?？]$/iu.test(tag)) return true;
+        const choice =
+          /谁|哪一?(?:个|种|边)?(?:视角|朝向|方向|站位)|还是|要不要|(?:视角|朝向)(?:来|看|算|为准)?吗|\b(?:whose|(?:which|what) (?:perspective|viewpoint|orientation|direction|view)|or (?:mine|yours))\b/iu;
+        const confirmation =
+          /^(?:是按|是否|要按|应该按|(?:should|shall|do|are) (?:you|we|i)\b|is (?:it|that|this)\b)/iu;
+        return choice.test(part) || confirmation.test(part.trim());
+      });
+    });
   const location =
     /(?:地标|坐标|在哪里|在哪儿|哪一处|\b(?:where|which landmark|what landmark|coordinates)\b)[^。.!！?？]*[?？]/iu;
   const walk = new RegExp(
@@ -1139,8 +1158,10 @@ export function placementReference(source: string, history: readonly string[]) {
       phrase +
       (player || sideKnown ? "。" : "。还需确认按谁的视角判断后方。");
   const keeps = (s: string) => {
-    // A unit immediately quantifying the new block is not an offset.
-    const rest = s.replace(new RegExp("\\b(?:one|1) (?=" + subject + " block\\b)", "iu"), "");
+    // Exclude a piece count and a view confirmation tag from the offset check.
+    const rest = s
+      .replace(new RegExp("\\b(?:one|1) (?=" + subject + " block\\b)", "iu"), "")
+      .replace(/\b(viewpoint|view|perspective|orientation),\s*right(?=[?？])/giu, "$1");
     if (!sameDesignColours(text, s)) return false;
     if (report) {
       if (!relationship.test(s)) return false;
@@ -1180,7 +1201,7 @@ export function placementReference(source: string, history: readonly string[]) {
         perspective.test(s) &&
         /核对|对照|统一|比较|对齐|检查|相同|一致|同一|\b(?:check|compare|align|same)\b/iu.test(s)
       );
-    return /[?？]/u.test(s) && (sideKnown || perspective.test(s));
+    return sideKnown ? !asksPerspective(s) : asksPerspective(s);
   };
   return {
     note,

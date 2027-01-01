@@ -10107,7 +10107,8 @@ function englishFollowUp(
         }
         if (correction.success && correction.data.basis === "missing" && unsupported)
           return missingTarget();
-        if (!unsupported || unsupportedBuildReply(original)) return missingTarget();
+        // A rejected walk-and-place draft still needs the landmark and placement relation.
+        if (placement || !unsupported || unsupportedBuildReply(original)) return missingTarget();
         return JSON.stringify({
           kind: "clarify",
           question:

@@ -137,6 +137,71 @@ it("asks for the destination even with an agreed view", () => {
   expect(line).not.toMatch(/whose|viewpoint/iu);
 });
 
+it.each([
+  [
+    "You want me to walk to the original green block, then put a yellow block behind it.",
+    "Where is the original block?",
+    "From your perspective, where is the original block?",
+    "Whose view should I use?",
+    "Where is the original block, and should I use your perspective or mine?",
+  ],
+  [
+    "你想让我先走到原来的绿色方块旁，再把新的黄色方块放在它后方。",
+    "原来那块附近有什么地标？",
+    "按你的视角看，原来那块附近有什么地标？",
+    "后方按谁的视角算？",
+    "原来那块附近有什么地标，按你的视角还是我的？",
+  ],
+])(
+  "asks only for the missing information after a view is agreed: %s",
+  (move, where, stated, view, both) => {
+    const known = placementReference(path, ["Use my perspective."])!;
+    expect(known.keeps(move + " " + where)).toBe(true);
+    expect(known.keeps(move + " " + stated)).toBe(true);
+    expect(known.keeps(move + " " + where + " " + view)).toBe(false);
+    expect(known.keeps(move + " " + both)).toBe(false);
+    const withdrawn = placementReference(path, ["Use my perspective.", "Forget that."])!;
+    expect(withdrawn.keeps(move + " " + where + " " + view)).toBe(true);
+    expect(withdrawn.keeps(move + " " + both)).toBe(true);
+    expect(withdrawn.keeps(move + " " + stated)).toBe(false);
+  },
+);
+
+it.each([
+  ["en", "Use my perspective.", "What landmark is visible from your viewpoint?", "Whose view?"],
+  ["zh-CN", "按我的视角。", "按你的视角能看到哪个地标？", "按谁的视角看？"],
+] as const)(
+  "uses the last owner's answer in the %s follow-up",
+  async (language, agreement, where, view) => {
+    const history = [...design, [agreement, "OK."]] as const;
+    const placement = placementReference(path, [agreement])!;
+    const question = placement.fallback(language === "en").question!;
+    expect(question).not.toMatch(/谁|whose/iu);
+    expect(placement.keeps(question.replace(/[^。.]+[?？]$/u, where))).toBe(true);
+    const result = await route(
+      path,
+      history,
+      { kind: "clarify", question: question + " " + view },
+      language,
+    );
+    expect(result).toEqual({ kind: "clarify", question });
+  },
+);
+
+it.each([
+  ["Where is the original block? Use your viewpoint, right?", true],
+  ["Where is the original block? Do we use your perspective?", true],
+  ["What landmark do you see from your perspective?", false],
+  ["原来那块附近有什么地标？用你的视角，对吗？", true],
+  ["原来那块附近有什么地标？按你的视角来吗？", true],
+  ["原来那块附近有什么地标？按你的视角能看到它吗？", false],
+] as const)("distinguishes confirming a view from locating a block: %s", (query, asksView) => {
+  const draft =
+    "You want me to walk to the original green block, then put a yellow block behind it. " + query;
+  expect(placementReference(path, [])!.keeps(draft)).toBe(asksView);
+  expect(placementReference(path, ["Use my perspective."])!.keeps(draft)).toBe(!asksView);
+});
+
 it("does not confuse behind the player with behind the landmark", () => {
   const placement = placementReference(
     "Move to the blue block and put one orange block behind me.",
@@ -165,6 +230,7 @@ it.each([
   "I'll walk to the original green block and place a new yellow block behind it. Where is it, and whose view?",
   "You want me to walk to the original green block and place a yellow block behind it. Is that the correct direction for the nearby block?",
   "You want me to walk to the yellow block and put a green block behind it. Where is it, and whose view?",
+  "You want me to walk to the green block and put a yellow block behind it on the right. Where is it? Use your viewpoint, right?",
   "你想让我先走到原来的绿色方块旁，再把新的黄色方块放在它后方。按谁的视角算？",
 ])("rejects an unsupported promise, missing landmark question, or reversed roles: %s", (line) => {
   expect(placementReference(path, [])!.keeps(line)).toBe(false);
