@@ -307,6 +307,59 @@ it.each([
   },
 );
 
+it.each([
+  ["你可以请老玩家教你搭桥。", false],
+  ["服务器版本怎么选？", false],
+  ["别的服务器支持红石吗？", false],
+  ["请你加入另一个服务器吧！", true],
+  ["跨服聊天怎么设置？", false],
+  ["你能换服装吗？", false],
+  ["你的跨服聊天会延迟吗？", false],
+  ["你可以去服务器设置里看一下。", false],
+  ["白百合，来我的服一起玩吧", true],
+  ["你能不能跨服？", true],
+  ["你可以加入别人的服务器吗？", true],
+  ["要不要跟我换个服？", true],
+])("scopes server travel guidance to the latest chat turn (%s)", async (ownerMessage, travel) => {
+  const input = {
+    ...current,
+    ownerMessage,
+    dialogue: {
+      ...dialogue,
+      recent: [
+        { role: "owner" as const, text: "你听说过搭桥服务器吗？" },
+        { role: "companion" as const, text: "听起来挺有趣。" },
+      ],
+    },
+  };
+  const reply = "我明白你的意思了。";
+  const complete = vi.fn(async (p: string) =>
+    p.startsWith("你在审阅") ? text({ ...hint, type: "talk" }) : text({ reply }),
+  );
+  const result = JSON.parse(
+    await buildLocalFollowUp(input, buildOwnerIntentTurn(input))!(complete),
+  );
+  expect(result).toEqual({ kind: "chat", reply, memoryCandidates: [] });
+  expect(complete).toHaveBeenCalledTimes(2);
+  const speech = complete.mock.calls[1]![0];
+  expect(speech).toContain("索要联系方式");
+  expect(speech.includes("当前世界")).toBe(travel);
+  if (!travel) expect(speech.split("主人最新一句：")[0]).not.toMatch(/跨服|加入其他服务器/u);
+});
+
+it.each([
+  ["我想加入朋友的服务器，你觉得怎么样？", false],
+  ["你要不要加入我的服务器，你觉得怎么样？", true],
+])("keeps server advice in one speech-only turn (%s)", async (ownerMessage, travel) => {
+  const input = { ...current, ownerMessage, dialogue };
+  const reply = "我明白你的意思了。";
+  const complete = vi.fn(async (_prompt: string) => text({ reply }));
+  const decision = await buildLocalFollowUp(input, buildOwnerIntentTurn(input))!(complete);
+  expect(JSON.parse(decision)).toEqual({ kind: "chat", reply, memoryCandidates: [] });
+  expect(complete).toHaveBeenCalledTimes(1);
+  expect(complete.mock.calls[0]![0].includes("当前世界")).toBe(travel);
+});
+
 it("responds to an explicitly announced quotation as speech even if the classifier proposes work", async () => {
   const input = {
     ...current,

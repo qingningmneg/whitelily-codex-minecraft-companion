@@ -177,10 +177,15 @@ for (const language of ["en", "zh-CN"] as const) {
   const rowQuestion = en
     ? "In the design, does a row of 3 blue blocks go between the yellow blocks?"
     : "方案里，3 个蓝色方块排成一排，位于黄色方块之间，对吗？";
-  async function pointedRow(reply: string, firstReply = rowQuestion) {
+  async function pointedRow(
+    reply: string,
+    firstReply = rowQuestion,
+    prior = rowQuestion,
+    pointer = "Like that?",
+  ) {
     const input = positionContext(
-      "Like that?",
-      [["Please start by placing a row of 3 blue blocks between the yellow blocks.", rowQuestion]],
+      pointer,
+      [["Please start by placing a row of 3 blue blocks between the yellow blocks.", prior]],
       language,
     );
     const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input))!;
@@ -252,6 +257,46 @@ for (const language of ["en", "zh-CN"] as const) {
     );
     return line;
   }
+
+  it("checks the same row after a reworded question in " + language, async () => {
+    const restatement = en
+      ? "The plan has three blue blocks in a row between the yellow blocks."
+      : "方案中有三个蓝色方块排成一排，位于黄色方块之间";
+    for (const prior of [
+      rowQuestion.replace(/[?？]$/u, en ? " ？" : "?"),
+      en
+        ? "Should a row of three blue blocks go between yellow blocks?"
+        : "三个蓝色方块摆成一排，在黄色方块中间吗？",
+    ]) {
+      const line = await pointedRow(restatement, restatement, prior);
+      expect(line).toMatch(en ? /can't see|cannot see/iu : /看不到|看不见/u);
+      expect(line).toMatch(
+        en ? /check.*blue blocks between the yellow blocks/iu : /核对黄色方块之间.*蓝色方块/u,
+      );
+    }
+    const wide = await pointedRow(restatement, restatement, rowQuestion, "Like this？");
+    expect(wide).toMatch(en ? /can't see|cannot see/iu : /看不到|看不见/u);
+  });
+
+  it("does not bind a changed or unrelated question to the row in " + language, async () => {
+    for (const prior of [
+      rowQuestion.replace("3", "4"),
+      rowQuestion.replace(/[?？]$/u, "."),
+      en
+        ? "Should a row of three yellow blocks go between blue blocks?"
+        : "三个黄色方块摆成一排，在蓝色方块中间吗？",
+      en
+        ? "Should we remove a row of three blue blocks between yellow blocks?"
+        : "要移除黄色方块之间的一排三个蓝色方块吗？",
+    ]) {
+      const line = await publicLine(
+        "Like that?",
+        [["Please start by placing a row of 3 blue blocks between the yellow blocks.", prior]],
+        prior,
+      );
+      expect(line).not.toMatch(en ? /check for a row of 3 blue blocks/iu : /请核对黄色方块之间/u);
+    }
+  });
 
   const model = [
     ["The toy looks like a tower.", en ? "Which part?" : "哪一部分？"],

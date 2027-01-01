@@ -226,6 +226,26 @@ function completeChainWord(reply: string, recent: readonly RecentDialogueLine[])
   return matching.length === 1 ? matching[0]! : reply;
 }
 
+// Scope capability guidance to the latest invitation or ability question.
+// This never decides whether an operation is allowed.
+function serverTravelGuide(message: string): string | undefined {
+  const relevant = message
+    .normalize("NFKC")
+    .split(/[,。.!?;\n]/u)
+    .some((part) => {
+      // Keep the addressee and the invitation in the same clause.
+      if (
+        !/你|白百合|一起|跟我|咱们|邀请|要不要|能否|能不能|^\s*(?:请|来|加入|进服|可以)/u.test(part)
+      )
+        return false;
+      return /(?:跨服|换个?服|转服|进服|跳服|(?:加入|连接|登录|登陆|切换|换到|进|去|来|到).{0,12}(?:服务器|私服|新服|别的服|其他服|我(?:的)?服))(?!装|饰|务|聊天|设置|列表|配置|版本)/u.test(
+        part,
+      );
+    });
+  if (relevant)
+    return "仅当主人邀请你跨服或询问你能否跨服时，说明你的活动范围限于当前世界，无法自行加入其他服务器。不要索要联系方式。";
+}
+
 // This only changes phrasing after the model has already chosen a reply with
 // no tools. Keep concrete questions, requests to quote and selections intact.
 function conversationGuide(
@@ -1411,6 +1431,21 @@ function rowBetweenEvidence(owner: string) {
           after,
         )
       );
+    },
+    asksAboutRow(line: string | undefined, en: boolean): boolean {
+      if (!line || !canQuote(line, "companion")) return false;
+      const s = line.normalize("NFKC").trim().replace(/\s+/gu, " ");
+      if (!s.endsWith("?") || !this.keeps(s)) return false;
+      // Require a single plan question. A request to remove the same row
+      // or a question about another property can also preserve every noun.
+      const frame = s.replace(nouns, "#").replace(anchor, "@");
+      return en
+        ? /^(?:in the (?:design|plan),? )?(?:(?:does|should) (?:a|one|1) row of (?:\d+|[a-z]+) # (?:go|be)|(?:are|should) (?:\d+|[a-z]+) # (?:be )?in (?:a|one|1) row) (?:in )?@\s*\?$/iu.test(
+            frame,
+          )
+        : /^(?:方案[里中],?)?(?:[0-9二两三四五六七八九十]+[个块]?#(?:排|摆|连)?成[一1][排行],?(?:位于|放在|在)@|(?:放在|在)@[摆放]?[一1][排行](?:共|的)?[0-9二两三四五六七八九十]+[个块]?#),?(?:对吗|是吗|吗)?\?$/u.test(
+            frame.replace(/ /gu, ""),
+          );
     },
     spotCheck(en: boolean) {
       return en
@@ -4278,12 +4313,12 @@ function pointedDesignCheck(
     !canQuote(request.text) ||
     !canQuote(supply.text, "companion") ||
     (acknowledge && pointer?.role !== "owner") ||
-    !/^(?:like (?:this|that|so)|here|there)\s*\?$/iu.test((pointer?.text ?? message).trim())
+    !/^(?:like (?:this|that|so)|here|there)\s*[?？]$/iu.test((pointer?.text ?? message).trim())
   )
     return;
   if (!acknowledge && scope === "all") {
     const row = rowBetweenEvidence(request.text);
-    if (row && supply.text === row.question(en)) return row.spotCheck(en);
+    if (row?.asksAboutRow(supply.text, en)) return row.spotCheck(en);
     // A side correction changes the described relation, not the observed world.
     // Bind only two adjacent owner turns. Companion lines supply no geometry.
     const side =
@@ -5919,10 +5954,12 @@ function englishFollowUp(
     /\b(?:done with|(?:i|we)(?:['’]ve| have)? (?:finished|completed)|[a-z]+(?:['’]s| is) (?:done|finished|complete)|this works|that works|there we go)\b/iu.test(
       utterance,
     ) && !/[?？]/u.test(utterance);
+  const rowPointer = /^like (?:this|that)\s*[?？]$/iu.test(utterance.trim());
   const asksAboutPlan =
-    (/\b(?:what you (?:meant|mean|wanted)|how you (?:wanted|meant)|like (?:this|that)(?=\s*\?)|is (?:this|that) (?:good|right|correct)|how['’]s (?:this|that))\b/iu.test(
-      utterance,
-    ) ||
+    (rowPointer ||
+      /\b(?:what you (?:meant|mean|wanted)|how you (?:wanted|meant)|like (?:this|that)(?=\s*\?)|is (?:this|that) (?:good|right|correct)|how['’]s (?:this|that))\b/iu.test(
+        utterance,
+      ) ||
       /^(?:like (?:that|this|so)|here|there)\s*[?.!]*$/iu.test(utterance.trim()) ||
       (!!discussion && /^(?:good|right|correct|ok(?:ay)?)\s*\?$/iu.test(utterance.trim())) ||
       (!!priorObject && /^(?:this|that|like (?:an? )?[a-z])\s*\?$/iu.test(utterance.trim()))) &&
@@ -5936,14 +5973,14 @@ function englishFollowUp(
     context.speaker === "owner" &&
     !travelTarget &&
     !awaitingDistance &&
-    /^like (?:this|that)\s*\?$/iu.test(utterance.trim()) &&
+    rowPointer &&
     recent.at(-3)?.role !== "owner" &&
     rowRequest?.role === "owner" &&
     last?.role === "companion"
       ? rowBetweenEvidence(rowRequest.text)
       : undefined;
   const checkingRow =
-    pointedRow && lastQuestion === pointedRow.question(input.profile.language === "en");
+    pointedRow && pointedRow.asksAboutRow(lastQuestion, input.profile.language === "en");
   const missesRowCheck = (text: string) =>
     checkingRow &&
     !proposalText &&
@@ -10907,7 +10944,9 @@ export function buildLocalFollowUp(
     ) {
       return speak(
         [
-          "正在聊主人的日常生活。游戏里的物品和动作与这件事无关。你没有亲眼看到现场，也不能去现实中办事。主人说的‘我’是主人，回复时称呼对方‘你’。其他人用他们的名字。",
+          serverTravelGuide(ownerMessage) ??
+            "正在聊主人的日常生活。游戏里的物品和动作与这件事无关。",
+          "你没有亲眼看到现场，也不能去现实中办事。主人说的‘我’是主人，回复时称呼对方‘你’。其他人用他们的名字。",
           "事实以主人自己的话为依据，优先看最新的纠正。不要拿白百合的猜测当事实。问人名、时间、地方、物品或颜色时，直接答具体内容。请你拟写或改写时直接给出成稿，不要只说答应。分享经历时说一两句具体感受，别复述或每次都追问。",
         ],
         false,
@@ -11102,7 +11141,9 @@ export function buildLocalFollowUp(
                 ...(hint.type === "talk"
                   ? [
                       "分清谁在给谁建议。求推荐时只推荐所问类别的选项，默认举一例说明理由，别混入比较对象。区分软件、版本号和兼容关系，不猜新旧或日期。分享目标就聊目标，不列攻略。问做法时按已有进度给可靠建议，区分必要条件和可选建议，不猜搭配。",
-                      "没有启动任务，不承诺代玩、带路或替人解锁成就。不得提议加入其他服务器或索要联系方式。仅在明确邀请你加入其他服务器时才说明只能留在当前世界，不能自行跨服。玩家自述未经验证，不能替对方担保。",
+                      "没有启动任务，不承诺代玩、带路或替人解锁成就。不得提议转到别处联机或索要联系方式。玩家自述未经验证，不能替对方担保。",
+                      serverTravelGuide(ownerMessage) ??
+                        "收到建议时就建议本身回应，不把分享玩法当作要求你执行的任务。",
                     ]
                   : [
                       "理解线索（可能有误）：" +
