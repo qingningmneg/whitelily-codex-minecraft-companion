@@ -104,6 +104,53 @@ it.each([
   },
 );
 
+it("keeps examples in an idle conversation distinct from a request to start farming", () => {
+  const input = {
+    ...current,
+    ownerMessage: "种田、养牛，还有搭风车。",
+    dialogue: {
+      ...dialogue,
+      recent: [{ role: "companion" as const, text: "你觉得农场里有哪些有趣的玩法？" }],
+    },
+  };
+  const prompt = buildOwnerIntentTurn(input);
+  expect(buildLocalFollowUp(input, prompt)).toBeUndefined();
+  expect(prompt).toContain(input.dialogue.recent[0]!.text);
+  expect(prompt).toContain("不追问执行顺序");
+  expect(prompt).toContain("明确的简短命令");
+  for (const fields of [
+    { followsClarification: true },
+    { farmingPermission: { status: "unknown" as const, pending: true } },
+    { ownerQuestion: { question: "继续吗？" } as NonNullable<OwnerIntentContext["ownerQuestion"]> },
+  ])
+    expect(buildOwnerIntentTurn({ ...input, ...fields })).not.toContain("不追问执行顺序");
+});
+
+it("keeps a discussion of a new mod distinct from an instruction to install it", async () => {
+  const input = {
+    ...current,
+    ownerMessage: "用吊桥模组连两岸。",
+    dialogue: {
+      ...dialogue,
+      recent: [
+        { role: "owner" as const, text: "上个模组能搭电梯。" },
+        { role: "companion" as const, text: "我不能安装模组。" },
+      ],
+    },
+  };
+  const answer = text({ kind: "chat", reply: "吊桥跨过河谷应该很好看。", memoryCandidates: [] });
+  const complete = vi.fn(async (p: string) =>
+    p.startsWith("你在审阅") ? text({ ...hint, type: "work" }) : answer,
+  );
+  const result = await buildLocalFollowUp(input, buildOwnerIntentTurn(input))!(complete);
+  expect(result).toBe(answer);
+  expect(complete).toHaveBeenCalledTimes(2);
+  const prompt = complete.mock.calls[1]![0];
+  expect(prompt).toContain("只有主人确实委托");
+  expect(prompt).toContain("讨论用途时");
+  expect(prompt).toContain("不能安装、运行或编写模组");
+});
+
 it.each(["第二种吧", "这种地方挺好看的", "你喜欢哪种鱼？", "I still prefer eggplant."])(
   "retains ordinary follow-up speech for %s",
   (ownerMessage) => {

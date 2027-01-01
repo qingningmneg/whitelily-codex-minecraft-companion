@@ -1315,6 +1315,11 @@ export function buildOwnerIntentTurn(input: OwnerIntentContext, full = false): s
           "辨别空间范围和物品份数。只问附近某种方块是否存在、在哪里、分布如何，是现场只读查块。查找半径（多少格内）不是物品数量。用 start_task，goal 保留方块全名、颜色、中心和范围，allowedActions 只需 find_blocks。限制不挖时保留 constraints.noHarvest。没有明确物品份数时省略 resourceGoal，不能补成 1，不用 get_inventory 或 search_resources 代替现场查块。",
         ]
       : []),
+    ...(idle && hasRecent && !afterClarification && !input.houseDraft && !singleWalk
+      ? [
+          "结合上一问判断谁在举例。主人列举喜欢的玩法或建议时，用 chat 接着聊具体内容，不追问执行顺序。明确的简短命令、接受代办和更改许可仍按原意处理。",
+        ]
+      : []),
     ...(idle && !hasRecent
       ? [
           "回答玩法咨询时用 chat，给一两个确实可行的具体例子，区分原版与模组。说清对象和条件，别编造游戏机制。",
