@@ -536,7 +536,8 @@ export function keepRoofFace(
   if (belowRidge === 2) {
     const stand = { x: Math.floor(body.x), y: body.y, z: Math.floor(body.z) };
     const next = eaveOrder(read, stand, work)?.[0];
-    return next && reachable(read, body, next) ? next : first;
+    if (next) return reachable(read, body, next) ? next : first;
+    if (!dryStand(read, stand)) return first;
   }
   const plain = (w: Work) =>
     !w.target.closeFrom &&
@@ -549,6 +550,39 @@ export function keepRoofFace(
       sameCell(p, q) ? undefined : read(q);
   const afterFirst = covered(first.target.position);
   const visible = work.filter((w) => reachable(read, body, w));
+  if (belowRidge === 2) {
+    // A middle plank can itself hide the last top face. Follow only
+    // blocked faces, then replan from the real landing after one click.
+    let candidate = first;
+    const checked = new Set<Work>();
+    while (!checked.has(candidate)) {
+      checked.add(candidate);
+      const p = candidate.target.position;
+      const base = read(candidate.support);
+      if (
+        !read(p)?.clear ||
+        !base?.ground ||
+        (base.name !== "oak_planks" && base.name !== "oak_log")
+      )
+        return first;
+      const after: Terrain = (q) =>
+        sameCell(q, p) ? { name: "oak_planks", ground: true, clear: false, sky: 0 } : read(q);
+      const hidden = visible.filter((w) => w !== candidate && !reachable(after, body, w));
+      if (!hidden.length) {
+        if (candidate === first) return first;
+        for (const w of work) {
+          if (plain(w) || horizontal(p, w.target.position) !== 1) continue;
+          const ref = supportFor(after, w.target);
+          if (!ref || !sameCell(ref, w.support)) return first;
+        }
+        return candidate;
+      }
+      const next = hidden.find((w) => plain(w) && w.target.position.y === p.y);
+      if (!next) return first;
+      candidate = next;
+    }
+    return first;
+  }
   for (const w of visible) {
     const p = w.target.position;
     if (

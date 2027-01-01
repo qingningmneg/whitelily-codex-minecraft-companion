@@ -135,6 +135,45 @@ const midway = point(0, -1, 9);
 const landing = point(0, 0, 9);
 const away = point(20, 20, 9);
 
+it("keeps all three aligned lower eave faces reachable from the same landing", () => {
+  // Relative positions of calls 5, 6 and 13 from the landing after call 4.
+  const body = point(0.5, 0.5, 9);
+  const near = tile(1, 0);
+  const far = tile(3, 0);
+  const middle = tile(2, 0);
+  const jobs = [near, far, tile(3, 1), tile(3, 2), middle];
+  const placed = new Set([key(point(0, 0))]);
+  const view = (p: Vec3) => {
+    if (key(p) === key(middle.support)) return { ...board, name: "oak_log" };
+    return placed.has(key(p)) ? board : read(p);
+  };
+  for (const expected of [far, middle, near]) {
+    const selected = keepRoofFace(view, body, jobs, near, 2);
+    expect(selected).toBe(expected);
+    expect(reachable(view, body, selected)).toBe(true);
+    placed.add(key(selected.target.position));
+    jobs.splice(jobs.indexOf(selected), 1);
+    expect(jobs.every((job) => reachable(view, body, job))).toBe(true);
+  }
+});
+
+it("declines a lower eave swap for a closure, unknown support or changed side reference", () => {
+  const body = point(0.5, 0.5, 9);
+  const near = tile(1, 0);
+  const far = tile(2, 0);
+  const close = { ...far, target: { ...far.target, closeFrom: away } };
+  const side = { target: tile(3, 0).target, support: point(3, 1) };
+  const view = (p: Vec3) => {
+    if (key(p) === key(side.support) || key(p) === key(point(0, 0))) return board;
+    if (key(p) === key(point(3, 0, 7))) return air;
+    return read(p);
+  };
+  const unknown = (p: Vec3) => (key(p) === key(far.support) ? undefined : view(p));
+  expect(keepRoofFace(view, body, [near, close], near, 2)).toBe(near);
+  expect(keepRoofFace(unknown, body, [near, far], near, 2)).toBe(near);
+  expect(keepRoofFace(view, body, [near, far, side], near, 2)).toBe(near);
+});
+
 it("finishes a short run of side-supported eaves from one straight walk", () => {
   expect(approach(eaves, from, rim, away, new Set(), () => true, undefined, true, 0, true)).toEqual(
     [from, midway, landing],
