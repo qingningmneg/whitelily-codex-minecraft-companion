@@ -9,11 +9,14 @@ import type { OreReview } from "../minecraft/oreReview.js";
 
 export type CutTarget = { position: Vec3; blockName: string };
 export type WorkshopSite = "bench" | "shelter" | "raise" | "recover";
-export const workshopPhrase: Readonly<Record<WorkshopSite, string>> = Object.freeze({
+type WorkshopQuestion = WorkshopSite | "detour";
+export type DetourRequest = (at: Vec3, current: () => boolean) => Promise<CutDecision>;
+export const workshopPhrase: Readonly<Record<WorkshopQuestion, string>> = Object.freeze({
   bench: "同意工作台",
   shelter: "同意临时屋",
   raise: "同意搭掩体",
   recover: "同意拆掩体",
+  detour: "同意绕行拾取",
 });
 export type CutDecision =
   "allowed" | "denied" | "changed" | "timeout" | "unavailable" | "unsafe" | "population";
@@ -53,7 +56,7 @@ export class LoggingConsent {
   private pending:
     | {
         journey: "road" | "invite" | undefined;
-        workshop: WorkshopSite | undefined;
+        workshop: WorkshopQuestion | undefined;
         leaves: boolean;
         ore: boolean;
         multiple: boolean;
@@ -77,13 +80,14 @@ export class LoggingConsent {
   noteFrozenThreat(owner: AbortSignal) {
     return this.pending?.noteFrozenThreat(owner) ?? false;
   }
-  answer(text: string): boolean {
+  answer(text: string, source?: "game" | "desktop"): boolean {
     if (!this.pending || text.length > 32 || /[\p{Cc}\u2028\u2029]/u.test(text)) return false;
     const line = text.trim().replace(/[!！。]+$/u, "");
     if (no.test(line) || (this.pending.ore && (oreNo.test(line) || /^cancel$/iu.test(line))))
       return this.pending.answer(false);
     if (this.pending.workshop) {
       // Neither general assent nor a logging permit can approve a structure.
+      if (this.pending.workshop === "detour" && source !== "game") return false;
       const phrase = workshopPhrase[this.pending.workshop];
       return line === phrase && this.pending.answer(true);
     }
@@ -114,6 +118,20 @@ export class LoggingConsent {
   }
   cancel() {
     this.pending?.close();
+  }
+  // An additional owner decision, never implied by any workshop approval.
+  askDetour(signal: AbortSignal, current: () => boolean, say: (line: string) => Promise<void>) {
+    const question =
+      "有根原木掉到柱子后面了，我在这儿够不到。要我绕过去捡吗？位置标在桌面图纸上了。" +
+      "我只收回这 1 根原木，沿同一条干路往返，单程不超过 4 格，不改地形。回到原位再继续拆，未核实就停止。" +
+      "请在游戏里回复“" +
+      workshopPhrase.detour +
+      "”或“取消”。";
+    return this.ask({}, [], signal, current, say, undefined, undefined, undefined, undefined, {
+      kind: "workshop",
+      site: "detour",
+      question,
+    });
   }
   async askWorkshop(
     kind: WorkshopSite,
@@ -174,7 +192,7 @@ export class LoggingConsent {
     journey?:
       | { kind: "road" }
       | { kind: "invite"; question: string }
-      | { kind: "workshop"; site: WorkshopSite; question: string },
+      | { kind: "workshop"; site: WorkshopQuestion; question: string },
   ): Promise<CutDecision> {
     const previewState = (status: string) =>
       trace?.("ore_preview", { status, targets: blocks.length });
@@ -400,21 +418,18 @@ export class LoggingConsent {
       });
       signal.addEventListener("abort", stop, { once: true });
       if (signal.aborted) return stop();
-      try {
-        void say(notice + question + "45 秒内不回复我就停下。").then(
-          () => {
-            if (closed) return;
-            previewState("waiting");
-            ready = true;
-          },
-          () => {
-            previewState("send_failed");
-            stop();
-          },
-        );
-      } catch {
+      const sendFailed = () => {
         previewState("send_failed");
-        stop();
+        finish(entry.workshop === "detour" ? "unavailable" : "changed");
+      };
+      try {
+        void say(notice + question + "45 秒内不回复我就停下。").then(() => {
+          if (closed) return;
+          previewState("waiting");
+          ready = true;
+        }, sendFailed);
+      } catch {
+        sendFailed();
       }
     });
   }

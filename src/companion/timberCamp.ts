@@ -14,6 +14,8 @@ import { supportFor, reachable, intersects } from "./houseConstruction.js";
 import type { ScoutContext } from "./resourceExploration.js";
 import type { HouseWoodTools } from "./houseWoodTools.js";
 
+import type { DetourRequest } from "./loggingConsent.js";
+
 type Phase = "raise" | "recover";
 const oak = "oak_log",
   axe = "wooden_axe",
@@ -994,7 +996,13 @@ export class TimberCamp {
       })
     );
   }
-  async run(ctx: ScoutContext, phase: Phase, site: Vec3, watch?: ReturnType<typeof campWatch>) {
+  async run(
+    ctx: ScoutContext,
+    phase: Phase,
+    site: Vec3,
+    watch?: ReturnType<typeof campWatch>,
+    askDetour?: DetourRequest,
+  ) {
     const {
       minecraft: mc,
       taskController: tasks,
@@ -1640,11 +1648,18 @@ export class TimberCamp {
           return [[via, corner] as const, [via, up(corner)] as const];
         });
         const raised = bank(at);
-        const near = raised
-          ? undefined
-          : turns
-              .filter(([via, end]) => clearEdge(via, end))
-              .sort((a, b) => horizontal(center(a[1]), at) - horizontal(center(b[1]), at))[0];
+        // Keep the actual drop cell in the request even if the edge of the
+        // pickup box could reach it earlier from a neighbouring corner.
+        const behindPost =
+          Math.floor(at.x) === behind.x &&
+          Math.floor(at.z) === behind.z &&
+          Math.abs(at.y - c.y) <= 0.02;
+        const near =
+          raised || (askDetour && this.pickupScope === "cleared-column" && behindPost)
+            ? undefined
+            : turns
+                .filter(([via, end]) => clearEdge(via, end))
+                .sort((a, b) => horizontal(center(a[1]), at) - horizontal(center(b[1]), at))[0];
         // A loose log can slide behind its still-standing base. In that
         // case keep the strip level until the final, independently probed edge.
         const flat = (p: Vec3) => p.y === c.y && dryStand(read, p);
@@ -1742,16 +1757,34 @@ export class TimberCamp {
           throw Error("没有安全的上层原木回收路线");
         }
         const steps = cells.length - 1;
-        const spare = tasks.budgetSnapshot();
-        // Both probes, both moves and their observations per edge, plus
-        // a fresh snapshot and margin. Keep the existing travel ceiling.
-        if (this.pickupScope === "surveyed-route")
-          guard(
-            spare.horizontalTravel + 2 * steps <= Math.min(24, spare.limits.maxHorizontalTravel) &&
-              spare.toolCalls + 6 * steps + 4 <= spare.limits.maxToolCalls &&
-              recoveryFits(w.timeOfDay + Math.max(0, steps - 2) * 40, this.installed.size, true),
-            "没有足够的时间或额度绕行拾取并返回中心",
+        // Re-read the original budget across a human decision. No new lease.
+        const enoughTime = (edges: number) => {
+          const { active, startedAt, limits } = tasks.budgetSnapshot();
+          const now = Date.now();
+          // Allow for slow starts and a full retrace on the existing lease.
+          return (
+            active &&
+            startedAt !== null &&
+            now >= startedAt &&
+            startedAt + limits.maxDurationMs - now >= 2000 + edges * 1500
           );
+        };
+        const fits = (s: WorldSnapshot, asking = false) => {
+          const spare = tasks.budgetSnapshot();
+          return (
+            (this.pickupScope === "surveyed-route" || enoughTime(2 * steps)) &&
+            spare.horizontalTravel + 2 * steps <= Math.min(24, spare.limits.maxHorizontalTravel) &&
+            spare.toolCalls + 6 * steps + 4 <= spare.limits.maxToolCalls &&
+            recoveryFits(
+              s.timeOfDay + Math.max(0, steps - 2) * 40,
+              this.installed.size,
+              true,
+              asking,
+            )
+          );
+        };
+        if (this.pickupScope === "surveyed-route")
+          guard(fits(w), "没有足够的时间或额度绕行拾取并返回中心");
         // Report the first failing predicate from this same snapshot. Later
         // probes and dispatch fences must still take their own fresh samples.
         const descriptions = {
@@ -1796,13 +1829,72 @@ export class TimberCamp {
         };
         const clear = (s: WorldSnapshot) => failure(s) === undefined;
         const blocked = failure(w);
-        if (blocked || this.pickupScope !== "surveyed-route") {
+        // The original permit never grants a detour. Bind an additional
+        // decision to this stationary, single, ground-level drop and strip.
+        // No lower cut, alternative exit, persistent flag or extra budget.
+        const target = cells[steps]!;
+        const witnessed = (s: WorldSnapshot) => {
+          const item = watch.liveDrop?.();
+          return (
+            !!item &&
+            same(s) &&
+            Math.abs(item.position.y - c.y) <= 0.02 &&
+            Math.floor(item.position.x) === target.x &&
+            Math.floor(item.position.z) === target.z &&
+            clear(s) &&
+            intact() &&
+            centred()
+          );
+        };
+        const current = () => {
+          try {
+            if (!ok() || !mc.campSafetySnapshot) return false;
+            const s = checkScene(mc.campSafetySnapshot(ownerUsername));
+            return witnessed(s) && fits(s);
+          } catch {
+            return false;
+          }
+        };
+        const request =
+          !blocked &&
+          !raising &&
+          this.pickupScope === "cleared-column" &&
+          steps <= 4 &&
+          cells.every(flat) &&
+          sameCell(behind, target) &&
+          witnessed(w) &&
+          fits(w, true) &&
+          current()
+            ? askDetour
+            : undefined;
+        if (request) {
+          const stopHere = (reason: string): never => {
+            this.interruption = reason + "，已保留柱脚，还有 " + this.installed.size + " 根未拆";
+            throw Error(this.interruption);
+          };
+          const decision = await request({ ...target }, current).catch(
+            () => "unavailable" as const,
+          );
+          if (decision === "denied") stopHere("你取消了绕行拾取");
+          if (decision === "timeout") stopHere("45 秒内没有收到绕行拾取许可");
+          if (decision === "unavailable") stopHere("未能发出绕行拾取请求");
+          if (!enoughTime(2 * steps)) stopHere("任务剩余时间不够安全往返");
+          if (decision !== "allowed" || !current())
+            stopHere("绕行许可已失效，原木、路线或任务条件发生变化");
+          w = await observe();
+          if (!ok() || !witnessed(w) || !fits(w)) stopHere("出发前掉落、路线或可用额度已变化");
+        } else if (blocked || this.pickupScope !== "surveyed-route") {
           const index = blocked?.index;
           const where =
             index === undefined ? "计划路线" : index === 0 ? "营心" : "计划路线第 " + index + " 格";
           const pillar = side.x < c.x ? "西" : side.x > c.x ? "东" : side.z < c.z ? "北" : "南";
           if (blocked) {
             this.interruption = where + descriptions[blocked.reason] + "，已保留下层";
+          } else if (askDetour && sameCell(behind, target) && !fits(w, true)) {
+            this.interruption =
+              "没有足够的时间或额度绕行拾取并返回中心，已保留柱脚，还有 " +
+              this.installed.size +
+              " 根未拆";
           } else {
             this.interruption =
               pillar +
@@ -1833,14 +1925,52 @@ export class TimberCamp {
           finishColumn();
           return;
         }
-        const outward = (s: WorldSnapshot) => clear(s) && same(s);
+        let reached = 0;
+        const outward = (s: WorldSnapshot) => {
+          if (!clear(s) || !same(s)) return false;
+          if (!request) return true;
+          if (!enoughTime(2 * steps - reached)) return false;
+          const item = watch.liveDrop?.();
+          return (
+            !!item &&
+            Math.floor(item.position.x) === target.x &&
+            Math.floor(item.position.z) === target.z &&
+            Math.abs(item.position.y - target.y) <= 0.02
+          );
+        };
         const returning = (s: WorldSnapshot) => clear(s) && received(s);
         guard(outward(w), "上层原木探路期间发生了变化，保留下层");
         this.note({ event: "upper-pickup", phase, id, side, steps });
-        let reached = 0;
         while (reached < steps && !received(w)) {
           await move([cells[reached]!, cells[reached + 1]!], outward);
           reached++;
+          // Entity collection can arrive before the matching inventory update.
+          // Never step past it. Share the original four observations and
+          // reserve both the motion and the snapshot for each return edge.
+          if (request && watch.collectedId?.() === id && !received(w)) {
+            const holding = () =>
+              ok() &&
+              intact() &&
+              clear(w) &&
+              stock(w) === wanted - 1 &&
+              watch.collectedId?.() === id &&
+              watch.collected(id) &&
+              !watch.liveDrop?.() &&
+              sameCell(walkingCell(mc, w.botPosition), cells[reached]!) &&
+              Math.abs(w.botPosition.y - c.y) < 0.03;
+            while (settlingChecks > 0 && holding()) {
+              const spare = tasks.budgetSnapshot();
+              if (
+                spare.toolCalls + 1 + 2 * reached > spare.limits.maxToolCalls ||
+                !recoveryFits(w.timeOfDay + 6, this.installed.size, true)
+              )
+                break;
+              settlingChecks--;
+              await sleep(275, undefined, { signal });
+              w = await observe();
+            }
+            guard(received(w), "未能核实上层原木的原始拾取凭据和背包增量，保留下层");
+          }
         }
         guard(received(w), "未能核实上层原木的原始拾取凭据和背包增量，保留下层");
         guard(clear(w), "取回上层原木的返程出现物品、玩家或危险");

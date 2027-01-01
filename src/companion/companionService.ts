@@ -3382,6 +3382,8 @@ export class CompanionService {
       if (this.loggingConsent.waitingForOre)
         return "已经标记了这批矿石，正在等你确认。要挖请说“挖吧”，不挖就说“取消”。";
       if (this.loggingConsent.waitingForJourney === "invite") return "我在等你决定是否去看风景。";
+      if (this.loggingConsent.waitingForWorkshop === "detour")
+        return "我还在原地，正等你确认要不要过去捡回柱后那根原木。请在游戏里回复“同意绕行拾取”或“取消”。";
       if (this.loggingConsent.waitingForWorkshop === "bench")
         return "正在等工作台制作与回收许可。请看桌面的位置，回复“同意工作台”或“取消”。";
       if (this.loggingConsent.waitingForWorkshop === "shelter")
@@ -3447,8 +3449,22 @@ export class CompanionService {
     // Only direct, complete owner text can resolve a live local preview.
     // This path precedes the generic "logging in progress" acknowledgement.
     if (this.loggingConsent.waiting) {
-      if (this.canAdmitOwnerMessage() && this.loggingConsent.answer(message)) {
+      if (this.canAdmitOwnerMessage() && this.loggingConsent.answer(message, source)) {
         this.transcript.append("owner", message);
+        return;
+      }
+      if (
+        this.canAdmitOwnerMessage() &&
+        this.loggingConsent.waitingForWorkshop === "detour" &&
+        /^(?:同意拆掩体|同意绕行拾取|好[的呀]?|行|嗯|是[的]?|确认|同意|可以|对[的]?|ok(?:ay)?|yes)[。！!. ]*$/iu.test(
+          message.trim(),
+        )
+      ) {
+        this.transcript.append("owner", message);
+        const reply =
+          "我还没走。绕行只取柱后这 1 根原木，需要你在游戏里回复“同意绕行拾取”或“取消”。";
+        if (source === "desktop") this.transcript.append("companion", reply);
+        else void this.say(reply).catch(() => undefined);
         return;
       }
       if (
@@ -7202,19 +7218,19 @@ export class CompanionService {
             return usingAutomatic;
           };
           const scoutSignal = this.scout.controller.signal;
+          const workshopAuthorized = async (valid: () => boolean) =>
+            valid() &&
+            stamp.routine === "house" &&
+            this.houses.needsWorkshop(stamp.approvedHouse ?? -1) &&
+            this.dependencies.ownerUsername() === ownerUsername &&
+            !!(await this.dependencies.compatibilityVerified?.()) &&
+            !!(await this.dependencies.safetyPresetAllows?.()) &&
+            (await minecraft.isOwnerOnline(ownerUsername)) &&
+            valid();
           const loggingApproval: TimberApproval = {
             askWorkshop: async (kind, at, signal, valid, remaining, pickup) => {
-              const authorized = async () =>
-                valid() &&
-                stamp.routine === "house" &&
-                this.houses.needsWorkshop(stamp.approvedHouse ?? -1) &&
-                this.dependencies.ownerUsername() === ownerUsername &&
-                !!(await this.dependencies.compatibilityVerified?.()) &&
-                !!(await this.dependencies.safetyPresetAllows?.()) &&
-                (await minecraft.isOwnerOnline(ownerUsername)) &&
-                valid();
               return (
-                (await authorized()) &&
+                (await workshopAuthorized(valid)) &&
                 (await this.loggingConsent.askWorkshop(
                   kind,
                   at,
@@ -7224,8 +7240,23 @@ export class CompanionService {
                   remaining,
                   pickup,
                 )) &&
-                (await authorized())
+                (await workshopAuthorized(valid))
               );
+            },
+            askDetour: async (signal, valid) => {
+              const current = () =>
+                valid() &&
+                this.isIntentCurrent(stamp) &&
+                this.dependencies.ownerUsername() === ownerUsername &&
+                this.houses.needsWorkshop(stamp.approvedHouse ?? -1);
+              if (!(await workshopAuthorized(current))) return "changed";
+              const result = await this.loggingConsent.askDetour(signal, current, async (line) => {
+                if (!current()) throw Error("Detour question expired");
+                await this.sendOwnerReply(line, stamp);
+                if (!current()) throw Error("Detour question expired");
+              });
+              if (result !== "allowed") return result;
+              return (await workshopAuthorized(current)) ? "allowed" : "changed";
             },
             stillApproved: async () => !usingAutomatic || automatic("logging"),
             confirm: async (blocks, takeShelterNotice) => {

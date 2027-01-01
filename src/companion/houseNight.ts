@@ -17,6 +17,8 @@ import {
   TimberCamp,
 } from "./timberCamp.js";
 
+import type { DetourRequest } from "./loggingConsent.js";
+
 type Phase = "raise" | "recover";
 type Permit = (phase: Phase, at: Vec3, remaining?: number, pickup?: boolean) => Promise<boolean>;
 type Pending = { phase: Phase; camp: TimberCamp };
@@ -241,7 +243,7 @@ export class HouseNight {
       return "日落前没找到可安全往返的空地，暂停采木。天亮后再说“继续建造”。";
     return;
   }
-  async execute(ctx: ScoutContext, site: Vec3, ask: Permit) {
+  async execute(ctx: ScoutContext, site: Vec3, ask: Permit, detour?: DetourRequest) {
     const p = this.pending,
       disclosure = this.disclosure;
     if (!p || !disclosure || this.permit || !this.current())
@@ -375,7 +377,16 @@ export class HouseNight {
     if (!valid()) return "主人、图纸或连接状态已变化，停止操作掩体。";
     this.permit = p;
     try {
-      const completed = await camp.run(ctx, phase, site, watch);
+      const askDetour: DetourRequest | undefined =
+        !raising && detour
+          ? async (at, witness) => {
+              const current = () => valid() && this.permit === p && !this.failed && witness();
+              if (!current()) return "changed";
+              const decision = await detour(at, current);
+              return decision === "allowed" && !current() ? "changed" : decision;
+            }
+          : undefined;
+      const completed = await camp.run(ctx, phase, site, watch, askDetour);
       if (!valid()) return "掩体操作的确认已失效，后续采木已暂停。";
       if (!completed)
         return this.failed ?? camp.pauseMessage ?? "掩体操作未获确认，后续采木已暂停。";

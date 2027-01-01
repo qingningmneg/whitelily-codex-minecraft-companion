@@ -1,4 +1,8 @@
 import { expect, it, vi } from "vitest";
+import { HouseNight } from "../../src/companion/houseNight.js";
+import type { HouseShelter } from "../../src/companion/houseShelter.js";
+import { LoggingConsent } from "../../src/companion/loggingConsent.js";
+import type { DetourRequest } from "../../src/companion/loggingConsent.js";
 import type { Vec3, WorldSnapshot } from "../../src/domain/types.js";
 import type { HouseWoodTools } from "../../src/companion/houseWoodTools.js";
 import type { ScoutContext } from "../../src/companion/resourceExploration.js";
@@ -58,6 +62,9 @@ type Fault =
 
 type StopFixture = {
   change: (w: WorldSnapshot) => void;
+  nearCorner?: boolean;
+  elapsed?: () => number;
+  collectAtCorner?: "early" | "late" | "missing";
   backStrip?: boolean;
   traceThrows?: boolean;
   columnOnly?: boolean;
@@ -71,7 +78,14 @@ function scenario(
   stop?: StopFixture,
 ) {
   const pickups: Record<string, unknown>[] = [];
-  const landing = bank === "outer" ? outer : bank === "flat" ? corner : { ...corner, y: 67 };
+  const landing =
+    stop?.landingSample === "behind"
+      ? { ...east, x: east.x + 1 }
+      : bank === "outer"
+        ? outer
+        : bank === "flat"
+          ? corner
+          : { ...corner, y: 67 };
   const owner = { x: -88.5, y: 66, z: 7.5 };
   const site = { x: -88, y: 66, z: 27 };
   // A stable item outside the upper post can be collected from the corner.
@@ -125,7 +139,9 @@ function scenario(
       const crossing = stop.landingSample === "crossing";
       position.x = east.x + 1.5;
       position.y = east.y;
-      position.z = east.z + (crossing ? (observations < 3 ? 0.99 : 1.01) : 0.5);
+      if (stop.nearCorner) position.x = east.x + 1.05;
+      position.z =
+        east.z + (stop.nearCorner ? 0.9 : crossing ? (observations < 3 ? 0.99 : 1.01) : 0.5);
     }
     if (fault === "shifted" && probes.length) position.z -= 0.07;
     if (fault === "merged" && probes.length) return [{ id: 805, position }];
@@ -148,9 +164,11 @@ function scenario(
     timeOfDay: 3000,
     inventorySummary: [{ name: "oak_log", count: stock }],
   });
+  let lag = 0;
   let during = false;
   const minecraft = {
     snapshot: async () => {
+      if (lag > 0 && --lag === 0) stock++;
       if (loose) observations++;
       if (loose && observations === 4 && stop?.collectOnFourth) {
         loose = false;
@@ -255,7 +273,13 @@ function scenario(
     signal: new AbortController().signal,
     isCurrent: () => true,
     taskController: {
-      budgetSnapshot: () => ({ limits: disclosure.limits, toolCalls, horizontalTravel: travel }),
+      budgetSnapshot: () => ({
+        active: true,
+        startedAt: Date.now() - (stop?.elapsed?.() ?? 14000),
+        limits: disclosure.limits,
+        toolCalls,
+        horizontalTravel: travel,
+      }),
       current: () => ({ disclosure }),
       isLeaseLive: () => true,
       allowsTaskAction: () => true,
@@ -304,12 +328,20 @@ function scenario(
           bot = center(p);
           if (key(p) === key(c) && fault === "off center") bot.x += 0.4;
           if (
-            key(p) === key(fault === "early receipt" ? { ...east, x: -46 } : landing) &&
+            key(p) ===
+              key(
+                stop?.collectAtCorner
+                  ? corner
+                  : fault === "early receipt"
+                    ? { ...east, x: -46 }
+                    : landing,
+              ) &&
             loose &&
             logs()[0]?.id === 804
           ) {
             loose = false;
-            stock++;
+            if (stop?.collectAtCorner === "late") lag = 2;
+            else if (stop?.collectAtCorner !== "missing") stock++;
             receipt = fault === "wrong receipt" ? 805 : 804;
             actions.push("pickup " + receipt);
           }
@@ -326,7 +358,16 @@ function scenario(
     recovered,
     pickups,
     reason: () => camp.pauseMessage,
-    run: () => camp.run(ctx, "recover", site),
+    runNight: async (ask?: DetourRequest) => {
+      const night = new HouseNight(
+        { ready: true, protects: async () => true } as unknown as HouseShelter,
+        kit as unknown as HouseWoodTools,
+        () => true,
+      );
+      Object.assign(night, { pending: { phase: "recover", camp } });
+      return night.execute(ctx, site, async (kind) => kind === "recover", ask);
+    },
+    run: (ask?: DetourRequest) => camp.run(ctx, "recover", site, undefined, ask),
     state: () => ({ stock, travel, disposed, attempts, observations }),
   };
 }
@@ -349,6 +390,174 @@ it.each([
   expect(s.notes).not.toContainEqual(expect.objectContaining({ event: "checkpoint" }));
 });
 
+it("requires an independent one-log permit for a flat route behind the standing base", async () => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    landingSample: "behind",
+    change: () => {},
+  });
+  const behind = { ...east, x: east.x + 1 };
+  const ask = vi.fn(async (at: Vec3, valid: () => boolean) => {
+    expect(at).toEqual(behind);
+    expect(valid()).toBe(true);
+    expect(s.actions).toEqual([dig(upper)]);
+    expect(s.probes).toHaveLength(0);
+    return "allowed" as const;
+  });
+  expect(await s.run(ask)).toBe(true);
+  expect(ask).toHaveBeenCalledOnce();
+  const via = { ...corner, x: corner.x + 1 };
+  expect(s.actions).toEqual([
+    dig(upper),
+    walk(south),
+    walk(corner),
+    walk(via),
+    walk(behind),
+    "pickup 804",
+    walk(via),
+    walk(corner),
+    walk(south),
+    walk(c),
+    ...cuts.slice(1).map(dig),
+  ]);
+  expect(s.recovered.size).toBe(10);
+  expect(s.state().travel).toBe(8);
+});
+
+it.each(["declined", "rain", "new obstruction", "short budget", "pickup changed"] as const)(
+  "does not move or remove the base after %s while requesting a one-log detour",
+  async (mode) => {
+    let rain = false;
+    const s = scenario(mode === "short budget" ? mode : undefined, "flat", {
+      columnOnly: true,
+      landingSample: "behind",
+      change: (w) => {
+        if (rain) w.weather = "rain";
+      },
+      ...(mode === "pickup changed" ? { collectOnFourth: "other" as const } : {}),
+    });
+    const ask = vi.fn(async () => {
+      if (mode === "new obstruction") s.terrain.add(key(corner));
+      if (mode === "rain") rain = true;
+      return mode === "declined" ? ("denied" as const) : ("allowed" as const);
+    });
+    expect(await s.run(ask)).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(mode === "short budget" ? 0 : 1);
+    expect(s.actions.filter((x) => x.startsWith("walk") || x.startsWith("dig"))).toEqual([
+      dig(upper),
+    ]);
+    expect(s.probes).toEqual([]);
+    expect(s.recovered.size).toBe(3);
+    expect(s.terrain.has(key(east))).toBe(true);
+  },
+);
+
+it.each([
+  ["denied", "你取消了"],
+  ["timeout", "45 秒"],
+  ["changed", "失效"],
+  ["unavailable", "未能发出"],
+] as const)("explains %s and preserves the uncut base", async (decision, expected) => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    landingSample: "behind",
+    change: () => {},
+  });
+  expect(await s.run(async () => decision)).toBe(false);
+  expect(s.reason()).toContain(expected);
+  expect(s.reason()).toContain("6 根未拆");
+  expect(s.actions).toEqual([dig(upper)]);
+  expect(s.probes).toEqual([]);
+});
+
+it.each(["early", "late", "missing"] as const)(
+  "turns back at the actual pickup and waits for the matching inventory update (%s)",
+  async (timing) => {
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      landingSample: "behind",
+      collectAtCorner: timing,
+      change: () => {},
+    });
+    expect(await s.run(async () => "allowed")).toBe(timing !== "missing");
+    expect(s.probes).toHaveLength(8);
+    if (timing === "missing") {
+      expect(s.actions).toEqual([...outward, "pickup 804"]);
+      expect(s.terrain.has(key(east))).toBe(true);
+      expect(s.reason()).toContain("背包");
+    } else {
+      expect(s.actions).toEqual([...roundTrip, ...cuts.slice(1).map(dig)]);
+      expect(s.state().travel).toBe(4);
+      expect(s.recovered.size).toBe(10);
+    }
+  },
+);
+
+it.each(["missing", "cancel", "approve"] as const)(
+  "keeps the recovery grant separate from the live owner decision (%s)",
+  async (choice) => {
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      landingSample: "behind",
+      change: () => {},
+    });
+    const consent = new LoggingConsent();
+    const controller = new AbortController();
+    const ask = vi.fn(async (_at: Vec3, current: () => boolean) => {
+      const result = consent.askDetour(controller.signal, current, async () => {});
+      await Promise.resolve();
+      expect(consent.answer("同意拆掩体", "game")).toBe(false);
+      expect(consent.answer("同意绕行拾取", "desktop")).toBe(false);
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(consent.answer(choice === "cancel" ? "取消" : "同意绕行拾取", "game")).toBe(true);
+      return result;
+    });
+    const reply = await s.runNight(choice === "missing" ? undefined : ask);
+    expect(ask).toHaveBeenCalledTimes(choice === "missing" ? 0 : 1);
+    if (choice === "approve") {
+      expect(reply).toContain("核实收回 10 根");
+      expect(s.recovered.size).toBe(10);
+    } else {
+      expect(reply).toContain(choice === "cancel" ? "你取消了" : "未授权");
+      expect(s.actions).toEqual([dig(upper)]);
+    }
+    expect(consent.waiting).toBe(false);
+  },
+);
+
+it("asks about the drop cell even when the corner is within pickup range", async () => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    landingSample: "behind",
+    nearCorner: true,
+    collectAtCorner: "early",
+    change: () => {},
+  });
+  const ask = vi.fn(async (_at: Vec3) => "allowed" as const);
+  expect(await s.run(ask)).toBe(true);
+  expect(ask.mock.calls[0]?.[0]).toEqual({ ...east, x: east.x + 1 });
+  expect(s.actions).toEqual([...roundTrip, ...cuts.slice(1).map(dig)]);
+});
+it.each(["before", "during"])(
+  "does not start a return trip with only a few seconds left (%s)",
+  async (when) => {
+    let elapsed = when === "before" ? 87000 : 14000;
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      landingSample: "behind",
+      elapsed: () => elapsed,
+      change: () => {},
+    });
+    const ask = vi.fn(async () => {
+      elapsed = 87000;
+      return "allowed" as const;
+    });
+    expect(await s.run(ask)).toBe(false);
+    expect(ask).toHaveBeenCalledTimes(when === "before" ? 0 : 1);
+    expect(s.actions).toEqual([dig(upper)]);
+    expect(s.reason()).toContain("时间");
+  },
+);
 it("collects the upper log via the south opening and retraces both steps before cutting the east base", async () => {
   const s = scenario();
   expect(await s.run()).toBe(true);

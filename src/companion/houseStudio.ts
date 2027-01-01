@@ -12,7 +12,7 @@ import { prepareHouseTimber, type TimberApproval } from "./houseTimber.js";
 import { HouseWoodTools } from "./houseWoodTools.js";
 import { HouseShelter } from "./houseShelter.js";
 import { HouseNight } from "./houseNight.js";
-import type { WorkshopSite } from "./loggingConsent.js";
+import type { DetourRequest, WorkshopSite } from "./loggingConsent.js";
 import { timberRadius } from "./houseMaterials.js";
 import { findHouseReferences, type HouseReference } from "./houseReferences.js";
 import { locateHouseMarker, type HouseMarker } from "./houseMarker.js";
@@ -759,12 +759,40 @@ export class HouseStudio {
           return permitted();
         };
       }
+      const detour = approval?.askDetour;
+      const requestDetour: DetourRequest | undefined =
+        detour && workshop
+          ? async (at, witness) => {
+              const current = () =>
+                live() &&
+                !signal.aborted &&
+                ctx.taskController.isLeaseLive(ctx.taskLease) &&
+                witness();
+              if (!current()) return "changed";
+              d.view.note =
+                location +
+                workshop.night.location +
+                "本次绕行拾取目标格（" +
+                [at.x, at.y, at.z].join("，") +
+                "）。只取这 1 根原木，沿原路返回。请在游戏聊天里单独确认。";
+              await this.write(d.view);
+              if (!current()) return "changed";
+              const result = await detour(signal, current);
+              if (result !== "allowed") return result;
+              if (!current()) return "changed";
+              d.view.note =
+                location + workshop.night.location + "已同意本次拾取，正在复核原木和往返路线。";
+              await this.write(d.view);
+              return current() ? "allowed" : "changed";
+            }
+          : undefined;
       const reason =
         camp && workshop && workshop.ask
           ? await workshop.night.execute(
               { ...ctx, signal, isCurrent: live },
               d.origin,
               workshop.ask,
+              requestDetour,
             )
           : d.timber && approval
             ? await prepareHouseTimber(

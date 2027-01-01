@@ -23,6 +23,7 @@ export interface TimberApproval {
     requestedLogs?: number;
     expectedStock?: { logs: number; planks: number; built: number };
   };
+  askDetour?: (signal: AbortSignal, current: () => boolean) => Promise<CutDecision>;
   askWorkshop?: (
     kind: WorkshopSite,
     at: Vec3,
