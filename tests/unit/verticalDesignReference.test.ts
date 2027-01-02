@@ -166,6 +166,7 @@ it.each(["zh-CN", "en"] as const)(
         ? /new green block.*on top of.*first green block\?$/u
         : /新的绿色方块.*第一块绿色方块.*正上方吗？$/u,
     );
+    if (language === "zh-CN") expect(result.question).toMatch(/绿色方块.*哪一块.*上方/u);
     expect(result.question).not.toMatch(/已经|我刚|你刚|视角|placed|perspective/iu);
   },
 );

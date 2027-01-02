@@ -4866,7 +4866,7 @@ function supportFollowUp(
     if (other?.en === piece.en)
       return en
         ? `In the design, should the new ${piece.en} block go directly on top of the one compared with the first ${piece.en} block?`
-        : `方案里，新的${piece.zh}方块是放在刚才与第一块${piece.zh}方块作比较的那块正上方吗？`;
+        : `方案里，新的${piece.zh}方块要放在哪一块上方？是刚才和第一块${piece.zh}方块作比较的那块正上方吗？`;
   }
   const base = singleDesignBlock(prior);
   if (
