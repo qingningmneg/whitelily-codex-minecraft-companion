@@ -3752,6 +3752,69 @@ describe("MineflayerAdapter", () => {
     });
   });
 
+  it.each([
+    "before",
+    "after",
+    "other player",
+    "custom",
+    "stack",
+    "duplicate",
+    "stale",
+    "distant",
+    "different world",
+    "log",
+  ] as const)("separates the bench receipt from an incidental stick (%s)", async (mode) => {
+    const bot = new FakeBot();
+    createBot.mockReturnValue(bot);
+    const adapter = createOwnedAdapter(config());
+    const connecting = adapter.connect();
+    await flush();
+    bot.emit("spawn");
+    await connecting;
+    const item = (id: number, name: string, x: number) => ({
+      id,
+      type: "other",
+      name: "item",
+      isValid: true,
+      position: new Vec3(x, 64, 0.5),
+      getDroppedItem: () => ({
+        name,
+        count: name === "stick" && mode === "stack" ? 2 : 1,
+        metadata: 0,
+        nbt: null,
+        components: [],
+        removedComponents: [],
+        componentMap: new Map(),
+        customName: name === "stick" && mode === "custom" ? "renamed" : undefined,
+      }),
+    });
+    const name = mode === "log" ? "oak_log" : "crafting_table";
+    const drop = adapter.watchLogDrop({ x: 1, y: 64, z: 0 }, name);
+    const bench = item(21, name, 1.5);
+    const stick = item(20, "stick", mode === "distant" ? 15.2 : 0.4);
+    bot.entities[20] = mode === "stale" ? { ...stick } : stick;
+    bot.entities[21] = bench;
+    bot.emit("entitySpawn", stick);
+    bot.emit("entitySpawn", bench);
+    drop.removed();
+    const collect = () =>
+      bot.emit("playerCollect", mode === "other player" ? {} : bot.entity, stick);
+    if (mode !== "after") collect();
+    if (mode === "duplicate") collect();
+    expect(drop.collectedId()).toBeUndefined();
+    bot.emit("playerCollect", bot.entity, bench);
+    if (mode === "after") collect();
+    expect(drop.collectedId()).toBe(21);
+    if (mode === "different world") bot.game.dimension = "the_nether";
+    const conflict = ["custom", "stack", "duplicate", "stale", "distant"].includes(mode);
+    expect(drop.incidentalStickId?.()).toBe(
+      conflict ? null : mode === "before" || mode === "after" ? 20 : undefined,
+    );
+    drop.dispose();
+    expect(drop.incidentalStickId?.()).toBeUndefined();
+    expect(bot.listenerCount("playerCollect")).toBe(0);
+  });
+
   it("accepts a playerCollect pickup once the inventory reflects it", async () => {
     vi.useFakeTimers();
     const bot = new FakeBot();

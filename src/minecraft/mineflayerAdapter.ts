@@ -3539,8 +3539,37 @@ export class MineflayerAdapter implements MinecraftPort {
         return false;
       }
     };
+    // A decaying leaf can drop a stick while the bench is being broken.
+    // Keep its receipt separate. It cannot become a cut witness or a target.
+    let stickId: number | undefined;
+    let stickConflict = false;
     const collect = (who: Bot["entity"], item: Bot["entity"]) => {
-      if (birth?.item !== item) return;
+      if (birth?.item !== item) {
+        if (name !== "crafting_table" || who !== bot.entity || !current() || !isDroppedItem(item))
+          return;
+        try {
+          const stack = item.getDroppedItem();
+          if (stack?.name !== "stick") return;
+          if (
+            stickId !== undefined ||
+            !Number.isSafeInteger(item.id) ||
+            item.id <= 0 ||
+            previous.has(String(item.id)) ||
+            bot.entities[item.id] !== item ||
+            !item.isValid ||
+            !item.position ||
+            !(distanceSquared(item.position, bot.entity.position) <= 9) ||
+            !alone() ||
+            stack.count !== 1 ||
+            !isPlainStack(stack)
+          ) {
+            stickConflict = true;
+          } else stickId = item.id;
+        } catch {
+          stickConflict = true;
+        }
+        return;
+      }
       if (who === bot.entity && verified(item.id)) collected = true;
       else ambiguous = true;
     };
@@ -3570,6 +3599,11 @@ export class MineflayerAdapter implements MinecraftPort {
       matches: (id: number) => !collected && verified(id),
       collected: (id: number) => current() && !ambiguous && collected && birth?.item.id === id,
       collectedId: () => (current() && !ambiguous && collected ? birth?.item.id : undefined),
+      incidentalStickId: () => {
+        if (!current() || name !== "crafting_table") return undefined;
+        if (stickConflict || (stickId !== undefined && stickId === birth?.item.id)) return null;
+        return stickId;
+      },
       liveDrop: () =>
         !collected && birth && verified(birth.item.id)
           ? { id: birth.item.id, position: toVec3(birth.item.position) }

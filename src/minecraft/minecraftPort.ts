@@ -243,6 +243,8 @@ export interface MinecraftPort {
     matches(id: number): boolean;
     collected(id: number): boolean;
     collectedId?(): number | undefined;
+    /** Passive bench pickup. Undefined when absent, null when the receipt is ambiguous. */
+    incidentalStickId?(): number | null | undefined;
     liveDrop?(): { id: number; position: Vec3 } | undefined;
     /** Detach across a grant. Reattach only to the exact same surviving entity. */
     suspend?(): boolean;

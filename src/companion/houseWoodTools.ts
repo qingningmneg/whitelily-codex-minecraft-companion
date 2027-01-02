@@ -390,10 +390,33 @@ export class HouseWoodTools {
       }
       expected.crafting_table = 1;
       const id = drop.collectedId?.();
+      requireSafe(monitor.state() === "removed", "拆台后原位置的方块状态发生了变化。");
       requireSafe(
-        match(after) && id !== undefined && drop.collected(id) && monitor.state() === "removed",
-        "没有同时核实工作台拾取和背包增量。",
+        id !== undefined && Number.isSafeInteger(id) && id > 0 && drop.collected(id),
+        "没有核实到刚拆下的工作台被我拾取的记录。",
       );
+      requireSafe(count(after, table) === 1, "有工作台拾取记录，但背包里的工作台数量不符。");
+      // Reconcile one incidental pickup only after the independently verified table
+      // return. It never pays for crafting or changes the authorization to move.
+      const stickId = drop.incidentalStickId?.();
+      requireSafe(stickId !== null, "已收回工作台，但木棍拾取记录有冲突，无法确认数量。");
+      if (stickId !== undefined) {
+        requireSafe(
+          Number.isSafeInteger(stickId) && stickId > 0 && stickId !== id,
+          "已收回工作台，但无法单独核实木棍的拾取记录。",
+        );
+        expected.stick = expected.stick! + 1;
+      }
+      const sticks = count(after, "stick");
+      requireSafe(
+        sticks === expected.stick,
+        "已收回工作台，但按制作和拾取记录应有 " +
+          expected.stick +
+          " 根木棍，背包里有 " +
+          sticks +
+          " 根。",
+      );
+      requireSafe(match(after), "已收回工作台，但原木、木板、木斧或木门的数量与制作记录不符。");
       const axes = mc.woodenAxeUses();
       requireSafe(
         axes.count === 5 && axes.remaining === 294 && axes.held === 58,
@@ -405,6 +428,7 @@ export class HouseWoodTools {
         point: at,
         stock: stock(after),
         id,
+        ...(stickId !== undefined ? { incidentalSticks: 1 } : {}),
         axes,
       });
       this.phase = "ready";
