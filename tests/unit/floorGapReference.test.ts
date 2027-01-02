@@ -5,6 +5,39 @@ const base = "Put one blue block above the first green step.";
 const next = "Add one blue block 1 tile away to the left of it.";
 const floor = "That block needs to be on the ground.";
 
+it("keeps the quoted offset separate from what the speaker means by away", () => {
+  const d = designDiscussion(next, [base])!;
+  const zh = d.referenceQuestion!(false);
+  const en = d.referenceQuestion!(true);
+  expect(zh).toMatch(/左侧 1 格.*紧挨.*空 1 格/u);
+  expect(en).toMatch(/1 block to the left.*touch.*gap/u);
+  expect(d.conflicts(en.replace("1 block", "2 blocks"))).toBe(true);
+});
+
+it("keeps both candidates for a bare pronoun unless the gap question established focus", () => {
+  const it = "It should be on the floor.";
+  const history = [base, next];
+  const both = floorAlternatives(it, history)!;
+  expect(both.question(false)).toMatch(/要贴地的是.*还是.*偏左 1 格/u);
+  expect(both.question(true)).toContain("or the one 1 block to the left");
+  const reply = floorAlternatives("Which one?", [...history, it], both.question(false))!;
+  expect(reply.explain(false)).toContain("还没确定哪块贴地");
+  const gap = designDiscussion(next, [base])!.referenceQuestion!;
+  for (const en of [true, false]) {
+    const focus = floorAlternatives(it, history, gap(en))!;
+    expect(focus.question(false)).toContain("第二块");
+    expect(focus.question(true)).toMatch(/second blue block.*\?$/u);
+    const follow = floorAlternatives("Which block?", [...history, it], focus.question(en))!;
+    expect(follow.explain(false)).toContain("空 1 格");
+  }
+  const unrelated = gap(true).replace("left", "right");
+  expect(floorAlternatives(it, history, unrelated)!.question(true)).not.toContain("second");
+  const wrong = floorAlternatives(floor, history)!.question(true).replace("left", "right");
+  expect(floorAlternatives("Which one?", [...history, floor], wrong)!.explain(true)).not.toContain(
+    "the second",
+  );
+});
+
 it("asks about displacement versus a gap without choosing either", () => {
   const plan = designDiscussion(next, [base])!;
   const zh = plan.referenceQuestion!(false);

@@ -68,6 +68,16 @@ it.each([
   expect(result.reply).not.toMatch(/已经|施工|我会/u);
 });
 
+it("unpacks a count-first row description without folding in the reference blocks", async () => {
+  const source = "Above the blue blocks you placed, make a row of 3 blue blocks.";
+  const previous = "按方案，在刚才提到的蓝色方块上方，做一个3个蓝色方块的行。";
+  const { result } = await speak({ kind: "clarify", question }, {}, previous, source);
+  expect(result.reply).toContain("蓝色方块上方");
+  expect(result.reply).toContain("3 个蓝色方块排成一排");
+  expect(result.reply).toContain("只算新增的这一排");
+  expect(result.reply).not.toMatch(/已放|施工|已经/u);
+});
+
 it("does not resolve a retrospective reference with a conflicting count", async () => {
   const source = "Below the blue blocks you just placed, add a row of 6 blue blocks.";
   const { result } = await speak({ kind: "clarify", question }, again, prior, source);

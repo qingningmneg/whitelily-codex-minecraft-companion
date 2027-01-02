@@ -165,6 +165,18 @@ function confirmedDesignLine(source: string, prior: string, en: boolean) {
   // Keep this a design explanation without confirming any world change.
   if (ref !== base && unit === "排" && (relation[1] === "下方" || relation[1] === "上方")) {
     const side = relation[1] === "下方" ? "below" : "above";
+    // Rephrase a literal "row of ... blocks" instead of repeating the
+    // awkward noun phrase the owner just asked us to explain.
+    if (!en && line.endsWith("的行"))
+      return (
+        "刚才提到的" +
+        anchor.zh +
+        "方块是参照。在这些" +
+        place +
+        "，" +
+        blocks.zh +
+        "排成一排，数量只算新增的这一排。"
+      );
     return en
       ? `In the design, the ${anchor.en} blocks are the reference. The ${blocks.en} form a separate row ${side} them.`
       : `设计里，刚才提到的${anchor.zh}方块是参照。这 ${blocks.zh}在它们${relation[1]}另排成一排，只算新增的这一排。`;

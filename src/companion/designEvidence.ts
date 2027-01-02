@@ -599,7 +599,12 @@ function pairedStack(message: string, owners: readonly string[]) {
       : "the other " + name + " block";
     const countZh =
       "[零一二两三四五六七八九十百\\d]+\\s*(?:个|块|枚)?\\s*" + colours[edit[2]] + "色?方块";
-    const refZh = (directed ? supportZh : "另(?:外)?一(?:块|个)" + target) + "(?:的)?上(?:方|面)?";
+    // "The other" is a valid restatement of the owner's correction. When
+    // asking about a pair relative to a third block, name the side as well.
+    const otherZh = "另(?:外)?一(?:块|个)" + target;
+    const refZh =
+      (directed ? "(?:" + supportZh + "|" + otherZh + ")" : otherZh) + "(?:的)?上(?:方|面)?";
+    const otherEn = "the other " + name + " block";
     const zhRelation = new RegExp(
       "^(?:(?:在)?方案里[，,]?)?(?:你是想|是要|是想|是)?(?:在方案里)?" +
         "(?:(?:改成|改为|改)?在?" +
@@ -618,7 +623,7 @@ function pairedStack(message: string, owners: readonly string[]) {
         "(?:[a-z]+|\\d+) " +
         edit[2] +
         " blocks? (?:above|on top of) " +
-        supportEn +
+        (directed ? "(?:" + supportEn + "|" + otherEn + ")" : otherEn) +
         "[.?]?$",
       "iu",
     );
@@ -635,6 +640,14 @@ function pairedStack(message: string, owners: readonly string[]) {
           : "是要改在" + supportZh + "上方再加" + added.zh + "吗？",
       conflicts(line: string) {
         const text = line.trim().replace(/\s+/gu, " ");
+        if (
+          directed &&
+          landmark &&
+          /[?？]$|吗[。.]?$|^do you mean\b/iu.test(text) &&
+          !text.replaceAll(" ", "").includes(supportZh) &&
+          !text.toLowerCase().includes(supportEn)
+        )
+          return true;
         return (
           !added.preserved(text) ||
           (!zhRelation.test(text.replaceAll(" ", "")) && !enRelation.test(text))
@@ -3073,20 +3086,20 @@ function adjacentBlockQuestion(
     if (placement.askGap)
       return (en: boolean) =>
         en
-          ? "For " +
+          ? "When you say " +
             subject.en +
-            " to the " +
-            placement.side +
+            " " +
+            distance +
             " of the previous " +
             block +
             ", should they touch or have a one-block gap?"
-          : "按方案，再放的 " +
+          : "你说再放的 " +
             subject.zh +
             "在刚才那块" +
             name +
             "的" +
-            placement.dir +
-            "侧，是紧挨着，还是中间空 1 格？";
+            offset +
+            "，是紧挨着，还是中间空 1 格？";
     return (en: boolean) =>
       en
         ? "In the design, should " +
@@ -3147,19 +3160,27 @@ export function floorAlternatives(
     relative.block.en !== "1 " + ref.phrase
   )
     return;
+  // A bare "it" doesn't pick a member of the pair. Re-open the more
+  // specific question only when the previous turn actually proposed it.
+  const secondQuestion = (en: boolean) =>
+    en
+      ? "Should the second " +
+        ref.phrase +
+        " sit on the floor, to the " +
+        relative.side +
+        " of the one " +
+        label +
+        "?"
+      : "你是说第二块" + name + "要贴地，放在" + location + "那块的" + relative.dir + "侧吗？";
+  const proposed = followUp ? secondQuestion : adjacentBlockQuestion(next, first, relative);
+  const focused =
+    relative.askGap &&
+    ((!followUp && /^that (?:one|block)\b/iu.test(constraint.trim())) ||
+      (proposed && [proposed(false), proposed(true)].includes(previousQuestion ?? "")));
   return {
     followUp,
     question(en: boolean) {
-      if (relative.askGap)
-        return en
-          ? "Should the second " +
-              ref.phrase +
-              " sit on the floor, to the " +
-              relative.side +
-              " of the one " +
-              label +
-              "?"
-          : "你是说第二块" + name + "要贴地，放在" + location + "那块的" + relative.dir + "侧吗？";
+      if (focused) return secondQuestion(en);
       return en
         ? "Which " +
             ref.phrase +
@@ -3177,7 +3198,7 @@ export function floorAlternatives(
             "的那块？";
     },
     explain(en: boolean) {
-      if (relative.askGap)
+      if (focused)
         return en
           ? "I meant the second " +
               ref.phrase +
