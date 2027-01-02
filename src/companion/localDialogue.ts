@@ -9270,10 +9270,9 @@ function englishFollowUp(
                 !asking &&
                 /方案|设计|对照|核对|检查/u.test(text)),
           );
-        // A chat draft can be rewritten as a question. Resolve neither branch
-        // of an open edit just because the owner asks about symmetry.
+        // A rejected layout supplies no evidence. The owner's own words may
+        // still establish an unresolved choice before a second draft drifts.
         if (
-          !rejectedLayout &&
           !proposalText &&
           freeConversation &&
           recent.at(-2)?.role === "owner" &&
@@ -9282,6 +9281,7 @@ function englishFollowUp(
           // Keep a complete, grounded choice, including a named landmark.
           // "Here or on the other side" alone is only a choice of location.
           if (
+            !rejectedLayout &&
             question &&
             /还是|或者|\bor\b/iu.test(original) &&
             /加|增|添|\badd(?:ing)?\b/iu.test(original) &&

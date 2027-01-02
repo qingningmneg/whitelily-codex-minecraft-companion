@@ -498,6 +498,33 @@ it.each([
   },
 );
 
+it("keeps both owner choices when a layout draft is revised into a direction question", async () => {
+  const turns = [
+    uncertainEdit[0]!,
+    ["Toward me?", "朝您这边吗？"],
+    uncertainEdit[1]!,
+    ["Yes, toward you.", "蓝色方块是朝您这边还是朝我这边？"],
+  ];
+  const { result } = await checkPosition(
+    uncertainEdit[2]![0]!,
+    turns,
+    {
+      subject: "蓝色方块",
+      description: "设计里，从短边上刚才提过的位置向外延伸 1 个蓝色方块，更靠近塔。",
+    },
+    [
+      {
+        kind: "clarify",
+        basis: "owner",
+        topic: "向塔再加一个蓝色方块。",
+        reply: "方案里的蓝色方块是朝您这边延伸吗？",
+      },
+    ],
+  );
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/加.*蓝色方块.*还是.*原块.*一格/u);
+});
+
 it("keeps an edit open after a direction question and through a mirror request", async () => {
   const turns = [
     uncertainEdit[0]!,
