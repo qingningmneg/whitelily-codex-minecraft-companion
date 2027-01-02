@@ -2430,6 +2430,25 @@ const spaceSubjects = new Map([
   ["house", ["房子", "房屋"]],
 ]);
 
+const editLandmarks = [...spaceSubjects]
+  .flatMap(([name, aliases]) => aliases.map((noun) => ({ name, noun })))
+  .sort((a, b) => b.noun.length - a.noun.length);
+
+// A draft may omit the landmark, but cannot substitute a different one.
+function changesEditLandmark(target: string | undefined, draft: string) {
+  if (!target) return false;
+  const english = /\b(?:nearer to|closer to|towards?) (?:the )?([a-z]+)\b/iu.exec(draft);
+  if (english && english[1]!.toLowerCase() !== target) return true;
+  // Match 拱门 as one landmark before looking for 门 on its own.
+  let line = draft;
+  for (const { name, noun } of editLandmarks) {
+    if (!line.includes(noun)) continue;
+    if (name !== target) return true;
+    line = line.replaceAll(noun, "");
+  }
+  return false;
+}
+
 // Recover a question mislabeled as chat only when the owner's previous
 // comparison names a single object. A question can ask which part needs
 // space, but cannot introduce a measurement, observation or proposed action.
@@ -9257,15 +9276,8 @@ function englishFollowUp(
           !rejectedLayout &&
           !proposalText &&
           freeConversation &&
-          discussion?.mirroredAdjustment &&
           recent.at(-2)?.role === "owner" &&
-          lastQuestion &&
-          // The assistant may have asked about only one interpretation.
-          // Use that question to check continuity, never as the source of an edit.
-          /方块|原块|\b(?:blocks?|original)\b/iu.test(lastQuestion) &&
-          /加|增|添|挪|移动|移近|\b(?:add(?:ing)?|mov(?:e|ing)|shift(?:ing)?)\b/iu.test(
-            lastQuestion,
-          )
+          discussion?.continuesAdjustment?.(lastQuestion)
         ) {
           // Keep a complete, grounded choice, including a named landmark.
           // "Here or on the other side" alone is only a choice of location.
@@ -9275,7 +9287,11 @@ function englishFollowUp(
             /加|增|添|\badd(?:ing)?\b/iu.test(original) &&
             /挪|移动|移近|\b(?:mov(?:e|ing)|shift(?:ing)?)\b/iu.test(original) &&
             /原块|原来|原有|\boriginal\b/iu.test(original) &&
-            sameDesignColours(lastQuestion, original) &&
+            !changesEditLandmark(discussion.adjustmentLandmark, original) &&
+            // The pending edit already checks any explicit colour in acceptable().
+            !/(?:不|别|无需|不要)(?:再|要)?(?:加|增|添|挪|移动|移近)|\b(?:not|never|don't)\s+(?:add|mov|shift)/iu.test(
+              original,
+            ) &&
             acceptable(original)
           )
             return encode(original);

@@ -498,6 +498,59 @@ it.each([
   },
 );
 
+it("keeps an edit open after a direction question and through a mirror request", async () => {
+  const turns = [
+    uncertainEdit[0]!,
+    ["Toward me?", "朝您这边吗？"],
+    uncertainEdit[1]!,
+    ["Yes, toward you.", "蓝色方块是朝您这边还是朝我这边？"],
+  ];
+  const change = uncertainEdit[2]![0]!;
+  const direction = "蓝色方块是朝您这边延伸吗？";
+  const { result } = await checkPosition(change, turns, { question: direction });
+  expect(result.question).toMatch(/加.*蓝色方块.*还是.*原块.*一格/u);
+  for (const prior of [direction, result.question]) {
+    const follow = await checkPosition(mirror, [...turns, [change, prior]], {
+      question: "另一侧也放一个蓝色方块吗？",
+    });
+    expect(follow.result.question).toMatch(/另一侧.*建议.*对称。.*蓝色方块.*还是.*原块.*一格/u);
+  }
+});
+
+it.each(["红色方块朝我吗？", "红色方块朝我移动吗？", "再加红色方块吗？"])(
+  "does not carry a question about another colour into a mirror edit %s",
+  async (prior) => {
+    const turns = [...uncertainEdit.slice(0, 2), [uncertainEdit[2]![0]!, prior]];
+    const { result } = await checkPosition(mirror, turns, { question: "另一侧也这样处理吗？" });
+    expect(result.question ?? result.reply).not.toContain("把原块挪近一格");
+  },
+);
+
+it("keeps the landmark in complete edit questions which omit the known colour", async () => {
+  const change = uncertainEdit[2]![0]!;
+  const turns = uncertainEdit.slice(0, 2);
+  const question = "是再加一个方块，还是把原块向塔挪近一格？";
+  const first = await checkPosition(change, turns, { question });
+  expect(first.result.question).toBe(question);
+  const next = await checkPosition(mirror, [...turns, [change, "把原来的方块移近一格吗？"]], {
+    question: "另一侧" + question,
+  });
+  expect(next.result.question).toBe("另一侧" + question);
+});
+
+it.each([
+  "要再加蓝色方块，还是不移动原块？",
+  "要再加红色方块，还是移动原块？",
+  "是再加一个蓝色方块，还是把原块向桥挪近一格？",
+  "Do you mean adding a blue block or moving the original closer to the bridge?",
+])("replaces a misleading edit choice %s", async (question) => {
+  const { result } = await checkPosition(uncertainEdit[2]![0]!, uncertainEdit.slice(0, 2), {
+    question,
+  });
+  expect(result.question).not.toBe(question);
+  expect(result.question).toMatch(/加.*蓝色方块.*还是.*原块.*一格/u);
+});
+
 const upright = [
   ["Place a pink block by the orange wall.", "粉色方块在橙色墙旁。"],
   ["Add two more pink blocks on top of it.", "两个粉色方块在原有方块上方吗？"],

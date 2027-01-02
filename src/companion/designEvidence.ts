@@ -4362,6 +4362,17 @@ function pendingAdjustment(message: string, history: readonly string[]) {
     };
     return {
       mirror,
+      target,
+      continuesAfter(prior: string | undefined) {
+        // The owner's first edit is ambiguous on its own. For a mirror request,
+        // make sure the last question was still about this block.
+        if (!mirror) return true;
+        if (!prior || !/方块|原块|\b(?:blocks?|original)\b/iu.test(prior)) return false;
+        const samePiece = sameDesignColours(piece.en, prior);
+        if (/加|增|添|挪|移动|移近|\b(?:add(?:ing)?|mov(?:e|ing)|shift(?:ing)?)\b/iu.test(prior))
+          return samePiece || sameDesignColours("", prior);
+        return samePiece && /(?:朝|向)(?:您|你|我)|\btowards? (?:me|you)\b/iu.test(prior);
+      },
       note:
         "方案中的" +
         piece.zh +
@@ -5804,6 +5815,8 @@ export function designDiscussion(
     notes,
     offset,
     // The owner history establishes both operations, never the previous draft.
+    continuesAdjustment: pending?.continuesAfter,
+    adjustmentLandmark: pending?.target,
     mirroredAdjustment: pending?.mirror === true,
     floorQuestion: floor?.question,
     connectionFollowUp: !!followUp,
