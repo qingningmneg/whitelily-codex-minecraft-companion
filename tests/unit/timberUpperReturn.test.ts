@@ -72,6 +72,9 @@ type StopFixture = {
   inReach?: boolean;
   postEdge?: Vec3;
   collectOnFourth?: "same" | "other";
+  centreLag?: number;
+  revokeOnSync?: boolean;
+  afterReceipt?: (w: WorldSnapshot) => void;
 };
 function scenario(
   fault?: Fault,
@@ -170,17 +173,22 @@ function scenario(
   let during = false;
   const minecraft = {
     snapshot: async () => {
-      if (lag > 0 && --lag === 0) stock++;
+      if (lag > 0 && --lag === 0) {
+        stock++;
+        if (stop?.revokeOnSync) receipt = undefined;
+      }
       if (loose) observations++;
       if (loose && observations === 4 && stop?.collectOnFourth) {
         loose = false;
-        stock++;
+        if (stop.centreLag) lag = stop.centreLag;
+        else stock++;
         receipt = stop.collectOnFourth === "same" ? 804 : 805;
         actions.push("pickup " + receipt);
       }
       if (fault === "stock drift" && probes.length && loose) stock--;
       const w = snapshot();
       if (loose && stop) stop.change(w);
+      if (stop?.centreLag && observations === 4) stop.afterReceipt?.(w);
       return w;
     },
     campSafetySnapshot: () => {
@@ -953,3 +961,48 @@ it("does not blame the travel budget for a route the permit never allowed", asyn
   expect(s.reason()).not.toContain("最后见于");
   expect(s.pickups).toEqual([{ status: "stopped", reason: "column" }]);
 });
+
+it.each([
+  ["next update", 1, true],
+  ["last shared check", 2, true],
+  ["too late", 3, false],
+  ["wrong id", 1, false],
+  ["rain", 1, false],
+  ["extra log", 1, false],
+  ["other item", 1, false],
+  ["revoked", 1, false],
+  ["deadline", 1, false],
+] as const)(
+  "rechecks a witnessed centre pickup within the original allowance (%s)",
+  async (mode, centreLag, expected) => {
+    let snapshots = 0;
+    const s = scenario(undefined, "flat", {
+      columnOnly: true,
+      inReach: true,
+      collectOnFourth: mode === "wrong id" ? "other" : "same",
+      centreLag,
+      revokeOnSync: mode === "revoked",
+      change: () => {},
+      afterReceipt(w) {
+        if (++snapshots !== 2) return;
+        if (mode === "rain") w.weather = "rain";
+        if (mode === "deadline") w.timeOfDay = 6500;
+        if (mode === "extra log") w.inventorySummary[0]!.count++;
+        if (mode === "other item")
+          w.nearbyEntities!.push({ id: 908, kind: "item", position: center(c) });
+      },
+    });
+    expect(await s.run()).toBe(expected);
+    expect(s.probes).toEqual([]);
+    expect(s.state().travel).toBe(0);
+    expect(s.recovered.has(804)).toBe(expected);
+    if (expected) {
+      expect(s.actions).toEqual([dig(upper), "pickup 804", ...cuts.slice(1).map(dig)]);
+      expect(s.state().stock).toBe(112);
+    } else {
+      expect(s.terrain.has(key(east))).toBe(true);
+      expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
+      expect(snapshots).toBe(mode === "wrong id" ? 1 : mode === "too late" ? 3 : 2);
+    }
+  },
+);

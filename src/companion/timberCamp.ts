@@ -1548,6 +1548,17 @@ export class TimberCamp {
           if (previous || landing) return !!(previous && landing && sameCell(previous, landing));
           return top || ground;
         };
+        const aloneAtCentre = (s: WorldSnapshot) =>
+          s.nearbyEntities &&
+          !s.nearbyEntities.some(
+            (e) =>
+              e.id !== id &&
+              e.id !== mc.currentBotEntityId?.() &&
+              (e.kind === "item" || e.kind === "player") &&
+              horizontal(s.botPosition, e.position) < 2 &&
+              Math.abs(e.position.y - s.botPosition.y) < 2.5,
+          );
+        let awaitingStock = false;
         // On a bank the first sample may still be sliding. Re-sample only
         // the same single grounded item, sharing the existing per-grant cap.
         for (;;) {
@@ -1559,11 +1570,33 @@ export class TimberCamp {
           await sleep(275, undefined, { signal });
           w = await observe();
           guard(ok() && centred() && intact(), "核对上层原木时站位或掩体已变");
+          // playerCollect can precede the inventory packet. After that receipt,
+          // wait only for the same log at the centre, using the shared checks.
+          if (awaitingStock) guard(aloneAtCentre(w), "原位核对拾取时周围出现其他物品或玩家");
           if (received(w)) {
             finishColumn();
             return;
           }
           const drop = watch.liveDrop?.();
+          if (
+            this.pickupScope === "cleared-column" &&
+            !drop &&
+            watch.collectedId?.() === id &&
+            watch.collected(id)
+          ) {
+            const spare = tasks.budgetSnapshot();
+            guard(
+              stock(w) === wanted - 1 &&
+                aloneAtCentre(w) &&
+                settlingChecks > 0 &&
+                spare.toolCalls + 1 <= spare.limits.maxToolCalls &&
+                recoveryFits(w.timeOfDay + 6, this.installed.size, false),
+              "未能核实上层原木的原始拾取凭据和背包增量，保留下层",
+            );
+            awaitingStock = true;
+            continue;
+          }
+          guard(!awaitingStock, "上层原木的拾取凭据发生变化，保留下层");
           if (!drop || !same(w, false) || !(gap(at, center(side)) <= 1.75)) {
             if (
               drop &&
@@ -1615,15 +1648,7 @@ export class TimberCamp {
             Math.abs(at.z - feet.z) < 1.425 &&
             at.y >= feet.y - 0.05 &&
             at.y <= feet.y + 1.05 &&
-            w.nearbyEntities &&
-            !w.nearbyEntities.some(
-              (e) =>
-                e.id !== id &&
-                e.id !== mc.currentBotEntityId?.() &&
-                (e.kind === "item" || e.kind === "player") &&
-                horizontal(feet, e.position) < 2 &&
-                Math.abs(e.position.y - feet.y) < 2.5,
-            ) &&
+            aloneAtCentre(w) &&
             recoveryFits(w.timeOfDay + 6, this.installed.size, false)
           ) {
             const remaining = tasks.budgetSnapshot();
