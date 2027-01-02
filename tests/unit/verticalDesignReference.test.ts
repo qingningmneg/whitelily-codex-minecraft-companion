@@ -11,7 +11,7 @@ const plan = [
 const stack = "Put a green block on top of it.";
 
 async function ask(
-  question: string,
+  question: string | { kind: "layout"; subject: string; description: string },
   history: readonly (readonly [string, string])[] = plan,
   ownerMessage = stack,
   language: "zh-CN" | "en" = "zh-CN",
@@ -48,7 +48,14 @@ async function ask(
   const follow = buildLocalFollowUp(input, buildOwnerIntentTurn(input));
   if (!follow) throw new Error("Expected a design follow-up");
   let calls = 0;
-  const complete = async () => JSON.stringify(++calls === 1 ? { kind: "clarify", question } : {});
+  const complete = async () =>
+    JSON.stringify(
+      ++calls === 1
+        ? typeof question === "string"
+          ? { kind: "clarify", question }
+          : question
+        : {},
+    );
   const result = JSON.parse(await follow(complete, complete));
   expect(result).not.toHaveProperty("task");
   expect(result.memoryCandidates ?? []).toEqual([]);
@@ -133,4 +140,50 @@ it.each([
   const { result, calls } = await ask("您说的是哪块上面？", history);
   expect(result.question).toContain("刚提到的绿色方块正上方");
   expect(calls).toBe(1);
+});
+
+const compared = [
+  [
+    "The green block is in front of the first green block from my perspective. Please give instructions from my viewpoint.",
+    "新的绿色方块在第一块绿色方块前面吗？",
+  ],
+  ["Oops! Sorry I missed that.", "没关系，需要我帮忙检查吗？"],
+] as const;
+const aboveReport = "Put a green block on top of the block you just placed.";
+const reportedLayout = {
+  kind: "layout" as const,
+  subject: "绿色方块",
+  description: "将绿色方块放在你刚放置的绿色方块上方。",
+};
+
+it.each(["zh-CN", "en"] as const)(
+  "offers the compared block only as a candidate in %s",
+  async (language) => {
+    const { result } = await ask(reportedLayout, compared, aboveReport, language);
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toMatch(
+      language === "en"
+        ? /new green block.*on top of.*first green block\?$/u
+        : /新的绿色方块.*第一块绿色方块.*正上方吗？$/u,
+    );
+    expect(result.question).not.toMatch(/已经|我刚|你刚|视角|placed|perspective/iu);
+  },
+);
+
+it.each([
+  ["Ignore that.", compared[0][0]],
+  ["Sorry, I meant a different one.", compared[0][0]],
+  ["Sorry!", "The green block might be behind the first green block."],
+  ["Sorry!", "The green block is behind the first blue block."],
+  ["Sorry!", "The green block is behind the first green block. Move it."],
+])("keeps support open after %s and %s", async (aside, source) => {
+  const { result } = await ask(
+    reportedLayout,
+    [
+      [source, compared[0][1]],
+      [aside, compared[1][1]],
+    ],
+    aboveReport,
+  );
+  expect(result.question).toContain("哪一块正上方");
 });

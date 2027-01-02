@@ -1066,12 +1066,28 @@ function conflictingDirection(source: string, recent: readonly RecentDialogueLin
   const outward = outwardAtOffset(detail.text, exchange.slice(0, -4), en);
   if (!outward) return;
   const { edge, piece } = outward;
-  if (en) {
-    const choice = owner ? "you or toward me" : "me or toward you";
-    return `From the ${edge}, should the ${piece.en} extend toward ${choice}?`;
+  // A question explicitly framed inside the plan allows a relative description.
+  // The account alone cannot identify either participant in that exchange.
+  if (
+    shift &&
+    target === "you" &&
+    /^(?:but )?yes\b/iu.test(source.trim()) &&
+    !/[?？]|吗|是指/u.test(answer.text) &&
+    /^(?:(?:设计|方案)里，是(?:从参照方块)?朝[您你]这边延伸吗？|in the (?:design|plan), should it extend (?:from the reference block )?towards? you\?)$/iu.test(
+      question.text.trim(),
+    )
+  ) {
+    const reply = en
+      ? `In the design, ${piece.en} extends outward from the ${edge} toward the person being addressed.`
+      : `方案里，从${edge}向外伸出的 ${piece.zh}朝着这句话里“你”所在的那一侧。`;
+    return { kind: "chat" as const, reply };
   }
-  const choice = owner ? "您这边还是朝我这边" : "我这边还是朝您这边";
-  return `从${edge}向外伸出的${piece.zh}，是朝${choice}？`;
+  const choice = owner ? "you or toward me" : "me or toward you";
+  const side = owner ? "您这边还是朝我这边" : "我这边还是朝您这边";
+  const prompt = en
+    ? `From the ${edge}, should the ${piece.en} extend toward ${choice}?`
+    : `从${edge}向外伸出的${piece.zh}，是朝${side}？`;
+  return { kind: "clarify" as const, question: prompt };
 }
 
 // "Closer" is a change from a previous position, never the remaining gap.
@@ -4729,6 +4745,7 @@ function supportFollowUp(
   question: string,
   fromOwner: boolean,
   en: boolean,
+  twoTurns: boolean,
 ) {
   const prior = history.at(-1)?.trim();
   if (!prior || !canQuote(prior) || !canQuote(question, "companion")) return;
@@ -4776,6 +4793,26 @@ function supportFollowUp(
           "方块还是" +
           second.zh +
           "方块？";
+  }
+  // A brief apology can interrupt a comparison. Offer the other block
+  // without adopting anyone's viewpoint or claiming a placement.
+  const comparison = history.at(-2);
+  if (
+    twoTurns &&
+    comparison &&
+    canQuote(comparison) &&
+    /^(?:(?:oh|oops)[!, ]+)?(?:i['’]m )?(?:so )?sorry(?:[!, ]+i (?:missed|didn['’]t see) (?:it|that))?[!., :()]*$/iu.test(
+      prior,
+    ) &&
+    /^on top of the (?:one|block) you just (?:placed|put down|put)$/u.test(
+      singleDesignBlock(message)?.relation ?? "",
+    )
+  ) {
+    const other = frameRelation(comparison, undefined, en, "")?.comparedWithFirst;
+    if (other?.en === piece.en)
+      return en
+        ? `In the design, should the new ${piece.en} block go directly on top of the one compared with the first ${piece.en} block?`
+        : `方案里，新的${piece.zh}方块是放在刚才与第一块${piece.zh}方块作比较的那块正上方吗？`;
   }
   const base = singleDesignBlock(prior);
   if (
@@ -5306,6 +5343,7 @@ function frameRelation(input: string, revision: string | undefined, en: boolean,
   const compact = (s: string) => s.replaceAll("色方块", "方块");
   return {
     behind,
+    comparedWithFirst: ordinal === 1 && subject.en === anchor.en ? subject : undefined,
     originalBehind: m[2] === "behind",
     existing:
       !revision && !ordinal && text.startsWith("there is already ")
@@ -5746,16 +5784,16 @@ function englishFollowUp(
     if (!sentence || sentence === prior) return false;
     return normalize(candidate) === sentence;
   };
-  // A compliment after an explanation is not a request to say it again.
-  // Compare complete descriptions, excluding only introductory wording.
+  const standalonePraise =
+    /^(?:that['’]?s |that is |looks |sounds )?(?:good|nice|great|perfect|excellent|awesome)[.! ]*$/iu.test(
+      input.ownerMessage.trim(),
+    );
   const echoesExplanation = (candidate: string) => {
     if (
+      !standalonePraise ||
       !lastReply ||
       lastQuestion ||
       recent.at(-2)?.role !== "owner" ||
-      !/^(?:that['’]?s |that is |looks |sounds )?(?:good|nice|great|perfect|excellent|awesome)[.! ]*$/iu.test(
-        utterance.trim(),
-      ) ||
       !/方块|\bblocks?\b/iu.test(lastReply)
     )
       return false;
@@ -5768,7 +5806,26 @@ function englishFollowUp(
           "",
         )
         .replace(/\s+/gu, " ");
-    return body(candidate) === body(lastReply);
+    const detail = body(candidate);
+    if (detail === body(lastReply)) return true;
+    // Only discard a shorter restatement if the original request establishes
+    // the same row, reference, direction and subject. Keep any extra clause.
+    if (!completedExplanation || !latest || !clarification || discussion?.conflicts(candidate))
+      return false;
+    const row = /^(above|below|under|underneath) the ([a-z]+) blocks\b[^,]*,.*\brow of\b/iu.exec(
+      latest.text.trim(),
+    );
+    if (!row) return false;
+    const anchor = blockColours(row[2] + " blocks")[0];
+    const side = row[1]!.toLowerCase() === "above" ? "上方" : "下方";
+    if (!anchor || !lastReply.includes(side) || !sameDesignColours(lastReply, detail)) return false;
+    const subject = clarification.zh.replace(/^\d+ 个/u, "");
+    const place = anchor.zh + "方块" + side;
+    const line = detail
+      .replace(/^(?:这[排行])?(?:新增|新加)的/u, "")
+      .replace(/在(?:作为)?参照的/u, "在")
+      .replace(/[，,]?(?:单独|另)?排成一[排行]。$/u, "");
+    return line !== detail && (line === subject + "在" + place || line === place + "的" + subject);
   };
   const supplyGap =
     lastQuestion &&
@@ -6386,7 +6443,15 @@ function englishFollowUp(
       )
     );
   };
+  const completedExplanation =
+    standalonePraise &&
+    afterExplanation &&
+    !!clarification &&
+    !!lastReply &&
+    !/[?？]/u.test(lastReply) &&
+    clarification.preserved(lastReply);
   const recentBlock =
+    !completedExplanation &&
     briefAnswer &&
     !!lastReply &&
     /方块|间隔|空格|平台|摆放|放置|朝向|格长|延伸|\b(?:blocks?|platform|placement)\b/iu.test(
@@ -8294,6 +8359,7 @@ function englishFollowUp(
                 lastQuestion,
                 !!frame,
                 input.profile.language === "en",
+                recent.at(-3)?.role === "companion" && recent.at(-4)?.role === "owner",
               )
             : undefined;
         for (const candidate of [detailed, question]) {
@@ -10679,9 +10745,12 @@ function englishFollowUp(
     if (!draft.success) return result;
     const line = draft.data.kind === "chat" ? draft.data.reply : draft.data.question;
     if (canClarifyDesign && designContext) {
-      const question = conflictingDirection(utterance, recent, input.profile.language === "en");
-      if (question && publicSpeech.safeParse(question).success && canQuote(question, "companion"))
-        return JSON.stringify({ kind: "clarify", question });
+      const direction = conflictingDirection(utterance, recent, input.profile.language === "en");
+      if (direction) {
+        const speech = direction.kind === "chat" ? direction.reply : direction.question;
+        if (publicSpeech.safeParse(speech).success && canQuote(speech, "companion"))
+          return direction.kind === "chat" ? chat(speech) : JSON.stringify(direction);
+      }
     }
     if (
       designClarification &&

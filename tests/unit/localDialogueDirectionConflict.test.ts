@@ -14,6 +14,7 @@ async function respond(
   ownerMessage: string,
   turns: string[][],
   language: "en" | "zh-CN" = "zh-CN",
+  ask = false,
 ) {
   const context: OwnerIntentContext = {
     mode: "friend",
@@ -47,7 +48,8 @@ async function respond(
   const follow = buildLocalFollowUp(context, buildOwnerIntentTurn(context));
   if (!follow) throw new Error("Expected a local follow-up");
   const reply = language === "en" ? "Understood, towards me." : "明白了，朝我这边延伸。";
-  const complete = async () => JSON.stringify({ kind: "chat", reply });
+  const complete = async () =>
+    JSON.stringify(ask ? { kind: "clarify", question: "朝您还是朝我？" } : { kind: "chat", reply });
   return JSON.parse(await follow(complete, complete));
 }
 
@@ -84,4 +86,50 @@ it.each([
 ])("does not reopen the old choice for $message ($turns)", async ({ message, turns }) => {
   const result = await respond(message, turns);
   expect(result.question ?? "").not.toMatch(/短边.*蓝色.*[您你].*我/u);
+});
+
+const inPlan = [...plan, ["Toward me?", "方案里，是从参照方块朝您这边延伸吗？"]];
+
+it.each([true, false])("keeps a design bearing relative after a shift (%s)", async (ask) => {
+  const turns = [...inPlan, shifted[3]!];
+  const yes = "But yes, towards you.";
+  const result = await respond(yes, turns, "zh-CN", ask);
+  expect(result.kind).toBe("chat");
+  expect(result.reply).toMatch(/短边.*蓝色.*“你”所在/u);
+  expect(result.reply).not.toMatch(/白百合|主人|我|您|三|3|已放|[?？]/u);
+  const history = [...turns, [yes, result.reply]];
+  const edit = "One more nearer to the door.";
+  const next = await respond(edit, history, "zh-CN", true);
+  expect(next.question).toMatch(/加.*蓝色.*还是.*原块.*一格/u);
+  const mirror = await respond(
+    "The same on the opposite side?",
+    [...history, [edit, next.question]],
+    "zh-CN",
+    true,
+  );
+  expect(mirror.question).toMatch(/另一侧.*对称.*蓝色.*还是.*原块.*一格/u);
+});
+
+it("describes the addressee without assigning either game identity", async () => {
+  const result = await respond(
+    "Yes, toward you!",
+    [
+      ...plan,
+      ["Toward me?", "In the design, should it extend toward you?"],
+      ["Nearer to the door.", "The position is nearer to the door."],
+    ],
+    "en",
+  );
+  expect(result.reply).toMatch(/blue block.*short edge.*person being addressed/iu);
+});
+
+it.each([
+  { turns: inPlan },
+  { turns: [...inPlan, ["Nearer to the door.", "要更靠近门吗？"]] },
+  { turns: [...inPlan, ["Nearer to the door.", "要更靠近门吗"]] },
+  { turns: [...plan, ["Toward me?", "对方问方案里，是朝您这边延伸吗？"], shifted[3]!] },
+])("leaves the conflict open for $turns", async ({ turns }) => {
+  const result = await respond("Yes, toward you.", turns);
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/短边.*蓝色.*[您你].*我.*？$/u);
 });
