@@ -4771,7 +4771,14 @@ export class CompanionService {
         if (recalled.length) dialogue = { ...dialogue, recalled };
       }
       preparing = "world";
-      const world = await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername());
+      const world = await this.dependencies.minecraft.snapshot(this.dependencies.ownerUsername(), {
+        observePlacement:
+          !activeTask &&
+          !recoveredTaskGoal &&
+          this.isIdleDialogue(stamp) &&
+          !this.houses.context() &&
+          !this.hasPendingOwnerDecision(),
+      });
       preparing = "memory";
       const memories = (await this.searchMemories(text)).slice(0, 8);
       preparing = "context";

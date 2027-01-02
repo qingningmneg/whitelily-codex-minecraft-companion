@@ -1,3 +1,4 @@
+import { placementLandmarks } from "../minecraft/mineflayerObservation.js";
 import { bodyFeedback } from "./designBody.js";
 import { z } from "zod";
 import { interpretDelivery } from "./ownerDelivery.js";
@@ -4452,12 +4453,56 @@ function placementDetail(
       (item?.zh ?? "") +
       (diagonal ? "斜" : "") +
       label;
-  return { label: description, material: item?.en };
+  return { label: description, material: item?.en, noun };
+}
+
+// Only suppress a repeated question. The owner supplies the shape and
+// colour. A companion line can establish what was asked, never consent.
+function surveyedDiagonal(
+  recent: readonly RecentDialogueLine[],
+  material: string,
+  survey: string,
+  en: boolean,
+) {
+  // The final pair supplies the endpoints already checked by placementSpan.
+  if (recent.at(-2)?.role !== "owner" || recent.at(-1)?.role !== "companion") return false;
+  for (let i = recent.length - 4; i >= Math.max(0, recent.length - 8); i -= 2) {
+    const owner = recent[i]!;
+    const answer = recent[i + 1]!;
+    if (owner.role !== "owner" || answer.role !== "companion" || !canQuote(owner.text))
+      return false;
+    if (praiseLine.test(owner.text.trim())) continue;
+    const prior = placementDetail(owner.text, [], undefined, en);
+    if (prior) {
+      if (
+        prior.material !== material ||
+        !["square", "rectangle", "frame"].includes(prior.noun ?? "")
+      )
+        return false;
+      const subject = en
+        ? "You mentioned " + prior.label + ". "
+        : "你提到的是" + prior.label + "。";
+      return answer.text === subject + survey;
+    }
+    // A corner clarification can refine this frame. Any other intervening
+    // instruction, including a material choice or another figure, breaks it.
+    if (!/\bcorners?\b/iu.test(owner.text)) return false;
+    const history = recent
+      .slice(0, i)
+      .filter((m) => m.role === "owner")
+      .map((m) => m.text);
+    if (designDiscussion(owner.text, history)?.cornerScope?.(en) !== answer.text) return false;
+  }
+  return false;
 }
 
 // Read only the supplied snapshot. A placed block is a landmark, never
 // inventory, a harvest permission, or evidence that a site is supported.
-function placementSurvey(input: OwnerIntentContext, material: string | undefined) {
+function placementSurvey(
+  input: OwnerIntentContext,
+  material: string | undefined,
+  alreadyAsked = false,
+) {
   const en = input.profile.language === "en";
   const exact = material === "stone" || material?.endsWith(" wool");
   const name = material?.replaceAll(" ", "_");
@@ -4467,7 +4512,7 @@ function placementSurvey(input: OwnerIntentContext, material: string | undefined
       ? [name + "_wool", name + "_concrete"]
       : [];
   const origin = input.world.botPosition;
-  const observed = input.world.nearbyBlocks?.find(
+  const observed = placementLandmarks(input.world)?.find(
     ({ name, position: p }) =>
       candidates.includes(name.replace(/^minecraft:/u, "")) &&
       [p.x, p.y, p.z].every(Number.isInteger) &&
@@ -4475,13 +4520,22 @@ function placementSurvey(input: OwnerIntentContext, material: string | undefined
   );
   const evidence = observed
     ? en
-      ? "I can see " +
+      ? "There's " +
         observed.name.replace(/^minecraft:/u, "").replaceAll("_", " ") +
-        " nearby. I'll leave it in place."
-      : "附近能看到" + blockLabel(observed.name) + "，我会保留原样。"
+        (input.world.nearbyBlocks ? " nearby." : " in the direction I'm facing.") +
+        " I'll leave it in place."
+      : (input.world.nearbyBlocks ? "附近能看到" : "视线方向有") +
+        blockLabel(observed.name) +
+        "，我会保留原样。"
     : en
       ? "I haven't verified a usable source."
       : "还没核实可用来源。";
+  if (alreadyAsked)
+    return en
+      ? "My inventory is empty. " +
+          evidence +
+          " I'll only look. Where should the build start and how should it be supported? I'll ask before adding or removing temporary blocks."
+      : "背包是空的。" + evidence + "我先只查不挖。图形的起点和支撑怎么定？需要临时搭拆时再问你。";
   if (en)
     return (
       "My inventory is empty. " +
@@ -6859,7 +6913,11 @@ function englishFollowUp(
         (en
           ? "You mentioned " + directPlacement.label + "."
           : "你提到的是" + directPlacement.label + "。");
-      const question = subject + (en ? " " : "") + placementSurvey(input, directPlacement.material);
+      const { material } = directPlacement;
+      const survey = placementSurvey(input, material);
+      const followOn = placementSpan && material && surveyedDiagonal(recent, material, survey, en);
+      const question =
+        subject + (en ? " " : "") + (followOn ? placementSurvey(input, material, true) : survey);
       if (publicSpeech.safeParse(question).success)
         return JSON.stringify({ kind: "clarify", question });
       return;

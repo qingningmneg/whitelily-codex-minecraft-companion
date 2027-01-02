@@ -7,6 +7,7 @@ const MAX_INVENTORY_ITEMS = 36;
 const MAX_KNOWN_HOSTILES = 64;
 
 export interface EntityTracking {
+  readonly observePlacement?: boolean;
   readonly worldSpawn?: Readonly<Vec3>;
   readonly hostileEntityIds: ReadonlySet<number>;
   readonly droppedItemEntityIds: ReadonlySet<number>;
@@ -103,6 +104,74 @@ export function loadedHostileWithin(
   return w.nearbyHostiles.some((t) => near(t.position)) || !!outsidePage.get(w)?.some(near);
 }
 
+// A dialogue landmark must never become tool evidence. Retain it only for
+// this snapshot, outside the serialized state and the shared nearbyBlocks.
+const landmarks = new WeakMap<WorldSnapshot, { name: string; position: Vec3 }>();
+
+export function placementLandmarks(world: WorldSnapshot) {
+  const hit = landmarks.get(world);
+  return world.nearbyBlocks ?? (hit ? [hit] : undefined);
+}
+
+function observeLandmark(bot: Bot, world: WorldSnapshot) {
+  const { botPosition: p, botEyeHeight: height, botYaw: yaw, botPitch: pitch } = world;
+  if (
+    world.inventorySummary.length ||
+    height === undefined ||
+    yaw === undefined ||
+    pitch === undefined ||
+    ![p.x, p.y, p.z, height, yaw, pitch].every(Number.isFinite) ||
+    height <= 0 ||
+    height > 3 ||
+    Math.abs(pitch) > Math.PI / 2
+  )
+    return;
+  // Walk one eye ray, stopping on the first non-air cell, even for
+  // transparent blocks. An unloaded cell is unknown, never empty space.
+  const eye = bot.entity.position.offset(0, height, 0);
+  const cell = eye.floored();
+  const delta = {
+    x: -Math.sin(yaw) * Math.cos(pitch),
+    y: Math.sin(pitch),
+    z: -Math.cos(yaw) * Math.cos(pitch),
+  };
+  const axes = ["x", "y", "z"] as const;
+  // A ray lying exactly on a voxel boundary has two possible neighbors.
+  if (axes.some((a) => Math.abs(delta[a]) < 1e-12 && Number.isInteger(eye[a]))) return;
+  for (let i = 0; i < 18; i++) {
+    const block = bot.blockAt(cell.clone(), false);
+    if (
+      !block ||
+      !axes.every((a) => Number.isSafeInteger(cell[a]) && block.position[a] === cell[a])
+    )
+      return;
+    if (!["air", "cave_air", "void_air"].includes(block.name)) {
+      if (
+        i &&
+        distanceSquared(cell, p) <= 64 &&
+        /^(?:stone|(?:white|orange|magenta|light_blue|yellow|lime|pink|gray|light_gray|cyan|purple|blue|brown|green|red|black)_(?:wool|concrete))$/u.test(
+          block.name,
+        )
+      )
+        landmarks.set(world, { name: block.name, position: toVec3(cell) });
+      return;
+    }
+    let next: (typeof axes)[number] | undefined;
+    let distance = Infinity;
+    for (const a of axes) {
+      if (Math.abs(delta[a]) < 1e-12) continue;
+      const t = (cell[a] + Number(delta[a] > 0) - eye[a]) / delta[a];
+      if (Math.abs(t - distance) < 1e-10) return;
+      if (t < distance) {
+        distance = t;
+        next = a;
+      }
+    }
+    if (!next || distance > 8) return;
+    cell[next] += Math.sign(delta[next]);
+  }
+}
+
 export function createWorldSnapshot(
   bot: Bot,
   ownerUsername: string,
@@ -166,6 +235,11 @@ export function createWorldSnapshot(
         extra.push(toVec3(entity.position));
     }
     if (extra.length) outsidePage.set(snapshot, extra);
+  }
+  try {
+    if (tracking.observePlacement) observeLandmark(bot, snapshot);
+  } catch {
+    // A missing optional landmark must not interrupt the snapshot.
   }
   return snapshot;
 }

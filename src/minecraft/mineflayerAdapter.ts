@@ -1523,7 +1523,10 @@ export class MineflayerAdapter implements MinecraftPort {
     });
   }
 
-  async snapshot(ownerUsername: string): Promise<WorldSnapshot> {
+  async snapshot(
+    ownerUsername: string,
+    options?: { readonly observePlacement?: boolean },
+  ): Promise<WorldSnapshot> {
     const bot = this.requireBot();
     const entities = selectSnapshotEntities(bot);
     const hostiles = entities.filter(isHostile);
@@ -1562,6 +1565,7 @@ export class MineflayerAdapter implements MinecraftPort {
     }
 
     const snapshot = createWorldSnapshot(bot, ownerUsername, {
+      observePlacement: options?.observePlacement === true,
       ...(this.worldSpawn ? { worldSpawn: this.worldSpawn } : {}),
       hostileEntityIds: this.hostileEntityIds,
       droppedItemEntityIds: this.droppedItemEntityIds,

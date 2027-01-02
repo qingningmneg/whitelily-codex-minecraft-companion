@@ -147,7 +147,10 @@ export interface MinecraftPort {
   disconnect(): Promise<void>;
   onEvent(listener: (event: MinecraftEvent) => void): () => void;
   isOwnerOnline(username: string): Promise<boolean>;
-  snapshot(ownerUsername: string): Promise<WorldSnapshot>;
+  snapshot(
+    ownerUsername: string,
+    options?: { readonly observePlacement?: boolean },
+  ): Promise<WorldSnapshot>;
   /** Live camp dispatch check only. Pass the original snapshot to loadedHostileWithin. */
   campSafetySnapshot?(ownerUsername: string): WorldSnapshot;
   /** Synchronous dispatch check without refreshing entity or search authority. */

@@ -1,5 +1,6 @@
 import { expect, it } from "vitest";
 import { buildOwnerIntentTurn, type OwnerIntentContext } from "../../src/companion/intentRouter.js";
+import { designDiscussion } from "../../src/companion/designEvidence.js";
 import { buildLocalFollowUp } from "../../src/companion/localDialogue.js";
 import { createDefaultCompanionProfile } from "../../src/profile/profileSchema.js";
 
@@ -84,6 +85,7 @@ async function placementReply(
   priorFigure?: string,
   reply = "明白了。",
   nearbyBlocks?: NonNullable<OwnerIntentContext["world"]["nearbyBlocks"]>,
+  earlier: [string, string][] = [],
 ) {
   const context: OwnerIntentContext = {
     mode: "friend",
@@ -109,6 +111,10 @@ async function placementReply(
       preferences: {},
       hasNewEvidence: true,
       recent: [
+        ...earlier.flatMap(([owner, companion]) => [
+          { role: "owner" as const, text: owner },
+          { role: "companion" as const, text: companion },
+        ]),
         ...(priorFigure
           ? [
               { role: "owner" as const, text: priorFigure },
@@ -201,6 +207,66 @@ it.each([
     expect(result.question).not.toMatch(/粉|羊毛|混凝土|动工/);
   },
 );
+
+const frameRequest = "Please build a 5x5 hollow blue square.";
+const direction = "From the top right to the lower left, as you face it.";
+const diagonalRequest = "Add a blue diagonal line.";
+
+async function frameFollowUp(request: string, exchange: (question: string) => [string, string][]) {
+  const first = await placementReply(request, { kind: "review" }, "place");
+  expect(first.result.kind).toBe("clarify");
+  return placementReply(
+    diagonalRequest,
+    { kind: "review" },
+    "place",
+    direction,
+    false,
+    undefined,
+    "按我面对图形的视角，方向是从右上角到左下角。",
+    undefined,
+    exchange(first.result.question),
+  );
+}
+
+it("keeps the diagonal and asks only about the site after surveying the same frame", async () => {
+  const corners = "Please remove the corners.";
+  const scope = designDiscussion(corners, [frameRequest, "Great!"])?.cornerScope?.(false);
+  if (!scope) throw new Error("Expected a corner clarification");
+  const { checks, result } = await frameFollowUp(frameRequest, (question) => [
+    [frameRequest, question],
+    ["Great!", "明白。"],
+    [corners, scope],
+  ]);
+  expect(checks).toBe(1);
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/蓝.*右上.*左下.*背包.*空.*还没核实可用来源/u);
+  expect(result.question).toMatch(/只查不挖.*起点.*支撑.*临时搭拆.*问你/u);
+  expect(result.question).not.toMatch(/具体用哪种|去哪里找|已经|动工|材料不足/u);
+});
+
+it.each(["Build a green square.", "Build a blue wool square.", "Build a blue tower."])(
+  "keeps the fresh material question after %s",
+  async (request) => {
+    const { result } = await frameFollowUp(request, (question) => [[request, question]]);
+    expect(result.question).toMatch(/具体用哪种方块.*去哪里找/u);
+  },
+);
+
+it("cannot use an owner quotation as a prior companion survey", async () => {
+  const { result } = await frameFollowUp(frameRequest, (question) => [
+    [frameRequest, "好。"],
+    [question, "明白。"],
+  ]);
+  expect(result.question).toMatch(/具体用哪种方块.*去哪里找/u);
+});
+
+it("does not carry a survey across a change of design", async () => {
+  const { result } = await frameFollowUp(frameRequest, (question) => [
+    [frameRequest, question],
+    ["The next pattern is a kite.", "好。"],
+  ]);
+  expect(result.question).toMatch(/具体用哪种方块.*去哪里找/u);
+});
 
 it("lets the speaker discuss a shape without requesting supplies", async () => {
   const reply = "方案里有一条蓝色条纹。";
