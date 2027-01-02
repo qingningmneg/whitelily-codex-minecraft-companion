@@ -88,3 +88,35 @@ it("does not carry over a different landmark, a cancellation or a companion-only
     expect(result.reply ?? result.question).not.toMatch(/3格|三格|仍适用/u);
   }
 });
+
+it("asks for a reference after a withdrawal or a disputed offset", async () => {
+  for (const turns of [
+    [prior, last, ["Scratch that.", "好的。"]],
+    [last, ["Oops, my bad, forget the last one!", "Okay."]],
+    [last, ["撤销上一步。", "收到。"]],
+    [last, ["Please ignore my last adjustment.", "Understood."]],
+    [["Don't shift four blocks nearer to the right side of the blue figure.", last[1]!]],
+    ...[
+      "方案里，箭头不要向蓝色图形的右侧靠近四格吗？",
+      "方案里，箭头要向蓝色图形的左侧靠近四格吗？",
+      "方案里，箭头要向蓝色图形的右侧靠近五格吗？",
+      "方案里，箭头要向绿色图形的右侧靠近四格吗？",
+      "Do you mean five blocks closer to the right side of the blue figure?",
+    ].map((question) => [prior, [last[0]!, question]]),
+  ]) {
+    for (const language of ["en", "zh-CN"] as const) {
+      const result = await respond("Here?", turns, language);
+      expect(result.kind).toBe("clarify");
+      expect(result.question).toMatch(language === "en" ? /reference/iu : /参照/u);
+      expect(result.question).not.toMatch(/格|靠近|blocks?|closer|left|right|\d/iu);
+      expect(result).not.toHaveProperty("task");
+      expect(result.memoryCandidates ?? []).toEqual([]);
+    }
+  }
+});
+
+it("checks the new offset after a cancellation", async () => {
+  const result = await respond("Here?", [prior, ["Scratch that.", "好的。"], last]);
+  expect(result.reply).toMatch(/看不到.*右侧.*4格/u);
+  expect(result.reply).not.toMatch(/3格|三格|仍适用/u);
+});

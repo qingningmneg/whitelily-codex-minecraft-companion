@@ -1076,6 +1076,46 @@ function earlierOffset(recent: readonly RecentDialogueLine[], colour: string) {
   if (step && !step.side && step.colour === colour) return step.distance;
 }
 
+// Restrict this check to the latest exchange. A new affirmative offset
+// supersedes a withdrawal, and an apology alone is not a withdrawal.
+function withdrawnFigureOffset(recent: readonly RecentDialogueLine[]) {
+  const owner = recent.at(-2)!.text.trim().replaceAll("’", "'");
+  const request = owner.replace(
+    /^(?:(?:and|oops|whoops|wait|sorry|my bad|please|actually|oh)[!, ]+)+/iu,
+    "",
+  );
+  const denied = /^(?:no[, ]+)?(?:do not|don't|never|not|no)(?: (?:move|shift|go))? (.+)$/iu.exec(
+    request,
+  );
+  if (denied && designFigureOffset(denied[1]!)) return true;
+  const prior = recent.at(-4);
+  if (
+    prior?.role !== "owner" ||
+    recent.at(-3)?.role !== "companion" ||
+    !designFigureOffset(prior.text)
+  )
+    return false;
+  const withdrawal = request.replace(/[.!。！ ]+$/u, "");
+  if (
+    /^(?:no|nope|never ?mind|算了|(?:撤销|取消|撤回|忽略)(?:上一步|刚才的调整)?)$/iu.test(
+      withdrawal,
+    )
+  )
+    return true;
+  const cancel = /^(?:forget|ignore|cancel|undo|scratch|disregard|retract)(?: (.+))?$/iu.exec(
+    withdrawal,
+  );
+  if (!cancel) return false;
+  return (
+    !cancel[1] ||
+    /^(?:it|that|this|(?:(?:the|my|that) )?(?:(?:last|previous) )?(?:one|step|move|change|offset|instruction|adjustment))$/iu.test(
+      cancel[1],
+    )
+  );
+}
+
+// undefined leaves other design follow-ups alone. null requires clarification.
+
 function pointedOffsetCheck(recent: readonly RecentDialogueLine[], en: boolean, question?: string) {
   const previous = recent.at(-2)!.text;
   const step = designFigureOffset(previous);
@@ -1092,7 +1132,7 @@ function pointedOffsetCheck(recent: readonly RecentDialogueLine[], en: boolean, 
       /^方案里，([\p{Script=Han}]+)要向([\p{Script=Han}]+)图形的([左右])侧靠近([一二两三四五六七八九十]|\d{1,2})格吗[?？]$/u.exec(
         question,
       );
-    if (plan && !isDesignFigureLabel(plan[1]!)) return;
+    if (plan && !isDesignFigureLabel(plan[1]!)) return null;
     const zh =
       plan ??
       /^(?:您|你)是指(?:将|把)?([^向往朝，。！？?]{0,12})[向往朝]([\p{Script=Han}]+?)(?:形状|图形|部分)?的?([左右])侧(?:方向)?再?(?:靠近|移动|偏移)\s*([一二两三四五六七八九十]|\d{1,2})\s*格吗[?？]$/u.exec(
@@ -1122,7 +1162,7 @@ function pointedOffsetCheck(recent: readonly RecentDialogueLine[], en: boolean, 
           english[4]!.toLowerCase().replace("grey", "gray") === colour.en
         ))
     )
-      return;
+      return null;
   }
   const namedShape = /\b(?:shape|figure|object)[.!]?$/iu.test(previous.trim());
   const noun = namedShape ? (en ? "shape" : "形状") : en ? "part" : "部分";
@@ -7353,7 +7393,11 @@ function englishFollowUp(
       recent.at(-2)?.role === "owner" &&
       recent.at(-1)?.role === "companion"
     ) {
+      if (withdrawnFigureOffset(recent)) return null;
       const line = pointedOffsetCheck(recent, input.profile.language === "en", lastQuestion);
+      // A conflicting or unverifiable echo must not become a plan statement
+      // through either the first draft or a later repair.
+      if (line === null) return null;
       if (
         line &&
         publicSpeech.safeParse(line).success &&
@@ -8053,6 +8097,14 @@ function englishFollowUp(
       );
     }
     const value = checkStep ? undefined : parse(await complete(guide));
+    if (pointedCheck === null)
+      return JSON.stringify({
+        kind: "clarify",
+        question:
+          input.profile.language === "en"
+            ? "I can't see that spot. Which point should we use as the reference now?"
+            : "我看不到你指的位置。现在以哪个位置为参照？",
+      });
     const raw = checkStep ? undefined : groundedReply.safeParse(value);
     // A bare retraction can amend an open design question, including
     // across one compliment. It supplies no evidence of work in progress.
