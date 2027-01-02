@@ -58,8 +58,8 @@ export function overlapsPostTop(side: Vec3, at: Vec3) {
     Math.abs(at.z - side.z - 0.5) < 0.625
   );
 }
-// Both callers have checked stability. Even a short slide can cross a cell boundary.
-function landingHint(side: Vec3, previous: Vec3, at: Vec3) {
+// Even a short slide can cross a cell boundary.
+function landingDirection(side: Vec3, previous: Vec3, at: Vec3) {
   const dx = Math.floor(at.x) - side.x;
   const dz = Math.floor(at.z) - side.z;
   const located =
@@ -69,8 +69,11 @@ function landingHint(side: Vec3, previous: Vec3, at: Vec3) {
     Math.floor(previous.z) === Math.floor(at.z) &&
     Math.max(Math.abs(dx), Math.abs(dz)) === 1;
   if (!located) return "";
-  const direction = (dx < 0 ? "西" : dx > 0 ? "东" : "") + (dz < 0 ? "北" : dz > 0 ? "南" : "");
-  return "，最后见于柱脚" + direction + "侧相邻格";
+  return (dx < 0 ? "西" : dx > 0 ? "东" : "") + (dz < 0 ? "北" : dz > 0 ? "南" : "");
+}
+function landingHint(side: Vec3, previous: Vec3, at: Vec3) {
+  const direction = landingDirection(side, previous, at);
+  return direction ? "，最后见于柱脚" + direction + "侧相邻格" : "";
 }
 // For a diagonal landing, approach along one shared edge only. A dry,
 // cardinal neighbour must bring the witnessed item within one block.
@@ -2175,7 +2178,11 @@ export class TimberCamp {
         const landed = (position: Vec3) => Math.abs(position.y - side.y) <= 0.05;
         const readyToCollect = (pending: ReturnType<typeof drops>) =>
           pending.length === wanted - stock(w) && pending.every((d) => landed(d.position));
-        while (!prior && stock(w) < wanted && !readyToCollect(drops()) && settlingChecks > 0) {
+        let previous: ColumnDrop | undefined;
+        while (!prior && stock(w) < wanted) {
+          const pending = drops();
+          if (readyToCollect(pending) || settlingChecks <= 0) break;
+          previous = pending.length === 1 ? pending[0] : undefined;
           guard(ok() && intact() && centred(), "等待掉落时站位或掩体发生变化");
           settlingChecks--;
           await sleep(275, undefined, { signal });
@@ -2215,9 +2222,43 @@ export class TimberCamp {
           }
           guard(unclaimed.length === missing, "地上原木的拾取记录与背包缺额不符");
           if (!this.installed.size && single && missing === 1) {
-            if (!sameLevel)
+            if (!sameLevel) {
               this.interruption = "背包还缺 1 根，暂时无法确认它是否已落到与我同层的地面";
-            else if (!within)
+              // Describe a supported upper landing using two existing observations.
+              // It remains outside the same-level permit, even if it looks close.
+              const last = unclaimed[0]!;
+              const source = sources.get(last.witness);
+              if (
+                previous &&
+                previous.witness === last.witness &&
+                previous.id === last.id &&
+                Number.isSafeInteger(last.id) &&
+                !seen.has(last.id) &&
+                source &&
+                sameCell(source, up(side, 2)) &&
+                side.x === c.x - 1 &&
+                side.z === c.z &&
+                gap(previous.position, single) <= 0.04
+              ) {
+                const direction = landingDirection(up(side), previous.position, single);
+                const ground = { x: Math.floor(single.x), y: side.y, z: Math.floor(single.z) };
+                try {
+                  if (
+                    direction &&
+                    last.witness.matches(last.id) &&
+                    supported.has(read(ground)?.name ?? "") &&
+                    dryStand(read, up(ground))
+                  ) {
+                    this.interruption =
+                      "掩体已拆完，背包还缺 1 根。我最后在西柱脚" +
+                      direction +
+                      "侧高一格的地面上看到了它。这次只能在同层拾取，我还在原地";
+                  }
+                } catch {
+                  // An unavailable witness or terrain sample cannot establish a location.
+                }
+              }
+            } else if (!within)
               this.interruption = "背包还缺 1 根，原木离侧柱中心超过 1.75 格，不能安全拾取";
           }
           // A fully cleared column can leave more than one item. Describe

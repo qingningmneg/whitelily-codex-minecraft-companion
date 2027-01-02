@@ -59,6 +59,7 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     cuts: 0,
     moves: [] as Vec3[],
     blocked: [] as Vec3[],
+    bank: undefined as Vec3 | undefined,
     prepareMove: undefined as ((to: Vec3) => void) | undefined,
     priorMatches: true,
     collectAt: undefined as Vec3 | undefined,
@@ -136,9 +137,16 @@ function scenario(remaining = 1, pickup = false, columnOnly = false) {
     snapshot: async () => snapshot(),
     campSafetySnapshot: () => ({ ...snapshot(), ...(prepared ? data.change : {}) }),
     journeyCell: (p: Vec3) => ({
-      name: terrain.has(key(p)) ? "oak_log" : "air",
-      ground: p.y === 63,
-      clear: !terrain.has(key(p)) && !data.blocked.some((q) => key(p) === key(q)),
+      name: terrain.has(key(p))
+        ? "oak_log"
+        : data.bank && key(data.bank) === key(p)
+          ? "grass_block"
+          : "air",
+      ground: p.y === 63 || (!!data.bank && key(data.bank) === key(p)),
+      clear:
+        !terrain.has(key(p)) &&
+        !(data.bank && key(data.bank) === key(p)) &&
+        !data.blocked.some((q) => key(p) === key(q)),
     }),
     probeDryPath: async (a: Vec3, b: Vec3) => [a, b],
     followPositions: () => ({ owner, bot }),
@@ -330,6 +338,61 @@ it.each([
     expect(data.cuts).toBe(1);
     expect(data.disposed).toBe(1);
     expect(notes.at(-1)?.event).toBe("stopped");
+  },
+);
+
+it.each([
+  "stable",
+  "no support",
+  "different item",
+  "falling",
+  "drift",
+  "missing witness",
+  "changed id",
+  "vanished",
+] as const)(
+  "describes a raised final drop only with a stable witness and never steps out (%s)",
+  async (mode) => {
+    const { data, run, notes } = scenario(1, false, true);
+    data.loose = { x: 98.7, y: mode === "falling" ? 65.05 : 65, z: 101.34 };
+    if (mode !== "no support") data.bank = { x: 98, y: 64, z: 101 };
+    data.otherItem = mode === "different item" || mode === "changed id";
+    data.witnessed = mode !== "missing witness";
+    if (mode === "drift" || mode === "changed id" || mode === "vanished") {
+      let checks = 0;
+      delay.mockImplementation(async (ms) => {
+        if (ms === 275 && ++checks === 4) {
+          if (mode === "drift") data.loose!.x -= 0.05;
+          if (mode === "changed id") data.otherItem = false;
+          if (mode === "vanished") data.loose = undefined;
+        }
+        return undefined;
+      });
+    }
+    try {
+      const reply = await run();
+      if (mode === "vanished") {
+        // This fixture wires the stop callback to notes instead of the live chat formatter.
+        expect(notes.at(-1)).toMatchObject({
+          event: "stopped",
+          reason: "地上原木的拾取记录与背包缺额不符",
+        });
+        expect(data.events[0]).toMatchObject({ dropState: "count_mismatch", count: 0 });
+      } else {
+        expect(reply).toContain("还缺 1 根");
+        expect(reply).toContain("同层");
+        expect(data.events[0]).toMatchObject({ dropState: "height_unconfirmed", count: 1 });
+      }
+      if (mode === "stable") expect(reply).toMatch(/西柱脚西南侧.*高一格/);
+      else expect(reply).not.toMatch(/西南|高一格/);
+      expect(reply).not.toMatch(/继续建造|已收回 10 根|同意绕行/);
+      expect(data.moves).toEqual([]);
+      expect(data.stock).toBe(98);
+      expect(data.cuts).toBe(1);
+      expect(data.events).toHaveLength(1);
+    } finally {
+      delay.mockImplementation(async () => undefined);
+    }
   },
 );
 
