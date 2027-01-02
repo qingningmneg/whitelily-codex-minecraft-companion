@@ -128,7 +128,8 @@ it.each(["place", "discuss"] as const)("keeps the directed diagonal for %s", asy
   if (placing) {
     expect(checked).toBe(true);
     expect(line).toMatch(/背包.*空/u);
-    expect(line).toMatch(/给.*收集/u);
+    expect(line).toMatch(/具体用哪种方块.*去哪里找.*只查不挖/u);
+    expect(line).not.toMatch(/给我|先去收集|材料不足/u);
   } else {
     expect(line).not.toMatch(/背包|材料|收集/u);
   }

@@ -83,6 +83,7 @@ async function placementReply(
   stocked = false,
   priorFigure?: string,
   reply = "明白了。",
+  nearbyBlocks?: NonNullable<OwnerIntentContext["world"]["nearbyBlocks"]>,
 ) {
   const context: OwnerIntentContext = {
     mode: "friend",
@@ -100,6 +101,7 @@ async function placementReply(
       timeOfDay: 1200,
       weather: "clear",
       nearbyHostiles: [],
+      ...(nearbyBlocks ? { nearbyBlocks } : {}),
       inventorySummary: stocked ? [{ name: "blue_wool", count: 20 }] : [],
     },
     dialogue: {
@@ -194,6 +196,8 @@ it.each([
     expect(result.kind).toBe("clarify");
     expect(result.question).toMatch(/背包.*空/);
     expect(result.question).toMatch(detail);
+    expect(result.question).toContain("还没核实可用来源");
+    expect(result.question).not.toMatch(/你来给我|先去收集/);
     expect(result.question).not.toMatch(/粉|羊毛|混凝土|动工/);
   },
 );
@@ -317,4 +321,38 @@ it("keeps both endpoints and the intervening row without asking for new facts", 
   );
   expect(text).toMatch(/一排白色方块连接内侧的紫色方块/);
   expect(text).not.toMatch(/外侧|已放|我用/);
+});
+
+it.each([
+  ["so make a 6x6 empty red square suspended in the air", "red_wool", true],
+  ["make a diagonal red line", "minecraft:red_concrete", true],
+  ["make a diagonal red line", "purple_wool", false],
+  ["make a diagonal red line", "other:red_concrete", false],
+  ["Build a red wool wall.", "red_concrete", false],
+  ["Build a red wool wall.", "red_wool", true],
+  ["so start by building 7 blocks up", "red_wool", false],
+] as const)("keeps %s read-only with %s in the snapshot", async (message, name, match) => {
+  const { result, checks } = await placementReply(
+    message,
+    { kind: "review" },
+    "place",
+    undefined,
+    false,
+    undefined,
+    undefined,
+    [{ name, position: { x: 2, y: 70, z: 1 } }],
+  );
+  expect(checks).toBe(1);
+  expect(result.kind).toBe("clarify");
+  expect(result.question).toMatch(/只查不挖.*起点.*支撑.*临时搭拆.*问你/);
+  expect(result.question).not.toMatch(/给我|先去收集|已经|材料不足/);
+  expect(result.question.includes("附近能看到")).toBe(match);
+  expect(result.question.includes("具体用哪种")).toBe(!message.includes("wool"));
+  expect(result.question).toContain(
+    match
+      ? name.endsWith("wool")
+        ? "红色羊毛，我会保留原样"
+        : "红色混凝土，我会保留原样"
+      : "还没核实可用来源",
+  );
 });

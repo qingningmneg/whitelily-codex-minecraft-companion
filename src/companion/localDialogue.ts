@@ -1,7 +1,7 @@
 import { bodyFeedback } from "./designBody.js";
 import { z } from "zod";
 import { interpretDelivery } from "./ownerDelivery.js";
-import { publicItemLabel, publicItemMentions } from "./publicQueryReport.js";
+import { blockLabel, publicItemLabel, publicItemMentions } from "./publicQueryReport.js";
 import {
   blockMention,
   singleDesignBlock,
@@ -161,6 +161,14 @@ function confirmedDesignLine(source: string, prior: string, en: boolean) {
     ].includes(unit === "排" ? line.replace(/行$/u, "排") : line)
   )
     return;
+  // A placement reference identifies the anchor, not part of the new row's count.
+  // Keep this a design explanation without confirming any world change.
+  if (ref !== base && unit === "排" && (relation[1] === "下方" || relation[1] === "上方")) {
+    const side = relation[1] === "下方" ? "below" : "above";
+    return en
+      ? `In the design, the ${anchor.en} blocks are the reference. The ${blocks.en} form a separate row ${side} them.`
+      : `设计里，刚才提到的${anchor.zh}方块是参照。这 ${blocks.zh}在它们${relation[1]}另排成一排，只算新增的这一排。`;
+  }
   return en
     ? "I meant the design has a " +
         shape[0] +
@@ -4367,12 +4375,13 @@ function placementDetail(
     const item = stack[2] ? material(stack[2]) : previousColour();
     if (stack[2] && !item) return;
     const up = stack[3]!.startsWith("up");
-    return en
+    const label = en
       ? count +
-          (item ? " " + item.en : "") +
-          (count === "1" ? " block" : " blocks") +
-          (up ? " up" : " down")
+        (item ? " " + item.en : "") +
+        (count === "1" ? " block" : " blocks") +
+        (up ? " up" : " down")
       : (up ? "向上搭" : "向下搭") + count + "块" + (item ? item.zh : "") + "方块";
+    return { label, material: item?.en };
   }
 
   // Match the complete clause. A second component, a separate action, or
@@ -4402,19 +4411,64 @@ function placementDetail(
   if (!label || (!item && !shape[2] && !size)) return;
   const floating = shape[3] || shape[8] === "suspended in the air";
   const diagonal = shape[4] || shape[6];
-  return en
+  const description = en
     ? (floating ? "floating " : "") +
-        (size ? size + " " : "") +
-        (shape[2] ? "hollow " : "") +
-        (diagonal ? "diagonal " : "") +
-        (item ? item.en + " " : "") +
-        noun
+      (size ? size + " " : "") +
+      (shape[2] ? "hollow " : "") +
+      (diagonal ? "diagonal " : "") +
+      (item ? item.en + " " : "") +
+      noun
     : (floating ? "悬空的" : "") +
-        size +
-        (shape[2] ? "空心" : "") +
-        (item?.zh ?? "") +
-        (diagonal ? "斜" : "") +
-        label;
+      size +
+      (shape[2] ? "空心" : "") +
+      (item?.zh ?? "") +
+      (diagonal ? "斜" : "") +
+      label;
+  return { label: description, material: item?.en };
+}
+
+// Read only the supplied snapshot. A placed block is a landmark, never
+// inventory, a harvest permission, or evidence that a site is supported.
+function placementSurvey(input: OwnerIntentContext, material: string | undefined) {
+  const en = input.profile.language === "en";
+  const exact = material === "stone" || material?.endsWith(" wool");
+  const name = material?.replaceAll(" ", "_");
+  const candidates = exact
+    ? [name]
+    : name && name !== "wool"
+      ? [name + "_wool", name + "_concrete"]
+      : [];
+  const origin = input.world.botPosition;
+  const observed = input.world.nearbyBlocks?.find(
+    ({ name, position: p }) =>
+      candidates.includes(name.replace(/^minecraft:/u, "")) &&
+      [p.x, p.y, p.z].every(Number.isInteger) &&
+      Math.hypot(p.x - origin.x, p.y - origin.y, p.z - origin.z) <= 8,
+  );
+  const evidence = observed
+    ? en
+      ? "I can see " +
+        observed.name.replace(/^minecraft:/u, "").replaceAll("_", " ") +
+        " nearby. I'll leave it in place."
+      : "附近能看到" + blockLabel(observed.name) + "，我会保留原样。"
+    : en
+      ? "I haven't verified a usable source."
+      : "还没核实可用来源。";
+  if (en)
+    return (
+      "My inventory is empty. " +
+      evidence +
+      (exact
+        ? " Where can I look for materials without breaking anything?"
+        : " Which material should I look for, and where? I'll only look.") +
+      " Before building, I'll check the starting point and support with you. I'll ask before adding or removing temporary blocks."
+    );
+  return (
+    "背包是空的。" +
+    evidence +
+    (exact ? "我可以去哪里找材料？" : "具体用哪种方块，去哪里找合适？") +
+    "我先只查不挖。开工前会和你确认起点和支撑，需要临时搭拆时再问你。"
+  );
 }
 
 // A complete progress idiom can close a self-check. Never infer permission
@@ -5296,6 +5350,8 @@ function ownerDesignFrame(
   const direction = /\b(?:behind|in front|left|right)\b/iu;
   const source = [...history, message].findLast(
     (line) =>
+      // An offer leaves the earlier frame unsettled. It does not establish a new pose.
+      offersOwnView(line) ||
       view.test(line) ||
       /\b(?:(?:switch|shift|change).{0,24}(?:view|perspective|pov|angle)|reset|forget|cancel|start over|new (?:design|build|pattern)|never mind)\b/iu.test(
         line,
@@ -6723,8 +6779,10 @@ function englishFollowUp(
       if (purpose !== "place") return;
       const subject =
         placementSpan ??
-        (en ? "You mentioned " + directPlacement + "." : "你提到的是" + directPlacement + "。");
-      const question = subject + (en ? " " + materialQuestions.en : materialQuestions.zh);
+        (en
+          ? "You mentioned " + directPlacement.label + "."
+          : "你提到的是" + directPlacement.label + "。");
+      const question = subject + (en ? " " : "") + placementSurvey(input, directPlacement.material);
       if (publicSpeech.safeParse(question).success)
         return JSON.stringify({ kind: "clarify", question });
       return;

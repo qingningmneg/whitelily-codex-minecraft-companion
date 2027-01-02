@@ -176,7 +176,7 @@ function displayItemLabel(name: unknown) {
     ? (itemLabels.get(name.replace(/^minecraft:/u, "")) ?? knownLabel(name, "其他物品"))
     : "其他物品";
 }
-function blockLabel(name: unknown, fallback = "目标方块") {
+export function blockLabel(name: unknown, fallback = "目标方块") {
   return typeof name === "string"
     ? (blockLabels.get(name.replace(/^minecraft:/u, "")) ?? knownLabel(name, fallback))
     : fallback;

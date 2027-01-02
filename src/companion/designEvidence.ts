@@ -577,12 +577,29 @@ function pairedStack(message: string, owners: readonly string[]) {
   const name = pair[1];
   if (correction) {
     if (correction[1] !== name || !edit[2]) return;
-    // Keep "other" relative to the pair. No absolute side or extra block
-    // is needed. Check one complete relation, never two independent spans.
+    if (!prior) return;
+    // The original first-block match only checks the suffix. Resolve a side
+    // only for a single placement with an optional known block as landmark.
+    const landmark =
+      /^(?:on top of|above) the (?:(?:left|right)[ -]?most )?((?:light )?[a-z]+) block,? $/u.exec(
+        first.slice(0, prior.index),
+      );
+    if (prior.index !== 0 && (!landmark?.[1] || !Object.hasOwn(colours, landmark[1]))) return;
+    // "That" can also refer to a matching landmark, so do not choose a
+    // side or copy a stack count when the intended pair itself is unclear.
+    if (landmark?.[1] === name) return;
+    const directed = /^(?:and )?to (?:the )?(?:left|right) of /u.test(second);
+    const opposite = edit[3] === "left" ? "right" : "left";
     const target = colours[name] + "色方块";
+    const supportZh = directed
+      ? "这两块中" + (opposite === "right" ? "右" : "左") + "边那块" + target
+      : "另一块" + target;
+    const supportEn = directed
+      ? "the " + opposite + "-hand " + name + " block in the pair"
+      : "the other " + name + " block";
     const countZh =
       "[零一二两三四五六七八九十百\\d]+\\s*(?:个|块|枚)?\\s*" + colours[edit[2]] + "色?方块";
-    const refZh = "另(?:外)?一(?:块|个)" + target + "(?:的)?上(?:方|面)?";
+    const refZh = (directed ? supportZh : "另(?:外)?一(?:块|个)" + target) + "(?:的)?上(?:方|面)?";
     const zhRelation = new RegExp(
       "^(?:(?:在)?方案里[，,]?)?(?:你是想|是要|是想|是)?(?:在方案里)?" +
         "(?:(?:改成|改为|改)?在?" +
@@ -600,22 +617,22 @@ function pairedStack(message: string, owners: readonly string[]) {
       "^(?:in the design, )?(?:do you mean )?(?:add(?:ing)?|put(?:ting)?|stack(?:ing)?|place|placing) " +
         "(?:[a-z]+|\\d+) " +
         edit[2] +
-        " blocks? (?:above|on top of) the other " +
-        name +
-        " block[.?]?$",
+        " blocks? (?:above|on top of) " +
+        supportEn +
+        "[.?]?$",
       "iu",
     );
     return {
       note:
-        "主人只改了参照。改在另一块" +
-        target +
+        "主人只改了参照。改在" +
+        supportZh +
         "上方加" +
         added.zh +
         "，保留原数量和颜色，只核对这一处方案。",
       summary: (english: boolean) =>
         english
-          ? "Do you mean adding " + added.en + " above the other " + name + " block?"
-          : "是要改在另一块" + target + "上方再加" + added.zh + "吗？",
+          ? "Do you mean adding " + added.en + " above " + supportEn + "?"
+          : "是要改在" + supportZh + "上方再加" + added.zh + "吗？",
       conflicts(line: string) {
         const text = line.trim().replace(/\s+/gu, " ");
         return (
@@ -2775,6 +2792,11 @@ function measuredPlacement(message: string) {
     block,
     offset,
     distance,
+    // A one-unit "away" can describe a displacement or an empty cell.
+    // Keep both readings for speech only, without changing any coordinates.
+    askGap: !!en && n === 1 && /\baway\b/u.test(text),
+    side,
+    dir,
     note:
       "本轮摆放的是" +
       block.zh +
@@ -3048,6 +3070,23 @@ function adjacentBlockQuestion(
   }
   if (placement) {
     const subject = placement.block;
+    if (placement.askGap)
+      return (en: boolean) =>
+        en
+          ? "For " +
+            subject.en +
+            " to the " +
+            placement.side +
+            " of the previous " +
+            block +
+            ", should they touch or have a one-block gap?"
+          : "按方案，再放的 " +
+            subject.zh +
+            "在刚才那块" +
+            name +
+            "的" +
+            placement.dir +
+            "侧，是紧挨着，还是中间空 1 格？";
     return (en: boolean) =>
       en
         ? "In the design, should " +
@@ -3111,6 +3150,16 @@ export function floorAlternatives(
   return {
     followUp,
     question(en: boolean) {
+      if (relative.askGap)
+        return en
+          ? "Should the second " +
+              ref.phrase +
+              " sit on the floor, to the " +
+              relative.side +
+              " of the one " +
+              label +
+              "?"
+          : "你是说第二块" + name + "要贴地，放在" + location + "那块的" + relative.dir + "侧吗？";
       return en
         ? "Which " +
             ref.phrase +
@@ -3128,6 +3177,23 @@ export function floorAlternatives(
             "的那块？";
     },
     explain(en: boolean) {
+      if (relative.askGap)
+        return en
+          ? "I meant the second " +
+              ref.phrase +
+              ", to the " +
+              relative.side +
+              " of the one " +
+              label +
+              ". I'm checking whether it should touch the floor and whether the blocks " +
+              "should touch or have a one-block gap."
+          : "我问的是第二块" +
+              name +
+              "，也就是按方案在" +
+              location +
+              "那块" +
+              relative.dir +
+              "侧的那块。想确认它是否贴地，以及两块是紧挨着还是中间空 1 格。";
       return en
         ? "The design mentions two " +
             ref.phrase +

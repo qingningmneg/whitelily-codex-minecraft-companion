@@ -66,6 +66,29 @@ it.each(["您说的是哪块上面？", "您指的是哪个方块的上方？"])
   },
 );
 
+it.each(["zh-CN", "en"] as const)(
+  "checks an updated support in %s without authorizing work",
+  async (language) => {
+    const history = [
+      ["Above the left-most red block, put a blue one.", "方案里，蓝色方块放在红色方块上方。"],
+      ["To the right of that, add another blue block.", "另一块蓝色方块在右边。"],
+      ["Four more blue on top of the right one.", "在右边的蓝色方块上加 4 个蓝色方块。"],
+    ] as const;
+    const { result } = await ask(
+      language === "en" ? "Do you mean the right block?" : "是指右边的吗？",
+      history,
+      "Actually, above the other blue block.",
+      language,
+    );
+    expect(result.kind).toBe("clarify");
+    expect(result.question).toMatch(
+      language === "en"
+        ? /4 blue blocks above the left-hand blue block/
+        : /左边那块蓝色方块.*4 个蓝色方块/u,
+    );
+  },
+);
+
 it("keeps a grounded design question as written", async () => {
   const question = "方案里，新的绿色方块要放在刚提到的绿色方块正上方吗？";
   const { result } = await ask(question);

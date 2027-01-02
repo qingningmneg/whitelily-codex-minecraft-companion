@@ -53,6 +53,27 @@ async function speak(first: unknown, second: unknown, previous = prior, source =
   return { result, calls };
 }
 
+it.each([
+  ["Below", "下方", "placed"],
+  ["Above", "上方", "just put"],
+])("separates the reference from the new row %s it", async (direction, position, verb) => {
+  const source = `${direction} the blue blocks you ${verb}, add a row of 3 blue blocks.`;
+  const previous = prior.replace("下方", position);
+  const draft = { kind: "clarify", question: question.replace("下方", position) };
+  const { result } = await speak(draft, {}, previous, source);
+  expect(result.kind).toBe("chat");
+  expect(result.reply).toContain("蓝色方块是参照");
+  expect(result.reply).toContain(`3 个蓝色方块在它们${position}另排成一排`);
+  expect(result.reply).toContain("只算新增的这一排");
+  expect(result.reply).not.toMatch(/已经|施工|我会/u);
+});
+
+it("does not resolve a retrospective reference with a conflicting count", async () => {
+  const source = "Below the blue blocks you just placed, add a row of 6 blue blocks.";
+  const { result } = await speak({ kind: "clarify", question }, again, prior, source);
+  expect(result.reply ?? result.question).not.toContain("只算新增的这一排");
+});
+
 it("explains a verified row when a repeated draft is revised into a question", async () => {
   const history = [{ role: "companion" as const, text: prior }];
   expect(repeatsSpeech(repeat, history)).toBe(true);
