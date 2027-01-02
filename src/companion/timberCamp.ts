@@ -1764,8 +1764,29 @@ export class TimberCamp {
           Math.floor(at.x) === behind.x &&
           Math.floor(at.z) === behind.z &&
           Math.abs(at.y - c.y) <= 0.02;
+        const landing = { x: Math.floor(at.x), y: c.y, z: Math.floor(at.z) };
+        const sameLanding = (p: Vec3) =>
+          Math.abs(p.y - c.y) <= 0.02 &&
+          Math.floor(p.x) === landing.x &&
+          Math.floor(p.z) === landing.z;
+        const diagonal =
+          !!askDetour &&
+          !raising &&
+          this.pickupScope === "cleared-column" &&
+          Math.abs(landing.x - side.x) === 1 &&
+          Math.abs(landing.z - side.z) === 1 &&
+          Math.abs(landing.x - behind.x) + Math.abs(landing.z - behind.z) === 1 &&
+          sameLanding(previousSample) &&
+          sameLanding(at);
+        // The pickup box is axis aligned. Require a full 0.425-block margin
+        // on both horizontal axes from the centre of the last dry cell.
+        // A reachable position is never evidence of a successful pickup.
+        const withinRear = (p: Vec3) =>
+          sameLanding(p) &&
+          Math.abs(p.x - behind.x - 0.5) <= 1 &&
+          Math.abs(p.z - behind.z - 0.5) <= 1;
         const near =
-          raised || (askDetour && this.pickupScope === "cleared-column" && behindPost)
+          raised || diagonal || (askDetour && this.pickupScope === "cleared-column" && behindPost)
             ? undefined
             : turns
                 .filter(([via, end]) => clearEdge(via, end))
@@ -1797,7 +1818,12 @@ export class TimberCamp {
             ];
             const last = strip.findIndex((p) => sameCell(p, goal));
             if (last < 1) continue;
-            const route = [c, via, ...strip.slice(0, last + 1)];
+            // With only the opposite exit open, the fifth cell is outside
+            // the permit. Ask to stop on the fourth cell only when both
+            // observations put the same log within reach across that edge.
+            const sharedEdge =
+              diagonal && last === 3 && withinRear(previousSample) && withinRear(at);
+            const route = [c, via, ...strip.slice(0, sharedEdge ? last : last + 1)];
             if (raised) route[route.length - 1] = raised;
             if (stripClear(route) && horizontal(center(goal), at) <= 1) routes.push(route);
           }
@@ -1950,13 +1976,19 @@ export class TimberCamp {
           overlapsPostTop(side, previousSample) &&
           overlapsPostTop(side, at) &&
           (Math.abs(at.x - w.botPosition.x) >= 1.425 || Math.abs(at.z - w.botPosition.z) >= 1.425);
+        const fromRear = diagonal && steps === 4 && sameCell(behind, target);
         const pickupPosition = (p: Vec3) =>
-          postTop
-            ? overlapsPostTop(side, p) && horizontal(center(target), p) <= 1
-            : Math.abs(p.y - c.y) <= 0.02 &&
-              Math.floor(p.x) === target.x &&
-              Math.floor(p.z) === target.z;
-        const canRequest = postTop || sameCell(behind, target);
+          fromRear
+            ? withinRear(p)
+            : postTop
+              ? overlapsPostTop(side, p) && horizontal(center(target), p) <= 1
+              : Math.abs(p.y - c.y) <= 0.02 &&
+                Math.floor(p.x) === target.x &&
+                Math.floor(p.z) === target.z;
+        const canRequest =
+          postTop ||
+          sameCell(behind, target) ||
+          (diagonal && steps === 3 && sameCell(landing, target));
         const witnessed = (s: WorldSnapshot) => {
           const item = watch.liveDrop?.();
           return (

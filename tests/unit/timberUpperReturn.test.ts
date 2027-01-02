@@ -71,6 +71,7 @@ type StopFixture = {
   landingSample?: "behind" | "crossing";
   inReach?: boolean;
   postEdge?: Vec3;
+  collectAt?: Vec3;
   collectOnFourth?: "same" | "other";
   centreLag?: number;
   revokeOnSync?: boolean;
@@ -340,11 +341,12 @@ function scenario(
           if (
             key(p) ===
               key(
-                stop?.collectAtCorner
-                  ? corner
-                  : fault === "early receipt"
-                    ? { ...east, x: -46 }
-                    : landing,
+                stop?.collectAt ??
+                  (stop?.collectAtCorner
+                    ? corner
+                    : fault === "early receipt"
+                      ? { ...east, x: -46 }
+                      : landing),
               ) &&
             loose &&
             logs()[0]?.id === 804
@@ -367,6 +369,7 @@ function scenario(
     terrain,
     recovered,
     pickups,
+    shiftDrop: (to: Partial<Vec3>) => Object.assign(at, to),
     reason: () => camp.pauseMessage,
     runNight: async (ask?: DetourRequest) => {
       const night = new HouseNight(
@@ -612,6 +615,115 @@ it("asks about the drop cell even when the corner is within pickup range", async
   expect(ask.mock.calls[0]?.[0]).toEqual({ ...east, x: east.x + 1 });
   expect(s.actions).toEqual([...roundTrip, ...cuts.slice(1).map(dig)]);
 });
+// A loose log can stop beyond the post and one cell sideways. From
+// the only open side it takes five steps to stand on that far cell.
+const rear = { ...east, x: east.x + 1 };
+const approach = { ...corner, x: corner.x + 1 };
+const farDiagonal = { ...rear, x: rear.x + 0.22, z: rear.z - 0.48 };
+it.each(["approve", "deny", "expire", "rain", "moved", "blocked return"] as const)(
+  "asks about the fourth step only, never entering the far diagonal cell (%s)",
+  async (choice) => {
+    let rain = false;
+    const s = scenario(choice === "blocked return" ? "no return" : undefined, "flat", {
+      columnOnly: true,
+      postEdge: farDiagonal,
+      collectAt: rear,
+      change(w) {
+        if (rain) w.weather = "rain";
+      },
+    });
+    const beforeDecision = vi.fn();
+    const ask = vi.fn(async (at: Vec3, current: () => boolean) => {
+      beforeDecision(at, current(), [...s.actions], [...s.probes]);
+      if (choice === "rain") rain = true;
+      if (choice === "moved") s.shiftDrop({ z: rear.z - 0.51 });
+      return choice === "deny"
+        ? ("denied" as const)
+        : choice === "expire"
+          ? ("timeout" as const)
+          : ("allowed" as const);
+    });
+    expect(await s.run(ask)).toBe(choice === "approve");
+    expect(ask).toHaveBeenCalledOnce();
+    expect(beforeDecision).toHaveBeenCalledWith(rear, true, [dig(upper)], []);
+    if (choice === "moved") expect(s.reason()).toContain("失效");
+    if (choice === "rain")
+      expect(s.notes.at(-1)).toMatchObject({
+        event: "stopped",
+        reason: "天气变化，掩体操作要求晴天",
+      });
+    if (choice === "expire") expect(s.reason()).toContain("45 秒");
+    if (choice === "deny") expect(s.reason()).toContain("取消");
+    if (choice === "blocked return") expect(s.probes.length).toBeGreaterThan(4);
+    if (choice !== "approve") {
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(s.terrain.has(key(east))).toBe(true);
+      return;
+    }
+    expect(s.probes).toHaveLength(8);
+    expect(s.actions).toEqual([
+      ...outward,
+      walk(approach),
+      walk(rear),
+      "pickup 804",
+      walk(approach),
+      walk(corner),
+      walk(south),
+      walk(c),
+      ...cuts.slice(1).map(dig),
+    ]);
+    expect(s.recovered.size).toBe(10);
+    expect(s.state().travel).toBe(8);
+  },
+);
+
+it("asks to visit the real landing cell when that side is already open", async () => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    postEdge: { ...farDiagonal, z: rear.z + 1.48 },
+    collectAt: approach,
+    change() {},
+  });
+  const ask = vi.fn(async (_target: Vec3) => "allowed" as const);
+  expect(await s.run(ask)).toBe(true);
+  expect(ask.mock.calls[0]?.[0]).toEqual(approach);
+  expect(s.probes).toHaveLength(6);
+  expect(s.actions).toEqual([
+    ...outward,
+    walk(approach),
+    "pickup 804",
+    walk(corner),
+    walk(south),
+    walk(c),
+    ...cuts.slice(1).map(dig),
+  ]);
+});
+
+it.each(["far", "no permit", "short budget", "obstacle", "height"] as const)(
+  "never lengthens a four-step permit or cuts the base to reach a diagonal drop (%s)",
+  async (choice) => {
+    const s = scenario(choice === "short budget" ? choice : undefined, "flat", {
+      columnOnly: true,
+      postEdge: {
+        ...farDiagonal,
+        ...(choice === "far"
+          ? { z: rear.z - 0.6 }
+          : choice === "height"
+            ? { y: rear.y + 0.1 }
+            : {}),
+      },
+      change() {},
+    });
+    if (choice === "obstacle") s.terrain.add(key(approach));
+    const ask = vi.fn(async () => "allowed" as const);
+    expect(await s.run(choice === "no permit" ? undefined : ask)).toBe(false);
+    expect(ask).not.toHaveBeenCalled();
+    expect(s.actions).toEqual([dig(upper)]);
+    expect(s.probes).toEqual([]);
+    expect(s.terrain.has(key(east))).toBe(true);
+  },
+);
+
 it.each(["before", "during"])(
   "does not start a return trip with only a few seconds left (%s)",
   async (when) => {
