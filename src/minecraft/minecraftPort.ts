@@ -19,6 +19,12 @@ export interface CampPickupStop {
   applied(): void;
 }
 
+/** A local, live veto on positioning inside a still sealed camp before the first cut. */
+export interface CampPostStep {
+  readonly origin: Vec3;
+  safe(): boolean;
+}
+
 // The SDK ends a flat leg within 0.35 of centre and snaps offsets over
 // 0.20 to zero. From rest on regular ground four normal ticks cover
 // ~0.627 blocks. One crouched tick then four normal ticks cover ~0.689.
@@ -119,6 +125,7 @@ export interface BreakPreview {
 }
 
 export interface MinecraftPort {
+  readonly supportsCampPostStep?: true;
   journeyCell?(position: Vec3): import("../companion/journeyRoute.js").TerrainCell | undefined;
   connectJourney?(signal: AbortSignal): Promise<import("./journey.js").JourneyResult>;
   locateVillage?(signal: AbortSignal): Promise<import("./journey.js").VillageResult>;
@@ -173,9 +180,10 @@ export interface MinecraftPort {
     position: Vec3,
     signal: AbortSignal,
     corridor?: readonly Vec3[],
-    purpose?: "retreat" | "camp_entry",
+    purpose?: "retreat" | "camp_entry" | "camp_post",
     timberApproachSafe?: () => boolean,
     campPickupStop?: CampPickupStop,
+    campPostStep?: CampPostStep,
   ): Promise<void>;
   followPositions?(username: string): { bot: Vec3; owner: Vec3 } | undefined;
   watchOwnerSafety?(username: string, stop: (reason: "hurt" | "lost") => void): () => void;

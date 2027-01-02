@@ -740,6 +740,9 @@ export class HouseStudio {
             "（" +
             [at.x, at.y, at.z].join("，") +
             "）" +
+            (kind === "recover" && remaining === 10
+              ? "，拆前视站位在中心格内向南侧柱脚靠一步，不离开这一格"
+              : "") +
             (kind === "recover" && remaining !== undefined && remaining < 10
               ? (pickup ? "，先收回原地 1 根掉落并返回中心，再" : "，") +
                 "只拆剩余 " +

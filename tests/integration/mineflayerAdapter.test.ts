@@ -7889,7 +7889,7 @@ describe("MineflayerAdapter", () => {
           else controls.delete(key);
         });
         bot.clearControlStates.mockImplementation(() => controls.clear());
-        Object.assign(bot, {
+        const configured = Object.assign(bot, {
           getControlState: (key: string) => controls.has(key),
           jumpQueued: false,
           physicsEnabled: true,
@@ -7939,8 +7939,96 @@ describe("MineflayerAdapter", () => {
           });
           return adapter.moveTo(target, signal, [cell(0), target], undefined, undefined, stop);
         };
-        return { ...fixture, controls, speed, entity, feet, item, stop, walk };
+        return { ...fixture, bot: configured, controls, speed, entity, feet, item, stop, walk };
       }
+
+      it.each([
+        "settled",
+        "early",
+        "revoke",
+        "abort",
+        "wall",
+        "turn",
+        "threshold",
+        "exception",
+        "lost-key",
+        "invalid",
+        "unsupported",
+      ] as const)("holds the camp centre and clears the controls on %s", async (mode) => {
+        const { bot, adapter, signal, controller, controls, entity } = await pickupFixture(0, 1);
+        const c = cell(0);
+        const origin = { x: 0.66, y: 64, z: 0.5 };
+        entity.position = { ...origin };
+        let safe = true;
+        let wall = true;
+        Object.assign(bot.physics, { negligeableVelocity: mode === "unsupported" ? 0.005 : 0.003 });
+        bot.blockAt.mockImplementation((position) => {
+          const p = position as Vec3;
+          if (p.y === 63) return { name: "dirt", type: 1, boundingBox: "block", position: p };
+          if (wall && p.z === 1)
+            return { name: "oak_log", type: 4, boundingBox: "block", position: p };
+          return { name: "air", type: 0, boundingBox: "empty", position: p };
+        });
+        const before = bot.listenerCount("physicsTick");
+        const go = adapter.moveTo(
+          c,
+          signal,
+          mode === "invalid" ? [c, cell(0, 1)] : [c],
+          "camp_post",
+          undefined,
+          undefined,
+          {
+            origin,
+            safe: () => {
+              if (mode === "exception" && !safe) throw new Error("lost observation");
+              return safe;
+            },
+          },
+        );
+        const outcome = go.then(
+          () => "completed",
+          () => "stopped",
+        );
+        await flush();
+        if (mode === "invalid" || mode === "unsupported") {
+          expect(await outcome).toBe("stopped");
+          expect(bot.look).not.toHaveBeenCalled();
+        } else {
+          expect(bot.look).toHaveBeenCalledWith(Math.PI, 0, true);
+          expect(controls).toEqual(new Set(["forward", "sneak"]));
+          let velocity = 0;
+          for (let tick = 1; tick <= 8; tick++) {
+            if (mode === "settled") expect(controls.has("forward")).toBe(tick <= 3);
+            if (tick === 2) {
+              if (mode === "abort") controller.abort();
+              if (mode === "revoke") safe = false;
+              if (mode === "turn") entity.yaw = 0;
+              if (mode === "wall") wall = false;
+              if (mode === "threshold") Object.assign(bot.physics, { negligeableVelocity: 0.005 });
+              if (mode === "exception") safe = false;
+              if (mode === "lost-key") controls.delete("sneak");
+            }
+            if (velocity < 0.003) velocity = 0;
+            if (mode !== "early" && controls.has("forward")) velocity += 0.0294;
+            entity.position.z += velocity;
+            entity.velocity.z = velocity *= 0.546;
+            bot.emit("physicsTick");
+            // The SDK can emit more physics ticks in this stack, before any promise cleanup.
+            if (tick === 2 && mode !== "settled" && mode !== "early") {
+              expect(controls.size).toBe(0);
+              expect(bot.listenerCount("physicsTick")).toBe(before);
+              bot.emit("physicsTick");
+              expect(controls.size).toBe(0);
+            }
+            if (mode !== "settled" && controls.size === 0) break;
+          }
+          expect(await outcome).toBe(mode === "settled" ? "completed" : "stopped");
+          if (mode === "settled") expect(entity.position.z).toBeCloseTo(0.68848, 4);
+        }
+        expect(controls.size).toBe(0);
+        expect(bot.listenerCount("physicsTick")).toBe(before);
+        expect(bot.pathfinder.goto).not.toHaveBeenCalled();
+      });
 
       it.each([
         "entry",

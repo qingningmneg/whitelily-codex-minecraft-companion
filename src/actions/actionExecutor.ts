@@ -2,6 +2,7 @@ import type { GameAction, SafetyDecision, Vec3 } from "../domain/types.js";
 import { isOreBlock, ORE_CONFIRM_REQUIRED } from "../minecraft/oreGuard.js";
 import type {
   CampPickupStop,
+  CampPostStep,
   FoodDelta,
   MinecraftPort,
   SmeltingOperation,
@@ -53,6 +54,7 @@ export interface ActionDispatchFence {
   readonly campPickupStop?: CampPickupStop;
   /** A live veto for the approved south-to-centre camp return, never a new move. */
   readonly campEntrySafe?: () => boolean;
+  readonly campPostStep?: CampPostStep;
   /** Never serialized. A queued, confirmed or model-supplied action alone cannot transfer items. */
   readonly ownerTransfer?: (signal: AbortSignal) => Promise<void>;
   /** Local, single-use capability bound to one target of the owner's approved preview. */
@@ -612,6 +614,48 @@ export class ActionExecutor {
                 throw new WalkRouteDenied(WALK_TARGET_MISMATCH);
             }
             dispatched = true;
+            if (job.dispatchFence?.campPostStep) {
+              const fence = job.dispatchFence;
+              const step = fence.campPostStep!;
+              const cell = job.corridor?.[0];
+              if (
+                job.action.kind !== "move_to" ||
+                this.minecraft.supportsCampPostStep !== true ||
+                job.confirmed ||
+                !capturedLease ||
+                job.context.autonomousSurvival ||
+                job.context.reservedHorizontalTravel !== 1 ||
+                !fence.timberInventory ||
+                !fence.roadStillSafe ||
+                fence.campEntrySafe ||
+                fence.campPickupStop ||
+                fence.timberApproachSafe ||
+                !cell ||
+                job.corridor?.length !== 1 ||
+                cell.x !== job.action.position.x ||
+                cell.y !== job.action.position.y ||
+                cell.z !== job.action.position.z
+              )
+                throw new Error("Missing sealed camp positioning authority");
+              const active = () =>
+                !signal.aborted && isLive() && applicable() && Date.now() < actionDeadlineAt;
+              const safe = () => active() && step.safe() && active();
+              if (!safe()) throw this.abortError();
+              await this.minecraft.moveTo(
+                job.action.position,
+                signal,
+                job.corridor,
+                "camp_post",
+                undefined,
+                undefined,
+                {
+                  origin: { ...step.origin },
+                  safe,
+                },
+              );
+              if (!safe()) throw this.abortError();
+              return;
+            }
             if (job.action.kind === "transfer_item") {
               if (
                 !evidence ||

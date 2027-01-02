@@ -48,6 +48,7 @@ import {
   type BlockSearchResult,
   type BreakTarget,
   type CampPickupStop,
+  type CampPostStep,
   type FoodDelta,
   type FurnaceSnapshot,
   type InspectedBlock,
@@ -1108,6 +1109,7 @@ function canStartPickup(bot: Bot, from: Vec3, to: Vec3, item: Vec3) {
 }
 
 export class MineflayerAdapter implements MinecraftPort {
+  readonly supportsCampPostStep = true as const;
   private readonly breakPreviews = new BreakPreviewChannel();
   private resourceReader: MineflayerResourceReader | undefined;
   private readonly connection: MineflayerConnection;
@@ -2115,17 +2117,183 @@ export class MineflayerAdapter implements MinecraftPort {
     return visibleTarget(this.requireBot(), target);
   }
 
+  // On normal ground three crouched physics ticks plus coasting move about
+  // 0.1885 blocks. The south post is still intact. No goal, jump, teleport
+  // or position write is involved. Treat a poor landing as a veto on digging.
+  private async positionInsideCamp(
+    session: MineflayerSession,
+    signal: AbortSignal,
+    cell: Vec3,
+    step: CampPostStep,
+  ) {
+    const { bot } = session;
+    const self = bot.entity;
+    const origin = { ...step.origin };
+    const sameStart = () => distanceSquared(self.position, origin) < 1e-8;
+    const live = () =>
+      !signal.aborted &&
+      this.connection.isCurrentSession(session) &&
+      bot.entity === self &&
+      step.safe();
+    const atRest = () => self.velocity.x === 0 && self.velocity.z === 0;
+    const clear = () =>
+      (["back", "left", "right", "jump", "sprint"] as const).every(
+        (key) => bot.getControlState?.(key) === false,
+      );
+    const sealed = () =>
+      (bot.physics as { negligeableVelocity?: number } | undefined)?.negligeableVelocity ===
+        0.003 &&
+      campFooting(bot, cell) &&
+      bot.blockAt(minecraftVec3(cell).offset(0, 0, 1), false)?.name === "oak_log" &&
+      bot.blockAt(minecraftVec3(cell).offset(0, 1, 1), false)?.name === "oak_log";
+    const failure = () => new Error("掩体内站位、许可或移动条件变化，未确认南侧落脚位置");
+    if (
+      !live() ||
+      !sameStart() ||
+      ![cell.x, cell.y, cell.z].every(Number.isSafeInteger) ||
+      origin.y !== cell.y ||
+      Math.abs(origin.x - cell.x - 0.5) > 0.18 ||
+      origin.z - cell.z - 0.5 < -0.03 ||
+      origin.z - cell.z - 0.5 > 0.00025
+    )
+      throw failure();
+    // The cell is already occupied. A centre-cell arrival alone cannot prove this step.
+    if (
+      !sealed() ||
+      !atRest() ||
+      !clear() ||
+      bot.getControlState("forward") ||
+      bot.getControlState("sneak")
+    )
+      throw failure();
+    let dispose = () => {};
+    await this.abortable(
+      signal,
+      session,
+      "motion",
+      async () => {
+        if (!live() || !sameStart() || !sealed()) throw failure();
+        await bot.look(Math.PI, 0, true);
+        this.assertActive(session, signal);
+        const valid = () =>
+          live() &&
+          sealed() &&
+          clear() &&
+          Math.cos(self.yaw) < -0.99999 &&
+          Math.abs(self.position.x - origin.x) <= 0.005 &&
+          self.position.z >= origin.z - 0.001 &&
+          self.position.z - cell.z - 0.5 <= 0.1899;
+        if (
+          !valid() ||
+          !atRest() ||
+          !sameStart() ||
+          bot.getControlState("forward") ||
+          bot.getControlState("sneak")
+        )
+          throw failure();
+        await new Promise<void>((resolve, reject) => {
+          let ticks = 0;
+          let done = false;
+          const pressed = new Set<"forward" | "sneak">();
+          const set = (key: "forward" | "sneak", down: boolean) => {
+            if (down) pressed.add(key);
+            bot.setControlState(key, down);
+            if (!down) pressed.delete(key);
+          };
+          const stop = (error?: Error) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            try {
+              bot.removeListener("physicsTick", tick);
+            } catch (cause) {
+              error ??= asError(cause);
+            }
+            // Catch-up ticks may run before abortable's promise cleanup. Release
+            // only our own controls on the captured entity in this same stack.
+            for (const key of ["forward", "sneak"] as const) {
+              try {
+                if (
+                  pressed.has(key) &&
+                  this.connection.isCurrentSession(session) &&
+                  bot.entity === self
+                )
+                  set(key, false);
+              } catch (cause) {
+                error ??= asError(cause);
+              }
+            }
+            if (error) reject(error);
+            else resolve();
+          };
+          const tick = () => {
+            if (done) return;
+            try {
+              const pushing = ++ticks <= 3;
+              if (
+                !valid() ||
+                ticks > 12 ||
+                bot.getControlState("forward") !== pushing ||
+                bot.getControlState("sneak") !== true
+              )
+                throw failure();
+              if (ticks === 3) set("forward", false);
+              if (ticks > 3 && atRest()) {
+                if (self.position.z - cell.z - 0.5 < 0.14) throw failure();
+                stop();
+              }
+            } catch (error) {
+              stop(asError(error));
+            }
+          };
+          const timer = setTimeout(() => stop(failure()), 1500);
+          dispose = () => stop(abortError());
+          try {
+            bot.on("physicsTick", tick);
+            if (done) {
+              bot.removeListener("physicsTick", tick);
+              return;
+            }
+            if (!valid() || done) throw failure();
+            set("sneak", true);
+            if (done) return;
+            if (!valid() || done || !bot.getControlState("sneak")) throw failure();
+            set("forward", true);
+          } catch (error) {
+            stop(asError(error));
+          }
+        });
+        if (!valid() || !atRest()) throw failure();
+      },
+      () => dispose(),
+      true,
+    );
+  }
+
   async moveTo(
     position: Vec3,
     signal: AbortSignal,
     corridor?: readonly Vec3[],
-    purpose?: "retreat" | "camp_entry",
+    purpose?: "retreat" | "camp_entry" | "camp_post",
     timberApproachSafe?: () => boolean,
     campPickupStop?: CampPickupStop,
+    campPostStep?: CampPostStep,
   ): Promise<void> {
     this.assertNotAborted(signal);
     const session = this.requireSession();
     const { bot } = session;
+    if (purpose === "camp_post" || campPostStep) {
+      if (
+        purpose !== "camp_post" ||
+        !campPostStep ||
+        timberApproachSafe ||
+        campPickupStop ||
+        corridor?.length !== 1 ||
+        !sameCell(position, corridor[0]!)
+      )
+        throw new Error("Missing single-cell camp positioning authority");
+      return this.positionInsideCamp(session, signal, position, campPostStep);
+    }
     if (purpose === "retreat" && !corridor) throw new Error("Missing retreat corridor");
     if (
       purpose === "camp_entry" &&

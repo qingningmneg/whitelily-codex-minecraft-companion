@@ -4,6 +4,7 @@ import { loadedHostileWithin } from "../minecraft/mineflayerObservation.js";
 import {
   easeSouthReturn,
   type CampPickupStop,
+  type CampPostStep,
   type MinecraftPort,
 } from "../minecraft/minecraftPort.js";
 import { validateBlockPlan } from "../actions/blockPlanValidator.js";
@@ -174,7 +175,7 @@ export function campDisclosure(phase: Phase, c: Vec3, remaining = 10, pickup = f
           " 根原木，核实每根掉落并收回，不动地形"
         : "同意白百合在 " +
           key(c) +
-          " 白天拆回本次10根掩体原木：先开南口，核实每根掉落并收回，不动地形";
+          " 白天拆回本次10根掩体原木：拆前视站位在中心格内向南侧柱脚靠一步，不离开这一格，先开南口，核实每根掉落并收回，不动地形";
   return {
     goal,
     expectedActions: [
@@ -1109,8 +1110,9 @@ export class TimberCamp {
       corridor?: Vec3[],
       campPickupStop?: CampPickupStop,
       campEntrySafe?: () => boolean,
+      campPostStep?: CampPostStep,
     ) => {
-      const travel = corridor ? pathCharge(corridor) : 0;
+      const travel = campPostStep ? 1 : corridor ? pathCharge(corridor) : 0;
       const estimatedTravelDistance = budget.unconfirmedTravel() + travel;
       guard(
         ok() && intact() && pre(w) && estimatedTravelDistance <= 24,
@@ -1193,6 +1195,7 @@ export class TimberCamp {
           ...(corridor ? { corridor } : {}),
           ...(campPickupStop ? { campPickupStop } : {}),
           ...(campEntrySafe ? { campEntrySafe } : {}),
+          ...(campPostStep ? { campPostStep } : {}),
         },
       );
       if (refusal) {
@@ -1468,6 +1471,88 @@ export class TimberCamp {
       };
       guard(centred() && intact(), "没有安全站在掩体中央");
       this.note({ event: "begin", phase, c, stock: stock(w), time: w.timeOfDay });
+      // Only the first sealed recovery may adjust its stance, before any
+      // cut or drop witness. A one-cell corridor still costs one travel unit.
+      if (
+        !raising &&
+        this.sealedRecord &&
+        this.pickupScope === "cleared-column" &&
+        mc.supportsCampPostStep === true &&
+        mc.campSafetySnapshot
+      ) {
+        const origin = Object.freeze({ ...w.botPosition });
+        const middle = center(c);
+        const axeUses = this.kit.remaining;
+        const spawn = w.worldSpawn!;
+        const owner = w.ownerPosition!;
+        const ready = (s: WorldSnapshot) => {
+          const feet = s.botPosition;
+          return !!(
+            ok() &&
+            tasks.current()?.disclosure.goal === disclosure.goal &&
+            this.sealedRecord &&
+            this.kit.remaining === axeUses &&
+            this.canRecover(mc, s) &&
+            centred() &&
+            sameCell(s.worldSpawn!, spawn) &&
+            sameCell(s.ownerPosition!, owner) &&
+            recoveryFits(s.timeOfDay, 10, true) &&
+            Math.abs(feet.y - c.y) < 0.01 &&
+            Math.abs(feet.x - origin.x) <= 0.01 &&
+            feet.z >= origin.z - 0.001 &&
+            feet.z - middle.z <= 0.1899 &&
+            plan.raise.every((p) => !intersects(p, feet)) &&
+            s.nearbyEntities &&
+            !s.nearbyEntities.some(
+              (e) =>
+                e.id !== mc.currentBotEntityId?.() &&
+                horizontal(feet, e.position) < 2 &&
+                Math.abs(feet.y - e.position.y) < 2.5,
+            )
+          );
+        };
+        const b = tasks.budgetSnapshot();
+        if (
+          Math.abs(origin.x - middle.x) <= 0.18 &&
+          origin.z - middle.z >= -0.03 &&
+          origin.z - middle.z <= 0.00025 &&
+          b.active &&
+          b.startedAt !== null &&
+          b.startedAt + b.limits.maxDurationMs - Date.now() >= 40000 &&
+          b.limits.maxBlockChanges - b.blockChanges >= 10 &&
+          b.limits.maxToolCalls - b.toolCalls >= 68 &&
+          b.horizontalTravel + 1 <= Math.min(24, b.limits.maxHorizontalTravel) &&
+          budget.unconfirmedTravel() + 1 <= 24 &&
+          ready(w)
+        ) {
+          let active = true;
+          const safe = () => {
+            if (!active || !ok()) return false;
+            try {
+              return ready(checkScene(mc.campSafetySnapshot!(ownerUsername)));
+            } catch {
+              return false;
+            }
+          };
+          try {
+            await execute(w, { kind: "move_to", position: c }, ready, [c], undefined, undefined, {
+              origin,
+              safe,
+            });
+          } finally {
+            active = false;
+          }
+          // A locally settled pose can still be corrected by the server.
+          // Wait through several normal ticks before taking a fresh snapshot.
+          await sleep(150, undefined, { signal });
+          guard(ok(), "复核南侧站位前授权已失效，尚未动斧");
+          w = await observe();
+          guard(
+            ready(w) && intact() && w.botPosition.z - middle.z >= 0.14,
+            "未核实南侧站位或完整掩体，尚未动斧",
+          );
+        }
+      }
       // A log from two blocks overhead can still be airborne in the last
       // entity update when the ordinary pickup delay ends. Spend at most
       // four extra observations per grant, never a movement or a new cut,

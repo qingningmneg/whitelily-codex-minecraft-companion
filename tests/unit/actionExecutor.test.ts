@@ -1046,6 +1046,48 @@ describe("ActionExecutor", () => {
     },
   );
 
+  it.each([
+    "live",
+    "no lease",
+    "no reserve",
+    "no guard",
+    "wrong cell",
+    "stale",
+    "no port",
+  ] as const)("requires local authority for a single-cell camp stance (%s)", async (mode) => {
+    const mc = new FakeMinecraftPort();
+    if (mode !== "no port") Object.assign(mc, { supportsCampPostStep: true });
+    const executor = createActionExecutorHarness(mc, { kind: "allow" });
+    const position = { x: 34, y: 64, z: 3 };
+    const origin = { x: 34.5, y: 64, z: 3.5 };
+    let active = true;
+    const move = vi.spyOn(mc as MinecraftPort, "moveTo").mockImplementation(async (...args) => {
+      expect(args[3]).toBe("camp_post");
+      expect(args[6]?.origin).toEqual(origin);
+      expect(args[6]?.safe()).toBe(true);
+      if (mode === "stale") active = false;
+      expect(args[6]?.safe()).toBe(active);
+    });
+    const result = await executor.execute(
+      { kind: "move_to", position },
+      {
+        ...context,
+        botPosition: origin,
+        ...(mode === "no lease" ? {} : { taskLease }),
+        reservedHorizontalTravel: mode === "no reserve" ? 0 : 1,
+      },
+      {
+        isLive: () => active,
+        timberInventory: true,
+        corridor: [mode === "wrong cell" ? { ...position, z: 4 } : position],
+        ...(mode === "no guard" ? {} : { roadStillSafe: () => true }),
+        campPostStep: { origin, safe: () => true },
+      },
+    );
+    expect(move).toHaveBeenCalledTimes(mode === "live" || mode === "stale" ? 1 : 0);
+    expect(result.status === "completed").toBe(mode === "live");
+  });
+
   it.each(["live", "no inventory", "no guard", "no corridor", "stale"] as const)(
     "limits the pickup stop to a live local camp move (%s)",
     async (mode) => {
