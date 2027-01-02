@@ -71,6 +71,7 @@ type StopFixture = {
   landingSample?: "behind" | "crossing";
   inReach?: boolean;
   postEdge?: Vec3;
+  looseFrom?: Vec3;
   collectAt?: Vec3;
   receiptAt?: 1 | 2 | 4;
   centreReceipt?: "same" | "other";
@@ -258,7 +259,7 @@ function scenario(
     }),
     currentDroppedLogs: logs,
     watchLogDrop: (p: Vec3) => {
-      const first = key(p) === key(upper);
+      const first = key(p) === key(stop?.looseFrom ?? upper);
       const id = first ? 804 : 840 + cuts.findIndex((v) => key(v) === key(p));
       let received: number | undefined;
       const liveDrop = () => (first ? logs().find((d) => d.id === id) : undefined);
@@ -625,6 +626,104 @@ it("asks about the drop cell even when the corner is within pickup range", async
 const rear = { ...east, x: east.x + 1 };
 const approach = { ...corner, x: corner.x + 1 };
 const farDiagonal = { ...rear, x: rear.x + 0.22, z: rear.z - 0.48 };
+it("uses the east opening to reach behind the north post only after consent", async () => {
+  const north = { ...c, z: c.z - 1 };
+  const northRear = { ...north, z: north.z - 1 };
+  const path = [east, { ...north, x: east.x }, { ...northRear, x: east.x }, northRear];
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    looseFrom: { ...north, y: north.y + 1 },
+    postEdge: { ...north, x: north.x - 0.37, z: north.z + 0.16 },
+    collectAt: northRear,
+    change: () => {},
+  });
+  const ask = vi.fn(async (cell: Vec3, current: () => boolean) => {
+    expect(cell).toEqual(northRear);
+    expect(current()).toBe(true);
+    expect(s.actions).toEqual(cuts.slice(0, 3).map(dig));
+    expect(s.probes).toEqual([]);
+    return "allowed" as const;
+  });
+  expect(await s.run(ask)).toBe(true);
+  expect(ask).toHaveBeenCalledTimes(1);
+  expect(s.probes).toHaveLength(8);
+  expect(s.actions).toEqual([
+    ...cuts.slice(0, 3).map(dig),
+    ...path.map(walk),
+    "pickup 804",
+    ...[...path.slice(0, -1).reverse(), c].map(walk),
+    ...cuts.slice(3).map(dig),
+  ]);
+  expect(s.recovered.size).toBe(10);
+});
+
+// The near corner beside the post is cut off by a second standing post.
+// The opposite exit reaches the rear cell in four steps, never the item cell.
+const lateralDrop = { x: east.x + 0.84, y: east.y, z: east.z - 0.37 };
+it.each([
+  "approve",
+  "deny",
+  "timeout",
+  "no return",
+  "drift",
+  "out of reach",
+  "no request",
+  "post removed",
+] as const)(
+  "requires a separate decision to collect a lateral drop from the rear cell (%s)",
+  async (mode) => {
+    const s = scenario(mode === "no return" ? "no return" : undefined, "flat", {
+      columnOnly: true,
+      postEdge: {
+        ...lateralDrop,
+        z:
+          mode === "out of reach"
+            ? rear.z - 0.51
+            : mode === "drift"
+              ? rear.z - 0.49
+              : lateralDrop.z,
+      },
+      collectAt: rear,
+      change: () => {},
+    });
+    const ask = vi.fn(async (cell: Vec3, current: () => boolean) => {
+      expect(cell).toEqual(rear);
+      expect(current()).toBe(true);
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(s.probes).toEqual([]);
+      if (mode === "drift") s.shiftDrop({ z: rear.z - 0.51 });
+      if (mode === "post removed") {
+        s.terrain.delete(key({ ...c, z: c.z - 1 }));
+        expect(current()).toBe(false);
+      }
+      return mode === "deny"
+        ? ("denied" as const)
+        : mode === "timeout"
+          ? ("timeout" as const)
+          : ("allowed" as const);
+    });
+    expect(await s.run(mode === "no request" ? undefined : ask)).toBe(mode === "approve");
+    expect(ask).toHaveBeenCalledTimes(mode === "no request" || mode === "out of reach" ? 0 : 1);
+    if (mode !== "approve") {
+      expect(s.actions).toEqual([dig(upper)]);
+      expect(s.terrain.has(key(east))).toBe(true);
+      return;
+    }
+    expect(s.probes).toHaveLength(8);
+    expect(s.actions).toEqual([
+      ...outward,
+      walk(approach),
+      walk(rear),
+      "pickup 804",
+      walk(approach),
+      walk(corner),
+      walk(south),
+      walk(c),
+      ...cuts.slice(1).map(dig),
+    ]);
+    expect(s.recovered.size).toBe(10);
+  },
+);
 it.each(["approve", "deny", "expire", "rain", "moved", "blocked return"] as const)(
   "asks about the fourth step only, never entering the far diagonal cell (%s)",
   async (choice) => {

@@ -1807,6 +1807,18 @@ export class TimberCamp {
           sameLanding(p) &&
           Math.abs(p.x - behind.x - 0.5) <= 1 &&
           Math.abs(p.z - behind.z - 0.5) <= 1;
+        // A second standing post can close the exit next to a lateral drop.
+        // The far exit may still reach the rear cell in four dry steps.
+        const blockedExit = turns.find(([, corner]) => sameCell(corner, landing))?.[0];
+        const lateralRear =
+          !!askDetour &&
+          !raising &&
+          this.pickupScope === "cleared-column" &&
+          !!blockedExit &&
+          this.installed.has(key(blockedExit)) &&
+          read(blockedExit)?.name === oak &&
+          withinRear(previousSample) &&
+          withinRear(at);
         const near =
           raised || diagonal || (askDetour && this.pickupScope === "cleared-column" && behindPost)
             ? undefined
@@ -1839,6 +1851,11 @@ export class TimberCamp {
               { ...behind, x: behind.x - dx, z: behind.z - dz },
             ];
             const last = strip.findIndex((p) => sameCell(p, goal));
+            if (lateralRear && landing.x === side.x - dx && landing.z === side.z - dz) {
+              const route = [c, via, corner, strip[1]!, behind];
+              if (route.every(flat)) routes.push(route);
+              continue;
+            }
             if (last < 1) continue;
             // With only the opposite exit open, the fifth cell is outside
             // the permit. Ask to stop on the fourth cell only when both
@@ -1998,7 +2015,7 @@ export class TimberCamp {
           overlapsPostTop(side, previousSample) &&
           overlapsPostTop(side, at) &&
           (Math.abs(at.x - w.botPosition.x) >= 1.425 || Math.abs(at.z - w.botPosition.z) >= 1.425);
-        const fromRear = diagonal && steps === 4 && sameCell(behind, target);
+        const fromRear = (diagonal || lateralRear) && steps === 4 && sameCell(behind, target);
         const pickupPosition = (p: Vec3) =>
           fromRear
             ? withinRear(p)
