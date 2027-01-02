@@ -1225,6 +1225,9 @@ export class TimberCamp {
     const seen = this.recovered;
     const watches: Watch[] = [];
     const sources = new Map<Watch, Vec3>();
+    // A playerCollect packet can arrive between the post-cut snapshot
+    // and the next loop iteration. Never infer the entity from stock.
+    const upperDrops = new WeakMap<Watch, { id: number; position: Vec3 }>();
     // A single sortie consumes the column exit for this loose item, even
     // if a threat is first observed on the step back into the centre.
     const attempted = new Set<Watch>();
@@ -1233,8 +1236,12 @@ export class TimberCamp {
     const finishColumn = () => {
       for (const witness of watches) {
         const id = witness.collectedId?.();
+        const upper = upperDrops.get(witness);
         guard(
-          id !== undefined && witness.collected(id) && !seen.has(id),
+          id !== undefined &&
+            witness.collected(id) &&
+            !seen.has(id) &&
+            (!upper || (upper.id === id && !witness.liveDrop?.())),
           "没有独立核实所有掩体原木的真实拾取",
         );
         seen.add(id);
@@ -1574,16 +1581,27 @@ export class TimberCamp {
       // removing its support. Never walk onto the occupied base.
       const recoverUpper = async (side: Vec3, watch: Watch) => {
         const wanted = this.before - this.installed.size;
-        const first = watch.liveDrop?.();
+        const bound = upperDrops.get(watch);
+        const live = watch.liveDrop?.();
+        const pending = !!bound && !live;
+        if (bound) {
+          guard(
+            live
+              ? live.id === bound.id && watch.matches(bound.id) && stock(w) === wanted - 1
+              : watch.collectedId?.() === bound.id && watch.collected(bound.id),
+            "上层原木的实体编号或拾取凭据已变化，保留下层",
+          );
+        }
         if (stock(w) === wanted) {
           finishColumn();
           return;
         }
+        const first = live ?? bound;
         guard(
           first &&
             Number.isSafeInteger(first.id) &&
             !seen.has(first.id) &&
-            watch.matches(first.id) &&
+            (pending || watch.matches(first.id)) &&
             stock(w) === wanted - 1,
           "上层原木的掉落凭据或数量未核实，保留下层",
         );
@@ -1643,7 +1661,19 @@ export class TimberCamp {
               horizontal(s.botPosition, e.position) < 2 &&
               Math.abs(e.position.y - s.botPosition.y) < 2.5,
           );
-        let awaitingStock = false;
+        const checkPendingStock = () => {
+          const spare = tasks.budgetSnapshot();
+          guard(
+            stock(w) === wanted - 1 &&
+              aloneAtCentre(w) &&
+              settlingChecks > 0 &&
+              spare.toolCalls + 1 <= spare.limits.maxToolCalls &&
+              recoveryFits(w.timeOfDay + 6, this.installed.size, false),
+            "未能核实上层原木的原始拾取凭据和背包增量，保留下层",
+          );
+        };
+        let awaitingStock = pending;
+        if (pending) checkPendingStock();
         // On a bank the first sample may still be sliding. Re-sample only
         // the same single grounded item, sharing the existing per-grant cap.
         for (;;) {
@@ -1669,15 +1699,7 @@ export class TimberCamp {
             watch.collectedId?.() === id &&
             watch.collected(id)
           ) {
-            const spare = tasks.budgetSnapshot();
-            guard(
-              stock(w) === wanted - 1 &&
-                aloneAtCentre(w) &&
-                settlingChecks > 0 &&
-                spare.toolCalls + 1 <= spare.limits.maxToolCalls &&
-                recoveryFits(w.timeOfDay + 6, this.installed.size, false),
-              "未能核实上层原木的原始拾取凭据和背包增量，保留下层",
-            );
+            checkPendingStock();
             awaitingStock = true;
             continue;
           }
@@ -2659,8 +2681,26 @@ export class TimberCamp {
         this.note({ event: "block", phase, p, stock: stock(w), remaining: this.installed.size });
         if (!raising) {
           const side = { ...p, y: c.y };
-          if (!sameCell(c, side) && (read(side)?.name === oak || read(up(side, 2))?.name === oak))
+          if (!sameCell(c, side) && (read(side)?.name === oak || read(up(side, 2))?.name === oak)) {
+            if (
+              this.pickupScope === "cleared-column" &&
+              p.y === c.y + 1 &&
+              read(side)?.name === oak &&
+              watches.length === 1 &&
+              witness &&
+              stock(w) === this.before - this.installed.size - 1
+            ) {
+              const drop = witness.liveDrop?.();
+              if (
+                drop &&
+                Number.isSafeInteger(drop.id) &&
+                !seen.has(drop.id) &&
+                witness.matches(drop.id)
+              )
+                upperDrops.set(witness, { id: drop.id, position: { ...drop.position } });
+            }
             continue;
+          }
           await gather(side);
         }
       }

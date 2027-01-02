@@ -72,9 +72,12 @@ type StopFixture = {
   inReach?: boolean;
   postEdge?: Vec3;
   collectAt?: Vec3;
-  collectOnFourth?: "same" | "other";
+  receiptAt?: 1 | 2 | 4;
+  centreReceipt?: "same" | "other";
   centreLag?: number;
   revokeOnSync?: boolean;
+  reappearOnSync?: boolean;
+  replaceOnSync?: boolean;
   afterReceipt?: (w: WorldSnapshot) => void;
 };
 function scenario(
@@ -177,19 +180,21 @@ function scenario(
       if (lag > 0 && --lag === 0) {
         stock++;
         if (stop?.revokeOnSync) receipt = undefined;
+        if (stop?.reappearOnSync) loose = true;
+        if (stop?.replaceOnSync) receipt = 805;
       }
       if (loose) observations++;
-      if (loose && observations === 4 && stop?.collectOnFourth) {
+      if (loose && observations === (stop?.receiptAt ?? 4) && stop?.centreReceipt) {
         loose = false;
         if (stop.centreLag) lag = stop.centreLag;
         else stock++;
-        receipt = stop.collectOnFourth === "same" ? 804 : 805;
+        receipt = stop.centreReceipt === "same" ? 804 : 805;
         actions.push("pickup " + receipt);
       }
       if (fault === "stock drift" && probes.length && loose) stock--;
       const w = snapshot();
       if (loose && stop) stop.change(w);
-      if (stop?.centreLag && observations === 4) stop.afterReceipt?.(w);
+      if (stop?.centreLag && observations >= (stop.receiptAt ?? 4)) stop.afterReceipt?.(w);
       return w;
     },
     campSafetySnapshot: () => {
@@ -447,7 +452,7 @@ it.each(["declined", "rain", "new obstruction", "short budget", "pickup changed"
       change: (w) => {
         if (rain) w.weather = "rain";
       },
-      ...(mode === "pickup changed" ? { collectOnFourth: "other" as const } : {}),
+      ...(mode === "pickup changed" ? { centreReceipt: "other" as const } : {}),
     });
     const ask = vi.fn(async () => {
       if (mode === "new obstruction") s.terrain.add(key(corner));
@@ -1041,17 +1046,17 @@ it.each(["behind", "crossing"] as const)(
 
 it.each(["same", "other", undefined] as const)(
   "requires the original pickup at the centre before another swing (%s)",
-  async (collectOnFourth) => {
+  async (centreReceipt) => {
     const s = scenario(undefined, "flat", {
       columnOnly: true,
       inReach: true,
-      ...(collectOnFourth ? { collectOnFourth } : {}),
+      ...(centreReceipt ? { centreReceipt } : {}),
       change: () => {},
     });
-    expect(await s.run()).toBe(collectOnFourth === "same");
+    expect(await s.run()).toBe(centreReceipt === "same");
     expect(s.probes).toEqual([]);
     expect(s.state().travel).toBe(0);
-    if (collectOnFourth === "same") {
+    if (centreReceipt === "same") {
       expect(s.actions).toEqual([dig(upper), "pickup 804", ...cuts.slice(1).map(dig)]);
       expect(s.recovered.size).toBe(10);
       expect(s.state().stock).toBe(112);
@@ -1059,7 +1064,7 @@ it.each(["same", "other", undefined] as const)(
       expect(s.terrain.has(key(east))).toBe(true);
       expect(s.recovered.has(804)).toBe(false);
       expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
-      if (!collectOnFourth) expect(s.state().observations).toBe(6);
+      if (!centreReceipt) expect(s.state().observations).toBe(6);
     }
   },
 );
@@ -1074,47 +1079,86 @@ it("does not blame the travel budget for a route the permit never allowed", asyn
   expect(s.pickups).toEqual([{ status: "stopped", reason: "column" }]);
 });
 
+for (const receiptAt of [2, 4] as const) {
+  // The first two observations are the post-cut and loop-entry snapshots.
+  // A receipt on observation four has consumed two of the four checks.
+  const remaining = 6 - receiptAt;
+  it.each([
+    ["next update", 1, true, 2],
+    ["last shared check", remaining, true, remaining + 1],
+    ["too late", remaining + 1, false, remaining + 1],
+    ["wrong id", 1, false, 1],
+    ["rain", 1, false, 2],
+    ["extra log", 1, false, 2],
+    ["other item", 1, false, 2],
+    ["revoked", 1, false, 2],
+    ["deadline", 1, false, 2],
+    ["reappeared", 1, false, 2],
+    ["hostile before sync", 2, false, 2],
+    ["hostile on sync", 1, false, 2],
+    ["hostile with wrong receipt", 1, false, 2],
+  ] as const)(
+    receiptAt === 2
+      ? "binds the upper log before its support is reconsidered (%s)"
+      : "rechecks a witnessed centre pickup within the original allowance (%s)",
+    async (mode, centreLag, expected, checks) => {
+      let snapshots = 0;
+      const s = scenario(undefined, "flat", {
+        columnOnly: true,
+        inReach: true,
+        receiptAt,
+        centreReceipt: mode === "wrong id" ? "other" : "same",
+        centreLag,
+        revokeOnSync: mode === "revoked",
+        reappearOnSync: mode === "reappeared",
+        replaceOnSync: mode === "hostile with wrong receipt",
+        change: () => {},
+        afterReceipt(w) {
+          if (++snapshots !== 2) return;
+          if (mode.startsWith("hostile"))
+            w.nearbyHostiles.push({ entityId: 908, kind: "skeleton", position: center(south) });
+          if (mode === "rain") w.weather = "rain";
+          if (mode === "deadline") w.timeOfDay = 6500;
+          if (mode === "extra log") w.inventorySummary[0]!.count++;
+          if (mode === "other item")
+            w.nearbyEntities!.push({ id: 908, kind: "item", position: center(c) });
+        },
+      });
+      const ask = vi.fn(async () => "allowed" as const);
+      expect(await s.run(ask)).toBe(expected);
+      expect(ask).not.toHaveBeenCalled();
+      expect(s.probes).toEqual([]);
+      expect(s.state().travel).toBe(0);
+      expect(s.recovered.has(804)).toBe(expected || mode === "hostile on sync");
+      expect(s.recovered.has(805)).toBe(false);
+      if (expected) {
+        expect(s.actions).toEqual([dig(upper), "pickup 804", ...cuts.slice(1).map(dig)]);
+        expect(s.state().stock).toBe(112);
+      } else {
+        expect(s.terrain.has(key(east))).toBe(true);
+        expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
+        expect(snapshots).toBe(checks);
+      }
+    },
+  );
+}
+
 it.each([
-  ["next update", 1, true],
-  ["last shared check", 2, true],
-  ["too late", 3, false],
-  ["wrong id", 1, false],
-  ["rain", 1, false],
-  ["extra log", 1, false],
-  ["other item", 1, false],
-  ["revoked", 1, false],
-  ["deadline", 1, false],
-] as const)(
-  "rechecks a witnessed centre pickup within the original allowance (%s)",
-  async (mode, centreLag, expected) => {
-    let snapshots = 0;
-    const s = scenario(undefined, "flat", {
-      columnOnly: true,
-      inReach: true,
-      collectOnFourth: mode === "wrong id" ? "other" : "same",
-      centreLag,
-      revokeOnSync: mode === "revoked",
-      change: () => {},
-      afterReceipt(w) {
-        if (++snapshots !== 2) return;
-        if (mode === "rain") w.weather = "rain";
-        if (mode === "deadline") w.timeOfDay = 6500;
-        if (mode === "extra log") w.inventorySummary[0]!.count++;
-        if (mode === "other item")
-          w.nearbyEntities!.push({ id: 908, kind: "item", position: center(c) });
-      },
-    });
-    expect(await s.run()).toBe(expected);
-    expect(s.probes).toEqual([]);
-    expect(s.state().travel).toBe(0);
-    expect(s.recovered.has(804)).toBe(expected);
-    if (expected) {
-      expect(s.actions).toEqual([dig(upper), "pickup 804", ...cuts.slice(1).map(dig)]);
-      expect(s.state().stock).toBe(112);
-    } else {
-      expect(s.terrain.has(key(east))).toBe(true);
-      expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
-      expect(snapshots).toBe(mode === "wrong id" ? 1 : mode === "too late" ? 3 : 2);
-    }
-  },
-);
+  ["an unseen pickup with inventory still pending", 1, "same", 2],
+  ["a different receipt with an inventory increase", 2, "other", 0],
+] as const)("keeps the support after %s", async (_mode, receiptAt, centreReceipt, centreLag) => {
+  const s = scenario(undefined, "flat", {
+    columnOnly: true,
+    inReach: true,
+    receiptAt,
+    centreReceipt,
+    centreLag,
+    change: () => {},
+  });
+  expect(await s.run()).toBe(false);
+  expect(s.terrain.has(key(east))).toBe(true);
+  expect(s.recovered.has(804)).toBe(false);
+  expect(s.actions.filter((a) => a.startsWith("dig "))).toEqual([dig(upper)]);
+  expect(s.probes).toEqual([]);
+  expect(s.state().travel).toBe(0);
+});
